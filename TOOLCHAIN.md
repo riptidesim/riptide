@@ -7,8 +7,9 @@ This repository uses two compatibility bands:
 
 ## Off-chain
 
-- Rust: `rustc 1.91.1`
-- Cargo: `cargo 1.91.1`
+- Rust: `rustc 1.97.1` (`riptide-sim` runs on LiteSVM 0.18.3, whose Solana 4.3 crates need it; generated sim
+  crates pin it in their `rust-toolchain.toml`)
+- Cargo: `cargo 1.97.1`
 - Node.js: `v24.11.1`
 - npm: `11.6.2`
 

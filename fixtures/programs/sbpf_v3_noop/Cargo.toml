@@ -1,0 +1,12 @@
+[package]
+name = "sbpf_v3_noop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "An sBPF v3 program that succeeds without reading its input. riptide-sim/tests/sbpf_v3.rs loads it."
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"

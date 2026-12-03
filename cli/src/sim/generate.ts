@@ -203,7 +203,7 @@ async function writeIfFirst(filePath: string, content: string, force: boolean): 
 
 export function renderRustToolchain(): string {
   return `[toolchain]
-channel = "1.89.0"
+channel = "1.97.1"
 `;
 }
 
