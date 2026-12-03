@@ -19,6 +19,8 @@ This repository uses two compatibility bands:
 - `cargo-build-sbf`: `3.0.13`
 - platform-tools: `v1.51`
 - bundled SBF rustc: `1.84.1`
+- The sBPF v3 fixture `fixtures/programs/sbpf_v3_noop.so` is built with platform-tools `v1.58`
+  (`cargo build-sbf --tools-version v1.58 --arch v3`, see its README); v1.51 predates the final v3 format.
 
 ### Program workspace pins
 

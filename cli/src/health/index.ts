@@ -89,11 +89,11 @@ export interface AdapterDiscoveryOptions {
 // is WARN, not FAIL — the health check is a hint, not a gate.
 //
 // Off-chain band:
-//   - rust 1.91.1, cargo 1.91.1, node 24.11.1, npm 11.6.2
+//   - rust 1.97.1, cargo 1.97.1, node 24.11.1, npm 11.6.2
 // On-chain band:
 //   - solana 3.0.13, cargo-build-sbf 3.0.13
 //
-// Practical compatibility window kept loose so users on 1.91.x / 24.x
+// Practical compatibility window kept loose so users on 1.97.x / 24.x
 // stay PASS without TOOLCHAIN.md edits whenever a patch lands.
 interface ToolSpec {
   id: string;
@@ -160,33 +160,33 @@ const TOOL_SPECS: ToolSpec[] = [
     id: "rustc",
     bin: "rustc",
     versionArgs: ["--version"],
-    expected: "TOOLCHAIN.md pin: 1.91.1",
+    expected: "TOOLCHAIN.md pin: 1.97.1",
     inBand: (raw) => {
       const parsed = parseMajorMinor(raw);
       if (!parsed) return true; // unknown shape — don't false-fail
-      // Off-chain workspace builds on rustc 1.91.x; warn outside [1.85, 1.99].
-      return parsed.major === 1 && parsed.minor >= 85 && parsed.minor <= 99;
+      // riptide-sim (LiteSVM 0.18.3) declares rust-version 1.97.1; warn below it.
+      return parsed.major === 1 && parsed.minor >= 97;
     },
     missingHint:
-      "install Rust via https://rustup.rs/ — TOOLCHAIN.md pins 1.91.1",
+      "install Rust via https://rustup.rs/ — TOOLCHAIN.md pins 1.97.1",
     driftHint:
-      "off-chain workspace expects rustc ~1.91; older toolchains may fail to build the engine",
+      "riptide-sim needs rustc 1.97.1 or newer (`rustup toolchain install 1.97.1`); generated sim crates pin it in rust-toolchain.toml",
   },
   {
     id: "cargo",
     bin: "cargo",
     versionArgs: ["--version"],
-    expected: "TOOLCHAIN.md pin: 1.91.1",
+    expected: "TOOLCHAIN.md pin: 1.97.1",
     inBand: (raw) => {
       const parsed = parseMajorMinor(raw);
       if (!parsed) return true;
-      // Cargo tracks rustc — accept the same 1.85..=1.99 window.
-      return parsed.major === 1 && parsed.minor >= 85 && parsed.minor <= 99;
+      // Cargo tracks rustc — accept the same window.
+      return parsed.major === 1 && parsed.minor >= 97;
     },
     missingHint:
       "cargo ships with Rust — reinstall Rust via rustup if `cargo` is missing",
     driftHint:
-      "TOOLCHAIN.md pins cargo 1.91.1; cargo tracks rustc, so drift here usually means rustc drift too",
+      "TOOLCHAIN.md pins cargo 1.97.1; cargo tracks rustc, so drift here usually means rustc drift too",
   },
   {
     id: "solana",
