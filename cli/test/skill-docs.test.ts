@@ -497,7 +497,7 @@ test("the Report stage records every Breach with its pinned replay command and a
   const replay = "npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>";
 
   assert.match(body, /\[causal-trace\.md\]\(\.\/causal-trace\.md\)/);
-  for (const field of ["invariant_id", "seed", "replay_command", "causal_trace"]) {
+  for (const field of ["invariant_id", "seed", "coordinate", "replay_command", "causal_trace"]) {
     assert.ok(report.includes(`"${field}"`), `report.md does not document the Breach field ${field}`);
   }
   assert.ok(report.includes(replay), "report.md does not give the pinned replay command");
@@ -509,7 +509,8 @@ test("the Report stage records every Breach with its pinned replay command and a
     cursor = index;
   }
 
-  assert.match(trace, /riptide sim debug \.riptide\/sim --seed <hex> --json/);
+  assert.match(trace, /riptide sim debug \.riptide\/sim --seed <hex> \[--at <axis>=<value> \.\.\.\] --json/);
+  assert.match(trace, /sim_debug_coordinate_required/, "causal-trace.md does not say a sweep replay needs its coordinate");
   assert.match(trace, /`\*\*T<n>\*\*`/);
   assert.doesNotMatch(trace, /not synthesized/, "the gate rejects a Breach without a Causal Trace");
   assert.match(trace, /simulation evidence/);

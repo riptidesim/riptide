@@ -20,16 +20,22 @@ Assessment Context and, verbatim, under `## Breaches` in `assessment.md`
 - The replay log for the Breach's seed:
 
   ```bash
-  riptide sim debug .riptide/sim --seed <hex> --json
+  riptide sim debug .riptide/sim --seed <hex> [--at <axis>=<value> ...] --json
   ```
 
-  This reruns one seed with verbose labelled transaction logging, returned as
+  In a sweep, pass one `--at` per swept axis with the iteration's
+  `parameters`; `sim debug` refuses a swept sim without them
+  (`sim_debug_coordinate_required`). `data.status` is `breached` when the
+  replay fired an invariant, and `data.invariant_fires` and `data.metrics`
+  hold what it recorded: confirm the Breach's invariant is among the fires
+  before tracing it. This reruns one iteration with verbose labelled
+  transaction logging, returned as
   `data.log`. The Breach's replay command in the Assessment is the same
   replay run by the pinned Engine, with the Assessment Context's
   `engine_version`:
 
   ```bash
-  npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>
+  npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex> [--at <axis>=<value> ...]
   ```
 - The run's `guided-sim-run.json` (flow table, labelled transaction outcomes,
   retained failing seed, failure reason) and the review output for the run.

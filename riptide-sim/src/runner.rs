@@ -230,13 +230,18 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 iteration,
                 seed_to_hex(&seed)
             );
+            let coordinate = sweep_point
+                .iter()
+                .flatten()
+                .map(|(name, value)| format!(" at {name}={value}"))
+                .collect::<String>();
             let report = self.run_iteration(iteration, seed, sweep_point);
             if metrics_artifact_filename.is_none() {
                 metrics_artifact_filename = report.metrics_artifact_filename.clone();
             }
             if let Some(error) = &report.error {
                 eprintln!(
-                    "riptide sim failure iteration={} seed={}",
+                    "riptide sim failure iteration={} seed={}{coordinate}",
                     iteration,
                     seed_to_hex(&seed)
                 );
@@ -1093,6 +1098,28 @@ fn dump_tx_log(world: &mut World) {
             eprintln!("  {log}");
         }
     }
+    for line in replay_signal_lines(world) {
+        eprintln!("{line}");
+    }
+}
+
+/// What the iteration recorded besides its transactions, one line each, so a
+/// replay shows the parameters it ran at, its metrics and which invariants
+/// fired.
+fn replay_signal_lines(world: &World) -> Vec<String> {
+    let parameters = world
+        .iteration_parameters()
+        .iter()
+        .map(|(name, value)| format!("riptide sim parameter {name}={value}"));
+    let metrics = world
+        .iteration_metrics()
+        .iter()
+        .map(|(name, value)| format!("riptide sim metric {name}={value}"));
+    let fires = world
+        .iteration_invariant_fires()
+        .iter()
+        .map(|name| format!("riptide sim invariant_fire {name}"));
+    parameters.chain(metrics).chain(fires).collect()
 }
 
 fn panic_message(payload: &Box<dyn Any + Send>) -> String {
@@ -1218,6 +1245,22 @@ mod tests {
     use serde_json::Value;
     use solana_account::Account;
     use solana_system_interface::instruction::transfer;
+
+    #[test]
+    fn replay_signal_lines_name_parameters_metrics_and_fires() {
+        let mut world = World::default();
+        world.record_parameter("donation_multiple", 10.0);
+        world.record_metric("victim_loss_bps", 90.5);
+        world.record_invariant_fire("victim_rounding_loss_below_10_bps");
+        assert_eq!(
+            replay_signal_lines(&world),
+            [
+                "riptide sim parameter donation_multiple=10",
+                "riptide sim metric victim_loss_bps=90.5",
+                "riptide sim invariant_fire victim_rounding_loss_below_10_bps",
+            ]
+        );
+    }
 
     #[derive(Default)]
     struct CounterSim {

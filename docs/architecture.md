@@ -224,8 +224,10 @@ simulation runs:
   `sh -n` without executing it, and emit reviewer markdown or `--json`
   with retained seed, flow counts, labelled transaction outcomes, the
   compact flow trace, failure reason, and rerun command.
-- **`riptide sim debug <path> --seed <hex>`** reruns one seed with
-  verbose labelled transaction logging.
+- **`riptide sim debug <path> --seed <hex> [--at <axis>=<value> ...]`**
+  reruns one iteration with verbose labelled transaction logging. A sweep
+  iteration is a seed at a coordinate, so a swept sim needs one `--at` per
+  axis.
 
 These surfaces are **simulation evidence**, not audit signoff. A run
 result describes the declared simulation run, not a security

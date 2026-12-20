@@ -43,9 +43,20 @@ export function pinnedEngineCommand(engineVersion: string, args: string): string
   return `npx --yes ${ENGINE_PACKAGE}@${engineVersion} ${args}`;
 }
 
-/** The exact seed replay command for a Breach: `sim debug` on the Workspace's sim crate, run by the pinned Engine. */
-export function breachReplayCommand(engineVersion: string, seed: string): string {
-  return pinnedEngineCommand(engineVersion, `sim debug .riptide/sim --seed ${seed}`);
+/**
+ * The exact replay command for a Breach: `sim debug` on the Workspace's sim
+ * crate, run by the pinned Engine, at the seed and, in a sweep, the coordinate
+ * the iteration ran at, one `--at` per axis in the order the Breach names them.
+ */
+export function breachReplayCommand(
+  engineVersion: string,
+  seed: string,
+  coordinate: Record<string, number> = {}
+): string {
+  const at = Object.entries(coordinate)
+    .map(([axis, value]) => ` --at ${axis}=${value}`)
+    .join("");
+  return pinnedEngineCommand(engineVersion, `sim debug .riptide/sim --seed ${seed}${at}`);
 }
 
 /** A Causal Trace cites ticks as `T<n>` (`**T4**`, `T3–T7`). */
@@ -110,6 +121,8 @@ export const AssessmentContextSchema = z.object({
       .object({
         invariant_id: text,
         seed: z.string().regex(/^[0-9a-fA-F]+$/, "must be the hex seed the run reported"),
+        // The iteration's swept parameters; required when the run swept any axis.
+        coordinate: z.record(z.string(), z.number().finite()).optional(),
         replay_command: z.string().optional(),
         causal_trace: z.string().optional()
       })
@@ -174,7 +187,10 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
   const context = await checkContext(at, problems);
   if (context !== null) {
     checkEngineVersion(context.engine_version, ASSESSMENT_CONTEXT_FILE, at, problems);
-    if (model !== null) checkRerunCommands(model, context.engine_version, at, problems);
+    if (model !== null) {
+      checkRerunCommands(model, context.engine_version, at, problems);
+      checkBreachCoordinates(model, context, at.rerun, problems);
+    }
   }
   await checkReport(at, digest, context, problems);
 
@@ -401,6 +417,40 @@ function checkInvariants(context: AssessmentContext, rerun: string, problems: Co
  * Engine and a Causal Trace that cites ticks and the transactions of
  * exercised instructions.
  */
+/**
+ * A sweep iteration is a seed at a coordinate, so a Breach in a swept run
+ * names its coordinate over exactly the axes the Engine Output's surface swept;
+ * a seed alone replays the flows at no sweep value.
+ */
+function checkBreachCoordinates(
+  model: AssessmentModel,
+  context: AssessmentContext,
+  rerun: string,
+  problems: CommandError[]
+): void {
+  const swept = (model.surface?.axes ?? []).map((axis) => axis.name);
+  for (const breach of context.breaches) {
+    const named = Object.keys(breach.coordinate ?? {});
+    const missing = swept.filter((axis) => !named.includes(axis));
+    const unknown = named.filter((axis) => !swept.includes(axis));
+    if (missing.length === 0 && unknown.length === 0) continue;
+    const wrong = [
+      missing.length > 0 ? `lacks ${missing.join(", ")}` : null,
+      unknown.length > 0 ? `names ${unknown.join(", ")}, which the run did not sweep` : null
+    ]
+      .filter(Boolean)
+      .join(" and ");
+    problems.push({
+      code: "validate_breach_coordinate_mismatch",
+      message: `Breach of invariant ${JSON.stringify(breach.invariant_id)} at seed ${breach.seed} has a coordinate that ${wrong} (swept: ${swept.join(", ") || "none"})`,
+      next:
+        swept.length > 0
+          ? `set its coordinate to the iteration's \`parameters\` from guided-sim-run.json (${swept.map((axis) => `"${axis}": <value>`).join(", ")}), ${rerun}`
+          : `drop its coordinate: the run swept no axis, ${rerun}`
+    });
+  }
+}
+
 function checkBreaches(context: AssessmentContext, rerun: string, problems: CommandError[]): void {
   const { invariants, breaches, engine_version } = context;
   const breached = new Set(breaches.map((breach) => breach.invariant_id));
@@ -432,7 +482,7 @@ function checkBreaches(context: AssessmentContext, rerun: string, problems: Comm
       });
     }
 
-    const replay = breachReplayCommand(engine_version, breach.seed);
+    const replay = breachReplayCommand(engine_version, breach.seed, breach.coordinate);
     if (!breach.replay_command?.trim()) {
       problems.push({
         code: "validate_breach_replay_missing",
@@ -447,7 +497,10 @@ function checkBreaches(context: AssessmentContext, rerun: string, problems: Comm
       });
     }
 
-    const debug = `riptide sim debug .riptide/sim --seed ${breach.seed} --json`;
+    const at = Object.entries(breach.coordinate ?? {})
+      .map(([axis, value]) => ` --at ${axis}=${value}`)
+      .join("");
+    const debug = `riptide sim debug .riptide/sim --seed ${breach.seed}${at} --json`;
     if (!breach.causal_trace?.trim()) {
       problems.push({
         code: "validate_breach_causal_trace_missing",
@@ -544,7 +597,7 @@ function checkBreachesSection(
   }
   const listed = sectionBody(markdown, "Breaches");
   for (const breach of context.breaches) {
-    const replay = breachReplayCommand(context.engine_version, breach.seed);
+    const replay = breachReplayCommand(context.engine_version, breach.seed, breach.coordinate);
     if (!listed.includes(replay)) {
       problems.push({
         code: "validate_report_breach_unlisted",

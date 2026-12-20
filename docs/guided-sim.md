@@ -205,6 +205,9 @@ payloads include stable `trace_summary`, `first_failure`, and
 
 `sim debug --seed <hex>` replays one retained seed with verbose labelled
 transaction logging; the Skill writes each Breach's Causal Trace from it.
+In a sweep, add `--at <axis>=<value>` per axis with the iteration's
+`parameters` from `guided-sim-run.json`: the same seed at another coordinate
+is another iteration, and `sim debug` refuses a swept sim without them.
 
 ## Refresh generated files
 

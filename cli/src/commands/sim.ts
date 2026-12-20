@@ -160,6 +160,12 @@ export function createSimCommand(deps: SimCommandDeps = {}): Command {
     .description("Run one seed with verbose labelled transaction logging")
     .argument("[path]", "Simulation crate path", ".riptide/sim")
     .requiredOption("--seed <hex>", "Deterministic seed as hex")
+    .option(
+      "--at <name=value>",
+      "Sweep coordinate of the iteration to replay; repeat once per [sim.sweep] axis",
+      (value: string, previous: string[]) => [...previous, value],
+      [] as string[]
+    )
     .option("--json", "Emit the result as a command envelope", false)
     .action(async (simPath: string, options: SimDebugOptions) => {
       process.exitCode = await runSimDebug(simPath, options, deps);
@@ -423,10 +429,13 @@ export interface RunOptions extends JsonOption {
   debug?: boolean;
   out?: string;
   firingCheck?: boolean;
+  at?: string[];
 }
 
 export interface SimDebugOptions extends JsonOption {
   seed: string;
+  /** `name=value` per swept axis: the coordinate the seed ran at. */
+  at?: string[];
 }
 
 export interface ForkOptions extends JsonOption {
@@ -609,8 +618,19 @@ async function runCargoSim(
   if (options.debug) args.push("--debug");
   if (options.out) args.push("--out", path.resolve(io.cwd, options.out));
 
+  // A sweep iteration is a seed at a coordinate: a debug replay of a sweep
+  // runs its one seed as a one-value sweep at the coordinate `--at` names, so
+  // the flows read the same `sweep_value` they read in the run.
+  if (options.debug) {
+    const declared = await readSweepConfig(path.join(cwd, "Riptide.toml"));
+    const coordinate = resolveReplayCoordinate(declared, options.at ?? []);
+    if ("error" in coordinate) return fail(coordinate.error, 2);
+    for (const [name, value] of coordinate.axes) args.push("--sweep", `${name}=${value}`);
+    if (coordinate.axes.length > 0) args.push("--seeds-per-value", "1");
+  }
+
   // Manifest-primary parameter sweep: if Riptide.toml declares [sim.sweep],
-  // forward it to the runner. Skipped in --debug (single-seed) mode.
+  // forward it to the runner.
   const sweep =
     options.debug || firingCheck ? null : await readSweepConfig(path.join(cwd, "Riptide.toml"));
   if (sweep) {
@@ -680,16 +700,21 @@ async function runCargoSim(
 
   if (firingCheck) return reportFiringCheck(run, simPath, cwd, io);
 
-  const failingSeed = /^riptide sim failure iteration=\d+ seed=([0-9a-fA-F]+)$/m.exec(run.log)?.[1];
+  const failureLine = /^riptide sim failure iteration=\d+ seed=([0-9a-fA-F]+)((?: at \S+=\S+)*)$/m.exec(run.log);
+  const failingSeed = failureLine?.[1];
+  const failingCoordinate = parseFailureCoordinate(failureLine?.[2] ?? "");
   if (command === "sim debug") {
     if (run.code === 0 || failingSeed) {
+      const signals = replaySignals(run.log);
+      const status = run.code !== 0 ? "failed" : signals.invariant_fires.length > 0 ? "breached" : "passed";
       stdout(
         renderEnvelope(
           successEnvelope("sim debug", {
             crate: cwd,
             seed: options.seed ?? null,
-            status: run.code === 0 ? "passed" : "failed",
+            status,
             failure: run.code === 0 ? null : runnerError(run.log),
+            ...signals,
             log: lines(run.log)
           })
         )
@@ -707,14 +732,16 @@ async function runCargoSim(
       crate: cwd,
       out: outDir,
       failing_seed: failingSeed ?? null,
+      failing_coordinate: failingCoordinate.length > 0 ? Object.fromEntries(failingCoordinate) : null,
       log_tail: tailLines(run.log, LOG_TAIL_LINES)
     };
     if (!failingSeed) return fail(runnerFailure(run, command, simPath), run.code, data);
+    const atFlags = failingCoordinate.map(([name, value]) => ` --at ${name}=${value}`).join("");
     return fail(
       {
         code: "sim_run_failed",
         message: `iteration failed at seed ${failingSeed}: ${runnerError(run.log) ?? `sim exited with code ${run.code}`}`,
-        next: `replay the failing seed with \`riptide sim debug ${simPath} --seed ${failingSeed} --json\`, then repair the flow or invariant its log names`
+        next: `replay the failing seed with \`riptide sim debug ${simPath} --seed ${failingSeed}${atFlags} --json\`, then repair the flow or invariant its log names`
       },
       run.code,
       data
@@ -808,6 +835,72 @@ function describeSweep(sweep: SweepConfig): string {
       ? `${axes[0]!.name} over ${axes[0]!.values.length} value(s)`
       : `${axes.length} axes (${axes.map((axis) => axis.name).join(", ")}) over ${coordinates} coordinate(s)`;
   return `${description} x ${sweep.seedsPerValue} seed(s)`;
+}
+
+/**
+ * The coordinate a debug replay runs its seed at: one `name=value` per axis
+ * the sim's `[sim.sweep]` declares, in declared order. A sim without a sweep
+ * takes none.
+ */
+function resolveReplayCoordinate(
+  sweep: SweepConfig | null,
+  at: string[]
+): { axes: Array<[string, number]> } | { error: CommandError } {
+  const axisNames = sweep ? sweepAxes(sweep).map((axis) => axis.name) : [];
+  const given = new Map<string, number>();
+  for (const entry of at) {
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)=(-?\d+(?:\.\d+)?(?:e-?\d+)?)$/.exec(entry);
+    const name = match?.[1];
+    const value = match ? Number(match[2]) : Number.NaN;
+    if (!name || !Number.isFinite(value) || !axisNames.includes(name)) {
+      return {
+        error: {
+          code: "sim_debug_coordinate_invalid",
+          message: `--at ${entry} does not name a declared sweep axis with a number (declared: ${axisNames.join(", ") || "none"})`,
+          next: axisNames.length > 0
+            ? `pass ${axisNames.map((axis) => `--at ${axis}=<value>`).join(" ")} with the iteration's parameters`
+            : "drop --at: this sim declares no [sim.sweep]"
+        }
+      };
+    }
+    given.set(name, value);
+  }
+  const missing = axisNames.filter((name) => !given.has(name));
+  if (missing.length > 0) {
+    return {
+      error: {
+        code: "sim_debug_coordinate_required",
+        message: `this sim sweeps ${axisNames.join(", ")}, so a seed alone does not identify an iteration; without the coordinate the replay runs the flows at no sweep value`,
+        next: `pass ${missing.map((axis) => `--at ${axis}=<value>`).join(" ")}, taking each value from the iteration's \`parameters\` in guided-sim-run.json`
+      }
+    };
+  }
+  return { axes: axisNames.map((name) => [name, given.get(name)!]) };
+}
+
+/** The parameters, metrics and invariant fires a replayed iteration recorded, from the runner's signal lines. */
+function replaySignals(log: string): {
+  parameters: Record<string, number>;
+  metrics: Record<string, number>;
+  invariant_fires: string[];
+} {
+  const named = (kind: string) =>
+    Object.fromEntries(
+      [...log.matchAll(new RegExp(`^riptide sim ${kind} (\\S+)=(\\S+)$`, "gm"))].map((match) => [
+        match[1]!,
+        Number(match[2])
+      ])
+    );
+  return {
+    parameters: named("parameter"),
+    metrics: named("metric"),
+    invariant_fires: [...log.matchAll(/^riptide sim invariant_fire (\S+)$/gm)].map((match) => match[1]!)
+  };
+}
+
+/** `[name, value]` pairs from a runner failure line's ` at name=value` suffix. */
+function parseFailureCoordinate(suffix: string): Array<[string, number]> {
+  return [...suffix.matchAll(/ at (\S+?)=(\S+)/g)].map((match) => [match[1]!, Number(match[2])]);
 }
 
 function spawnCargo(

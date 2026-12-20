@@ -1,0 +1,136 @@
+// A sweep iteration is a seed *and* a coordinate. `sim debug` replays one
+// only when it is given both, and every replay command the Engine prints for
+// a sweep names the coordinate, so a Breach's replay reproduces the Breach.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import type { CommandIO } from "../src/contract/index.js";
+import { runSimDebug, runSimRun } from "../src/commands/sim.js";
+
+interface Envelope {
+  ok: boolean;
+  data?: Record<string, unknown>;
+  error?: { code: string; message: string; next: string };
+}
+
+async function drive(cwd: string, run: (io: Required<CommandIO>) => Promise<number>) {
+  let stdout = "";
+  const exitCode = await run({
+    cwd,
+    stdoutWrite: (chunk) => {
+      stdout += chunk;
+    },
+    stderrWrite: () => {}
+  });
+  return { exitCode, envelope: JSON.parse(stdout) as Envelope };
+}
+
+/** Echoes the runner arguments it was given as a log line. */
+const ECHO_ARGS_MAIN = [
+  "fn main() {",
+  "    let args: Vec<String> = std::env::args().skip(1).collect();",
+  '    eprintln!("riptide sim iteration=0 seed=ab");',
+  '    eprintln!("runner-args {}", args.join(" "));',
+  "}",
+  ""
+].join("\n");
+
+/** Fails its fourth iteration, the way the runner reports a sweep failure. */
+const SWEEP_FAILING_MAIN = [
+  "fn main() {",
+  '    eprintln!("riptide sim iteration=3 seed=ab13");',
+  '    eprintln!("riptide sim failure iteration=3 seed=ab13 at donation_multiple=10");',
+  '    eprintln!("riptide sim: invariant solvency failed");',
+  "    std::process::exit(1);",
+  "}",
+  ""
+].join("\n");
+
+async function sweepCrate(main: string): Promise<string> {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "riptide-replay-coordinate-"));
+  const dir = path.join(cwd, ".riptide", "sim");
+  await mkdir(path.join(dir, "src"), { recursive: true });
+  await writeFile(
+    path.join(dir, "Cargo.toml"),
+    '[package]\nname = "stand-in-sim"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n',
+    "utf8"
+  );
+  await writeFile(path.join(dir, "src", "main.rs"), main, "utf8");
+  await writeFile(
+    path.join(dir, "Riptide.toml"),
+    '[sim.sweep]\nname = "donation_multiple"\nvalues = [0, 1, 10]\nseeds_per_value = 2\n',
+    "utf8"
+  );
+  return cwd;
+}
+
+test("sim debug on a sweep without --at refuses, naming the axis to pin", async () => {
+  const cwd = await sweepCrate(ECHO_ARGS_MAIN);
+  const { exitCode, envelope } = await drive(cwd, (io) =>
+    runSimDebug(".riptide/sim", { seed: "ab", json: true }, io)
+  );
+  assert.equal(envelope.ok, false);
+  assert.equal(exitCode, 2);
+  assert.equal(envelope.error?.code, "sim_debug_coordinate_required");
+  assert.match(envelope.error!.next, /--at donation_multiple=<value>/);
+});
+
+test("sim debug --at replays the seed at that coordinate", async () => {
+  const cwd = await sweepCrate(ECHO_ARGS_MAIN);
+  const { envelope } = await drive(cwd, (io) =>
+    runSimDebug(".riptide/sim", { seed: "ab", at: ["donation_multiple=10"], json: true }, io)
+  );
+  assert.equal(envelope.ok, true, JSON.stringify(envelope.error));
+  const echoed = (envelope.data!.log as string[]).find((line) => line.startsWith("runner-args "));
+  assert.ok(echoed, JSON.stringify(envelope.data!.log));
+  assert.match(echoed, /--seed ab/);
+  assert.match(echoed, /--sweep donation_multiple=10 --seeds-per-value 1/);
+});
+
+/** Replays a breaching iteration: it passes, but records metrics and a fire. */
+const BREACHING_MAIN = [
+  "fn main() {",
+  '    eprintln!("riptide sim iteration=0 seed=ab");',
+  '    eprintln!("tx label=donate ok=true");',
+  '    eprintln!("riptide sim parameter donation_multiple=10");',
+  '    eprintln!("riptide sim metric victim_loss_bps=90.5");',
+  '    eprintln!("riptide sim invariant_fire victim_rounding_loss_below_10_bps");',
+  "}",
+  ""
+].join("\n");
+
+test("sim debug reports the replayed iteration's parameters, metrics and invariant fires", async () => {
+  const cwd = await sweepCrate(BREACHING_MAIN);
+  const { envelope } = await drive(cwd, (io) =>
+    runSimDebug(".riptide/sim", { seed: "ab", at: ["donation_multiple=10"], json: true }, io)
+  );
+  assert.equal(envelope.ok, true, JSON.stringify(envelope.error));
+  assert.equal(envelope.data!.status, "breached");
+  assert.deepEqual(envelope.data!.parameters, { donation_multiple: 10 });
+  assert.deepEqual(envelope.data!.metrics, { victim_loss_bps: 90.5 });
+  assert.deepEqual(envelope.data!.invariant_fires, ["victim_rounding_loss_below_10_bps"]);
+});
+
+test("sim debug --at rejects an axis the sweep does not declare", async () => {
+  const cwd = await sweepCrate(ECHO_ARGS_MAIN);
+  const { envelope } = await drive(cwd, (io) =>
+    runSimDebug(".riptide/sim", { seed: "ab", at: ["price_drop_bps=10"], json: true }, io)
+  );
+  assert.equal(envelope.error?.code, "sim_debug_coordinate_invalid");
+  assert.match(envelope.error!.message, /price_drop_bps/);
+});
+
+test("sim run on a sweep names the failing coordinate in the replay command", async () => {
+  const cwd = await sweepCrate(SWEEP_FAILING_MAIN);
+  const { envelope } = await drive(cwd, (io) => runSimRun(".riptide/sim", { json: true }, io));
+  assert.equal(envelope.error?.code, "sim_run_failed");
+  assert.match(
+    envelope.error!.next,
+    /riptide sim debug \.riptide\/sim --seed ab13 --at donation_multiple=10 --json/
+  );
+  assert.deepEqual(envelope.data!.failing_coordinate, { donation_multiple: 10 });
+});

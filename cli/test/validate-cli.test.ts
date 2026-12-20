@@ -31,7 +31,7 @@ const PINNED_INPUT = {
   ]
 };
 const EXAMPLE_SEED = "0000000000000000000000000000000000000000000000000000000000000003";
-const EXAMPLE_REPLAY = `${ENGINE} sim debug .riptide/sim --seed ${EXAMPLE_SEED}`;
+const EXAMPLE_REPLAY = `${ENGINE} sim debug .riptide/sim --seed ${EXAMPLE_SEED} --at collateral_price_drop_bps=300`;
 
 interface Envelope {
   schema_version: string;
@@ -470,7 +470,7 @@ test("validate --json: a Breach with no Causal Trace is rejected", async () => {
     await editContext(cwd, (context) => edit(context.breaches[0]));
     const envelope = await assertRejected(cwd, "validate_breach_causal_trace_missing");
     assert.match(envelope.error!.message, /Breach of invariant "utilization_bound" at seed 0+3 has no Causal Trace/);
-    assert.match(envelope.error!.next, /riptide sim debug \.riptide\/sim --seed 0+3 --json/);
+    assert.match(envelope.error!.next, /riptide sim debug \.riptide\/sim --seed 0+3 --at collateral_price_drop_bps=300 --json/);
   }
 });
 
@@ -498,7 +498,8 @@ test("validate --json: a replay command that is not the seed's replay against th
   for (const replay of [
     `riptide sim debug .riptide/sim --seed ${EXAMPLE_SEED}`,
     `npx --yes @riptidesim/cli@0.11.0 sim debug .riptide/sim --seed ${EXAMPLE_SEED}`,
-    EXAMPLE_REPLAY.replace(/3$/, "4"),
+    EXAMPLE_REPLAY.replace(/3 --at/, "4 --at"),
+    EXAMPLE_REPLAY.replace(/ --at \S+$/, ""),
     `${EXAMPLE_REPLAY} --json`
   ]) {
     const cwd = await validWorkspace();
@@ -506,6 +507,25 @@ test("validate --json: a replay command that is not the seed's replay against th
     const envelope = await assertRejected(cwd, "validate_breach_replay_unpinned");
     assert.ok(envelope.error!.next.includes(EXAMPLE_REPLAY), envelope.error!.next);
   }
+});
+
+test("validate --json: a Breach in a sweep names its coordinate over exactly the swept axes", async () => {
+  const missing = await validWorkspace();
+  await editContext(missing, (context) => delete context.breaches[0].coordinate);
+  let envelope = await assertRejected(missing, "validate_breach_coordinate_mismatch");
+  assert.match(problemOf(envelope, "validate_breach_coordinate_mismatch").message, /collateral_price_drop_bps/);
+
+  const extra = await validWorkspace();
+  await editContext(extra, (context) => (context.breaches[0].coordinate.oracle_lag_ticks = 2));
+  envelope = await assertRejected(extra, "validate_breach_coordinate_mismatch");
+  assert.match(problemOf(envelope, "validate_breach_coordinate_mismatch").message, /oracle_lag_ticks/);
+});
+
+test("validate --json: the replay command pins the Breach's coordinate", async () => {
+  const cwd = await validWorkspace();
+  await editContext(cwd, (context) => (context.breaches[0].coordinate.collateral_price_drop_bps = 0));
+  const { next } = problemOf(await assertRejected(cwd, "validate_breach_replay_unpinned"), "validate_breach_replay_unpinned");
+  assert.ok(next.includes("--at collateral_price_drop_bps=0"), next);
 });
 
 test("validate --json: a breached invariant needs a Breach, and a Breach needs a breached invariant", async () => {

@@ -133,8 +133,12 @@ every one of them: each writes one envelope to stdout, and on failure its
 - `riptide sim run <sim-dir> [--iterations N] [--flows N] [--seed HEX] --out <dir> --json`
   — run the sweep declared in `[sim.sweep]`. A compile error is
   `sim_build_failed`; a failing iteration is `sim_run_failed` with its seed.
-- `riptide sim debug <sim-dir> --seed <hex> --json` — replay one seed with
-  verbose labelled transaction logging, returned as `data.log`.
+- `riptide sim debug <sim-dir> --seed <hex> [--at <axis>=<value> ...] --json`
+  — replay one iteration with verbose labelled transaction logging, returned
+  as `data.log`, plus the `data.parameters`, `data.metrics` and
+  `data.invariant_fires` it recorded; `data.status` is `breached` when an
+  invariant fired. A swept sim needs one `--at` per axis: the iteration's
+  `parameters`.
 - `riptide sim surface <artifact-dir> --sim <sim-dir> --json` — build the cartography
   root the Assessment reads.
 - `riptide sim fork --address <pubkey> --out <path> --json` — fetch or reuse an

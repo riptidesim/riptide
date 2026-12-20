@@ -212,7 +212,8 @@ shape is versioned by `schema_version`; every string is non-empty:
     {
       "invariant_id": "...",
       "seed": "<hex>",
-      "replay_command": "npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>",
+      "coordinate": { "<axis>": 0 },
+      "replay_command": "npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex> --at <axis>=<value>",
       "causal_trace": "..."
     }
   ]
@@ -241,14 +242,22 @@ shape is versioned by `schema_version`; every string is non-empty:
   `held` or `breached`; any other is `gap`, with a Gap whose `subject` is
   its ID.
 - `breaches` holds one entry per **Breach**: a `fired` invariant that failed
-  during the run, at the seed the run reported for it (`sim_run_failed` names
-  it, and so does `retained_failing_seed` in `guided-sim-run.json`). Every
+  during the run, at the iteration the run reported for it. In a sweep a
+  failing iteration does not stop the run: the Breach is an entry of
+  `iterations` in `guided-sim-run.json` whose `invariant_fires` names the
+  invariant, and `seed` and `coordinate` are that entry's `seed` and
+  `parameters`. Without a sweep, `sim_run_failed` names the seed and there
+  is no `coordinate`. Every
   `breached` invariant has at least one Breach, and every Breach names a
   `breached` invariant. Empty when nothing breached.
+- `coordinate` is required when the run swept, over exactly the swept axes:
+  a seed alone replays the flows at no sweep value, which is a different
+  iteration.
 - `replay_command` is exactly
-  `npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>`,
-  with this file's `engine_version` and the Breach's `seed`, so the replay
-  runs the pinned Engine rather than whatever is installed.
+  `npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>`
+  followed by ` --at <axis>=<value>` for each `coordinate` entry in the order
+  written, with this file's `engine_version`, so the replay runs the pinned
+  Engine rather than whatever is installed.
 - `causal_trace` is the Causal Trace, written from the replay log and citing
   ticks as `**T<n>**` and the transactions of exercised instructions (see
   [causal-trace.md](./causal-trace.md)).
