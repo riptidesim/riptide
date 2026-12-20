@@ -13,8 +13,9 @@ name: ci
 #      checksum step and the workflow exits loudly.
 #   3. Builds + tests the TypeScript CLI: `cd cli && npm ci && npm test`
 #      (npm test runs the build first, then the node test runner).
-#   4. Runs the Rust workspace tests: `cargo test --workspace`
-#      (riptide-sim + riptide-sim-macros).
+#   4. Checks Rust formatting and lints (`cargo fmt --check`,
+#      `cargo clippy -D warnings`), then runs the Rust workspace tests:
+#      `cargo test --workspace` (riptide-sim + riptide-sim-macros).
 #
 # Supply-chain posture:
 #   - Every `uses:` reference is pinned to an immutable commit SHA
@@ -61,11 +62,14 @@ jobs:
         # actions/checkout v4.2.2
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      - name: Install Rust toolchain (stable)
-        # dtolnay/rust-toolchain @stable branch as of 2026-04-22
+      - name: Install Rust toolchain (riptide-sim's pinned rustc)
+        # dtolnay/rust-toolchain @stable branch as of 2026-04-22. The
+        # toolchain matches riptide-sim's rust-version, so a new stable
+        # release cannot add clippy lints that fail an unchanged tree.
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
-          toolchain: stable
+          toolchain: 1.97.1
+          components: rustfmt, clippy
 
       - name: Install Solana CLI (pinned + checksum-verified)
         run: |
@@ -112,6 +116,12 @@ jobs:
           # builds the TypeScript CLI, then runs the node test runner.
           npm ci --ignore-scripts
           npm test
+
+      - name: Check Rust formatting and lints
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Rust workspace tests
         run: |

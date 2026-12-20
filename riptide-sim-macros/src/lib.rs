@@ -47,21 +47,17 @@ fn expand_riptide_sim(mut item: ItemImpl) -> Result<proc_macro2::TokenStream> {
             continue;
         };
         let markers = take_markers(method)?;
-        if markers.init {
-            if init_method.replace(method.sig.ident.clone()).is_some() {
-                return Err(Error::new_spanned(
-                    &method.sig.ident,
-                    "duplicate #[init] method",
-                ));
-            }
+        if markers.init && init_method.replace(method.sig.ident.clone()).is_some() {
+            return Err(Error::new_spanned(
+                &method.sig.ident,
+                "duplicate #[init] method",
+            ));
         }
-        if markers.end {
-            if end_method.replace(method.sig.ident.clone()).is_some() {
-                return Err(Error::new_spanned(
-                    &method.sig.ident,
-                    "duplicate #[end] method",
-                ));
-            }
+        if markers.end && end_method.replace(method.sig.ident.clone()).is_some() {
+            return Err(Error::new_spanned(
+                &method.sig.ident,
+                "duplicate #[end] method",
+            ));
         }
         if markers.violations
             && violations_method
@@ -78,13 +74,13 @@ fn expand_riptide_sim(mut item: ItemImpl) -> Result<proc_macro2::TokenStream> {
         }
     }
 
-    let init_method = init_method
-        .ok_or_else(|| Error::new_spanned(&item.impl_token, "missing #[init] method"))?;
+    let init_method =
+        init_method.ok_or_else(|| Error::new_spanned(item.impl_token, "missing #[init] method"))?;
     let end_method =
-        end_method.ok_or_else(|| Error::new_spanned(&item.impl_token, "missing #[end] method"))?;
+        end_method.ok_or_else(|| Error::new_spanned(item.impl_token, "missing #[end] method"))?;
     if flows.is_empty() {
         return Err(Error::new_spanned(
-            &item.impl_token,
+            item.impl_token,
             "missing #[flow] method",
         ));
     }

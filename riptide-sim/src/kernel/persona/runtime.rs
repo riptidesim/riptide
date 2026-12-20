@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rand::{rngs::StdRng, SeedableRng};
 
-use crate::kernel::types::{ObservationValue, Policy};
+use crate::kernel::types::ObservationValue;
 
 use super::{
     policy::{choose_best, score_actions, Decision, RuntimeAction},
@@ -85,45 +85,6 @@ impl AgentRuntime {
         }
     }
 
-    pub fn observe(
-        &self,
-        tick: u32,
-        policy: &Policy,
-        agent: &Agent,
-        oracle_price: f64,
-        start_price: f64,
-        utilization: f64,
-        available_liquidity: f64,
-        custom_observations: BTreeMap<String, ObservationValue>,
-    ) -> AgentObservation {
-        let equity = agent.equity(oracle_price);
-        let drawdown = if agent.peak_equity <= 0.0 {
-            0.0
-        } else {
-            ((agent.peak_equity - equity) / agent.peak_equity).max(0.0)
-        };
-        let exposure_limit = policy.max_exposure.max(0.01);
-        // TODO: Replace this market-wide liquidation proxy with target-specific
-        // health-factor checks once the harness exposes counterparties.
-        let can_liquidate = utilization > exposure_limit && oracle_price < start_price;
-
-        AgentObservation {
-            tick,
-            oracle_price,
-            utilization,
-            price_drop_from_start: if start_price > 0.0 {
-                ((start_price - oracle_price) / start_price).max(0.0)
-            } else {
-                0.0
-            },
-            portfolio_drawdown: drawdown,
-            available_liquidity,
-            liquidation_threshold: DEFAULT_LIQUIDATION_THRESHOLD,
-            can_liquidate,
-            custom_observations,
-        }
-    }
-
     pub fn evaluate_triggers(
         &mut self,
         agent: &mut Agent,
@@ -150,7 +111,7 @@ impl AgentRuntime {
             }
         }
 
-        fired.sort_by(|left, right| right.severity.cmp(&left.severity));
+        fired.sort_by_key(|trigger| std::cmp::Reverse(trigger.severity));
         fired
     }
 
@@ -297,23 +258,5 @@ mod tests {
         let observation = AgentObservation::new(1, 5.0, 0.4, 0.0, 0.0, 1_000.0);
 
         assert_eq!(observation.exposure_ratio(&agent), f64::INFINITY);
-    }
-
-    #[test]
-    fn price_drop_from_start_uses_actual_start_price() {
-        let runtime = AgentRuntime::new(11);
-        let agent = Agent::new("agent", policy("panic", 0.4, 0.4), 500.0);
-        let observation = runtime.observe(
-            1,
-            &agent.policy,
-            &agent,
-            0.25,
-            0.5,
-            0.4,
-            1_000.0,
-            BTreeMap::new(),
-        );
-
-        assert_eq!(observation.price_drop_from_start, 0.5);
     }
 }

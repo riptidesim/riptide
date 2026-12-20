@@ -75,7 +75,7 @@ pub fn seed_from_hex(raw: &str) -> anyhow::Result<[u8; 32]> {
             trimmed.len()
         );
     }
-    if trimmed.len() % 2 != 0 {
+    if !trimmed.len().is_multiple_of(2) {
         anyhow::bail!("seed hex must have an even number of characters");
     }
     let mut seed = [0u8; 32];

@@ -559,7 +559,7 @@ fn parse_account_data(value: &Value) -> Result<Vec<u8>> {
     bail!("account data must be a base64 string or [base64, encoding] array")
 }
 
-fn required_u64<'a>(value: &'a Value, field: &str) -> Result<u64> {
+fn required_u64(value: &Value, field: &str) -> Result<u64> {
     value
         .get(field)
         .and_then(Value::as_u64)

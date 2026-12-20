@@ -95,7 +95,7 @@ pub fn evaluate_trigger(
         condition_label: label(&trigger.condition),
         score_boost: trigger
             .weight_boost
-            .unwrap_or_else(|| trigger.severity as f64 * 0.1),
+            .unwrap_or(trigger.severity as f64 * 0.1),
     })
 }
 
