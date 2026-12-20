@@ -14,8 +14,8 @@ import { buildHealthReport } from "../src/health/index.js";
 const HEALTHY_VERSIONS: Record<string, string | undefined> = {
   node: "v24.11.1",
   npm: "11.6.2",
-  rustc: "rustc 1.91.1 (abc123 2026-04-01)",
-  cargo: "cargo 1.91.1 (def456 2026-04-01)",
+  rustc: "rustc 1.97.1 (abc123 2026-04-01)",
+  cargo: "cargo 1.97.1 (def456 2026-04-01)",
   solana: "solana-cli 3.0.13 (channel: stable)",
   "cargo-build-sbf": "solana-cargo-build-sbf 3.0.13",
 };

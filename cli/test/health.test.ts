@@ -43,8 +43,8 @@ function fakeProbe(versions: Record<string, string | undefined>) {
 const HEALTHY_VERSIONS = {
   node: "v24.11.1",
   npm: "11.6.2",
-  rustc: "rustc 1.91.1 (abc123 2026-04-01)",
-  cargo: "cargo 1.91.1 (def456 2026-04-01)",
+  rustc: "rustc 1.97.1 (abc123 2026-04-01)",
+  cargo: "cargo 1.97.1 (def456 2026-04-01)",
   solana: "solana-cli 3.0.13 (channel: stable)",
   "cargo-build-sbf": "solana-cargo-build-sbf 3.0.13",
 };
@@ -591,6 +591,34 @@ test("readiness health: drifted Rust version → WARN, no FAIL", async () => {
   assert.match(out, /WARN/);
   assert.match(out, /rustc/);
   assert.doesNotMatch(out, /Verdict: FAIL/);
+});
+
+test("readiness health: rustc 1.91, below riptide-sim's 1.97.1, → WARN naming the pin", async () => {
+  const { cwd } = await setupRepo({ layout: "monorepo" });
+  let out = "";
+  const exit = await runReadiness(
+    ".",
+    {},
+    {
+      cwd,
+      stdoutWrite: (c) => { out += c; },
+      stderrWrite: () => {},
+      color: false,
+      buildHealth: (input) =>
+        buildHealthReport({
+          ...input,
+          probeTool: fakeProbe({
+            ...HEALTHY_VERSIONS,
+            rustc: "rustc 1.91.1 (ed61e7d7e 2025-11-07)",
+            cargo: "cargo 1.91.1 (ea2d97820 2025-10-10)",
+          }),
+        }),
+    }
+  );
+  assert.equal(exit, 0);
+  assert.match(out, /Verdict: WARN/);
+  assert.match(out, /WARN  rustc/);
+  assert.match(out, /1\.97\.1/);
 });
 
 test("readiness health: discovered adapter with broken instruction → lint FAIL → health exit 2", async () => {
