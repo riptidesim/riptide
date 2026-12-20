@@ -95,6 +95,10 @@ pub enum SweepManifest {
 #[serde(deny_unknown_fields)]
 pub struct SingleAxisSweepManifest {
     pub name: String,
+    /// Who sets the axis (`protocol`, `market`, `adversary`). Read by
+    /// `riptide sim surface` to decide the verdict; the runner ignores it.
+    #[serde(default)]
+    pub control: Option<String>,
     pub values: Vec<f64>,
     #[serde(default = "default_seeds_per_value")]
     pub seeds_per_value: u64,
@@ -112,6 +116,9 @@ pub struct MultiAxisSweepManifest {
 #[serde(deny_unknown_fields)]
 pub struct SweepAxisManifest {
     pub name: String,
+    /// Who sets the axis; see [`SingleAxisSweepManifest::control`].
+    #[serde(default)]
+    pub control: Option<String>,
     pub values: Vec<f64>,
 }
 
@@ -815,6 +822,43 @@ required_flows = ["deposit_liquidity", "open_swap"]
             lifecycle.required_flows,
             vec!["deposit_liquidity", "open_swap"]
         );
+    }
+
+    #[test]
+    fn manifest_accepts_axis_control_on_both_sweep_shapes() {
+        let single: SimManifest = toml::from_str(
+            r#"
+[sim.sweep]
+name = "donation_multiple"
+control = "adversary"
+values = [0, 1, 10]
+"#,
+        )
+        .unwrap();
+        let SweepManifest::SingleAxis(sweep) = single.sim.sweep.unwrap() else {
+            panic!("expected single-axis sweep manifest")
+        };
+        assert_eq!(sweep.control.as_deref(), Some("adversary"));
+
+        let multi: SimManifest = toml::from_str(
+            r#"
+[[sim.sweep.axes]]
+name = "fee_bps"
+control = "protocol"
+values = [10, 30]
+
+[[sim.sweep.axes]]
+name = "donation_multiple"
+control = "adversary"
+values = [0, 1000]
+"#,
+        )
+        .unwrap();
+        let SweepManifest::MultiAxis(sweep) = multi.sim.sweep.unwrap() else {
+            panic!("expected multi-axis sweep manifest")
+        };
+        assert_eq!(sweep.axes[0].control.as_deref(), Some("protocol"));
+        assert_eq!(sweep.axes[1].control.as_deref(), Some("adversary"));
     }
 
     #[test]

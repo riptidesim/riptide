@@ -458,6 +458,28 @@ impl World {
         self.svm.get_account(pubkey)
     }
 
+    /// The little-endian unsigned integer of `width` bytes (1 to 16) at
+    /// `offset` of the account's data; `None` when the account is missing, its
+    /// data ends before the field, or the width is out of range.
+    pub fn read_uint(&self, pubkey: &Pubkey, offset: usize, width: usize) -> Option<u128> {
+        if !(1..=16).contains(&width) {
+            return None;
+        }
+        let account = self.get_account(pubkey)?;
+        let bytes = account.data.get(offset..offset.checked_add(width)?)?;
+        let mut buf = [0u8; 16];
+        buf[..width].copy_from_slice(bytes);
+        Some(u128::from_le_bytes(buf))
+    }
+
+    /// The little-endian two's-complement integer of `width` bytes (1 to 16)
+    /// at `offset`, sign-extended; `None` as for [`World::read_uint`].
+    pub fn read_int(&self, pubkey: &Pubkey, offset: usize, width: usize) -> Option<i128> {
+        let shift = 128 - 8 * width as u32;
+        self.read_uint(pubkey, offset, width)
+            .map(|value| ((value << shift) as i128) >> shift)
+    }
+
     pub fn set_account(&mut self, pubkey: Pubkey, account: Account) -> Result<()> {
         self.svm
             .set_account(pubkey, account)
@@ -860,6 +882,64 @@ mod tests {
     use super::*;
     use borsh::{BorshDeserialize, BorshSerialize};
     use solana_system_interface::instruction::transfer;
+
+    fn world_with_data(data: Vec<u8>) -> (World, Pubkey) {
+        let mut world = World::default();
+        let address = Pubkey::new_unique();
+        world
+            .set_account(
+                address,
+                Account {
+                    lamports: 1_000_000,
+                    data,
+                    owner: Pubkey::new_unique(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        (world, address)
+    }
+
+    #[test]
+    fn read_uint_reads_little_endian_fields_of_any_width() {
+        let mut data = vec![0xAA; 8];
+        data.extend_from_slice(&500u16.to_le_bytes());
+        data.extend_from_slice(&u64::MAX.to_le_bytes());
+        data.extend_from_slice(&(u128::MAX - 7).to_le_bytes());
+        let (world, address) = world_with_data(data);
+
+        assert_eq!(world.read_uint(&address, 8, 2), Some(500));
+        assert_eq!(world.read_uint(&address, 10, 8), Some(u64::MAX as u128));
+        assert_eq!(world.read_uint(&address, 18, 16), Some(u128::MAX - 7));
+        assert_eq!(world.read_uint(&address, 0, 1), Some(0xAA));
+    }
+
+    #[test]
+    fn read_int_sign_extends_narrow_fields() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&(-3i16).to_le_bytes());
+        data.extend_from_slice(&i64::MIN.to_le_bytes());
+        data.extend_from_slice(&7i32.to_le_bytes());
+        data.extend_from_slice(&i128::MIN.to_le_bytes());
+        let (world, address) = world_with_data(data);
+
+        assert_eq!(world.read_int(&address, 0, 2), Some(-3));
+        assert_eq!(world.read_int(&address, 2, 8), Some(i64::MIN as i128));
+        assert_eq!(world.read_int(&address, 10, 4), Some(7));
+        assert_eq!(world.read_int(&address, 14, 16), Some(i128::MIN));
+    }
+
+    #[test]
+    fn read_uint_is_none_past_the_data_a_missing_account_or_a_bad_width() {
+        let (world, address) = world_with_data(vec![1, 2, 3]);
+        assert_eq!(world.read_uint(&address, 2, 2), None);
+        assert_eq!(world.read_uint(&address, usize::MAX, 2), None);
+        assert_eq!(world.read_uint(&address, 0, 0), None);
+        assert_eq!(world.read_uint(&address, 0, 17), None);
+        assert_eq!(world.read_int(&address, 0, 0), None);
+        assert_eq!(world.read_uint(&Pubkey::new_unique(), 0, 1), None);
+    }
 
     #[test]
     fn airdrop_funds_a_whale() {

@@ -17,8 +17,8 @@ import type {
   GenericIdl,
   GenericInstruction,
   GenericInstructionAccount,
-  GenericTypeRef
 } from "./idl.js";
+import { AccountLayouts } from "./account-layout.js";
 
 export type SeedPart =
   | { kind: "const"; bytes: number[] }
@@ -45,7 +45,6 @@ export interface ResolvePlan {
   steps: ResolveStep[];
 }
 
-const DEFAULT_DISCRIMINATOR_BYTES = 8;
 
 /** The resolution plan for one instruction, or `undefined` when it has a nested account group. */
 export function planInstructionResolution(
@@ -229,26 +228,14 @@ function seedAccountName(seed: Record<string, unknown>): string | undefined {
   return seed.kind === "account" && typeof seed.path === "string" ? seed.path.split(".")[0] : undefined;
 }
 
-/** Fixed Borsh field offsets of the IDL's account types. */
+/** Field offsets of the account an instruction slot holds, by slot name or seed annotation. */
 class Layouts {
-  private readonly accountTypes = new Map<string, { discriminator: number; fields: GenericArg[] }>();
-  private readonly definedFields = new Map<string, GenericArg[]>();
+  private readonly layouts: AccountLayouts;
   /** Slot name to account type name, from field seeds that annotate it. */
   private readonly slotTypes = new Map<string, string>();
 
   constructor(idl: GenericIdl) {
-    for (const typeDef of idl.types) {
-      this.definedFields.set(typeDef.name, typeDef.type?.fields.length ? typeDef.type.fields : typeDef.fields);
-    }
-    for (const account of idl.accounts) {
-      const fields = account.fields.length > 0
-        ? account.fields
-        : (account.type?.fields ?? this.definedFields.get(account.name) ?? []);
-      this.accountTypes.set(account.name, {
-        discriminator: account.discriminator?.length ?? DEFAULT_DISCRIMINATOR_BYTES,
-        fields
-      });
-    }
+    this.layouts = new AccountLayouts(idl);
     for (const instruction of idl.instructions) {
       for (const account of instruction.accounts) {
         for (const seed of pdaSeeds(account) ?? []) {
@@ -267,61 +254,10 @@ class Layouts {
     field: string,
     typeName?: string
   ): { offset: number; length: number } | undefined {
-    const type = this.typeOf(instruction, slot, typeName);
-    if (!type) return undefined;
-    let offset = type.discriminator;
-    for (const candidate of type.fields) {
-      const size = this.size(candidate.type, 0);
-      if (candidate.name === field) return size === undefined ? undefined : { offset, length: size };
-      if (size === undefined) return undefined;
-      offset += size;
-    }
-    return undefined;
+    const type = typeName ?? this.slotTypes.get(`${instruction.name}:${slot}`) ?? slot;
+    const layout = this.layouts.field(type, field);
+    return layout === undefined ? undefined : { offset: layout.offset, length: layout.size };
   }
-
-  private typeOf(instruction: GenericInstruction, slot: string, typeName?: string) {
-    const name =
-      typeName ??
-      this.slotTypes.get(`${instruction.name}:${slot}`) ??
-      [...this.accountTypes.keys()].find((candidate) => normalize(candidate) === normalize(slot));
-    return name === undefined ? undefined : this.accountTypes.get(name);
-  }
-
-  private size(type: GenericTypeRef, depth: number): number | undefined {
-    if (depth > 8) return undefined;
-    if (typeof type === "string") return scalarSize(type);
-    if ("array" in type) {
-      const element = this.size(type.array[0], depth + 1);
-      return element === undefined ? undefined : element * type.array[1];
-    }
-    if ("defined" in type) {
-      const name = typeof type.defined === "string" ? type.defined : type.defined.name;
-      const fields = this.definedFields.get(name);
-      if (!fields || fields.length === 0) return undefined;
-      let total = 0;
-      for (const field of fields) {
-        const size = this.size(field.type, depth + 1);
-        if (size === undefined) return undefined;
-        total += size;
-      }
-      return total;
-    }
-    return undefined;
-  }
-}
-
-function scalarSize(type: string): number | undefined {
-  if (type === "pubkey" || type === "publicKey") return 32;
-  if (type === "bool" || type === "u8" || type === "i8") return 1;
-  const match = /^[ui](16|32|64|128)$/.exec(type);
-  if (match) return Number(match[1]) / 8;
-  if (type === "f32") return 4;
-  if (type === "f64") return 8;
-  return undefined;
-}
-
-function normalize(value: string): string {
-  return value.replace(/[_-]/g, "").toLowerCase();
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
