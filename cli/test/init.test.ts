@@ -580,3 +580,24 @@ test("init: non-lending protocol emits no invariant templates", async () => {
   assert.equal("invariants" in parsed, false);
   assert.equal("semantics" in parsed, false);
 });
+
+test("detectPrograms: an Anchor.toml that only lists [programs.devnet] still names the program", async () => {
+  const cwd = await mkTempRepo();
+  await writeAnchor(
+    cwd,
+    `[toolchain]\nanchor_version = "1.2.1"\n\n[programs.devnet]\nswap_example = "AsGVFxWqEn8icRBFQApxJe68x3r9zvfSbmiEzYFATGYn"\n\n[provider]\ncluster = "localnet"\n`
+  );
+  assert.deepEqual(
+    detectPrograms(cwd).map((entry) => entry.programName),
+    ["swap-example"]
+  );
+});
+
+test("detectPrograms: an Anchor.toml with no program table falls back to the built artifacts", async () => {
+  const cwd = await mkTempRepo();
+  await writeAnchor(cwd, `[provider]\ncluster = "localnet"\n`);
+  await writeArtifacts(cwd, [{ soName: "widget_factory", idl: WIDGET_FACTORY_IDL }]);
+  const detected = detectPrograms(cwd);
+  assert.deepEqual(detected.map((entry) => entry.programName), ["widget-factory"]);
+  assert.equal(detected[0]?.source, "artifacts");
+});
