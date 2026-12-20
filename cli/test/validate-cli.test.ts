@@ -509,6 +509,16 @@ test("validate --json: a replay command that is not the seed's replay against th
   }
 });
 
+test("validate --json: the Engine's rendered markdown must survive verbatim under Engine Output", async () => {
+  const cwd = await validWorkspace();
+  const report = await readFile(assessmentFile(cwd, "assessment.md"), "utf8");
+  const softened = report.replace(/\*\*Verdict:\*\* \S+/, "**Verdict:** ready_to_send");
+  assert.notEqual(softened, report, "the fixture report carries an Engine verdict line");
+  await writeFile(assessmentFile(cwd, "assessment.md"), softened);
+  const envelope = await assertRejected(cwd, "validate_report_engine_output_edited");
+  assert.match(problemOf(envelope, "validate_report_engine_output_edited").next, /verbatim/);
+});
+
 test("validate --json: a Breach in a sweep names its coordinate over exactly the swept axes", async () => {
   const missing = await validWorkspace();
   await editContext(missing, (context) => delete context.breaches[0].coordinate);

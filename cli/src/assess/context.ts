@@ -9,6 +9,8 @@ import path from "node:path";
 import { z } from "zod";
 
 import { assessmentDigestOf, type AssessmentModel } from "./model.js";
+import { generateAssessmentNarrative } from "./narrative.js";
+import { renderAssessmentMarkdown } from "./render-markdown.js";
 import { FAMILIES, FLOOR_INVARIANTS, isFloorInvariant, type Family } from "../sim/floor-invariants.js";
 import { canonicalJson, type JsonValue } from "../state-pack/json.js";
 import type { CommandError } from "../contract/index.js";
@@ -192,7 +194,7 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
       checkBreachCoordinates(model, context, at.rerun, problems);
     }
   }
-  await checkReport(at, digest, context, problems);
+  await checkReport(at, model, context, problems);
 
   if (problems.length > 0 || digest === null || context === null) return { ok: false, problems };
   return {
@@ -533,10 +535,11 @@ function checkBreaches(context: AssessmentContext, rerun: string, problems: Comm
 
 async function checkReport(
   { dir, label, rerun }: CheckTarget,
-  digest: string | null,
+  model: AssessmentModel | null,
   context: AssessmentContext | null,
   problems: CommandError[]
 ): Promise<void> {
+  const digest = model?.assessment_digest ?? null;
   const raw = await readOptional(path.join(dir, COMPOSED_REPORT_FILE));
   if (raw === null) {
     problems.push({
@@ -555,6 +558,20 @@ async function checkReport(
       message: `${COMPOSED_REPORT_FILE} \`## Engine Output\` does not cite the assessment digest ${digest}`,
       next: `put the Engine-rendered assessment.md under \`## Engine Output\` with its assessment digest, ${rerun}`
     });
+  }
+
+  // The Engine's markdown is a deterministic render of the digest-checked
+  // model, so the gate rebuilds it and requires it unchanged: the composed
+  // report can add sections around it but not reword its verdict or findings.
+  if (model !== null) {
+    const rendered = renderAssessmentMarkdown(model, generateAssessmentNarrative(model));
+    if (!raw.slice(raw.indexOf("## Engine Output")).includes(rendered)) {
+      problems.push({
+        code: "validate_report_engine_output_edited",
+        message: `${COMPOSED_REPORT_FILE} \`## Engine Output\` does not hold the Engine-rendered markdown for ${ENGINE_OUTPUT_FILE} unchanged`,
+        next: `put the markdown \`riptide assess\` rendered for this ${ENGINE_OUTPUT_FILE} under \`## Engine Output\` verbatim, after its digest line; add commentary in the sections above it, ${rerun}`
+      });
+    }
   }
 
   if (context !== null && context.breaches.length > 0) checkBreachesSection(raw, context, rerun, problems);
