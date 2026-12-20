@@ -123,8 +123,11 @@ accounts through `World::set_account`.
 program and account snapshot files, checks Solana pubkeys, rejects bad
 base64 account data, catches duplicate bootstrap addresses, verifies
 cached snapshot `pubkey` values against the manifest address, and fails
-unsupported loader declarations. It does not build programs, fetch RPC
-accounts, or run the simulation.
+unsupported loader declarations. It also warns on each line of an authored
+source file (`src/`, generated files skipped) that reads an instruction
+account by position, such as `instruction().accounts[9]`: read it by name
+with `builder.resolved_accounts()?.<account>.pubkey`. It does not build
+programs, fetch RPC accounts, or run the simulation.
 
 Schema reference:
 

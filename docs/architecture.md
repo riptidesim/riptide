@@ -218,7 +218,9 @@ simulation runs:
   when at least one check fails. A `--case-studies` corpus run has no
   health check.
 - **`riptide sim lint <path>`** validates the guided-sim `Riptide.toml`
-  manifest (see [Input validation](#input-validation)).
+  manifest (see [Input validation](#input-validation)), and warns where the
+  crate's authored sources read an instruction account by position
+  (`positional-account`) instead of by name.
 - **`riptide review [path]`** (default `.riptide/sim/artifacts`) reads a
   guided-sim artifact, campaign root or retained case cold, validate `rerun.sh` with
   `sh -n` without executing it, and emit reviewer markdown or `--json`

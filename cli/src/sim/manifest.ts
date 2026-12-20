@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -114,6 +114,7 @@ export async function lintSimManifest(targetPath: string, cwd = process.cwd()): 
   }
 
   validateManifestObject(parsed, manifestPath, findings);
+  lintAuthoredSources(path.dirname(manifestPath), findings);
   if (!findings.some((finding) => finding.level === "fail")) {
     findings.push({
       level: "pass",
@@ -123,6 +124,39 @@ export async function lintSimManifest(targetPath: string, cwd = process.cwd()): 
     });
   }
   return report(manifestPath, findings);
+}
+
+/**
+ * Mistakes in the crate's authored sources that compile but act on the wrong
+ * account at run time. Generated files (an `@generated` first line) are skipped.
+ */
+function lintAuthoredSources(simDir: string, findings: SimManifestFinding[]): void {
+  const srcDir = path.join(simDir, "src");
+  if (!existsSync(srcDir)) return;
+  for (const file of rustSources(srcDir)) {
+    const lines = readFileSync(file, "utf8").split("\n");
+    if (lines[0]?.includes("@generated")) continue;
+    const relative = path.relative(simDir, file).split(path.sep).join("/");
+    lines.forEach((line, index) => {
+      const positional = /\baccounts\s*\[\s*(\d+)\s*\]/.exec(line);
+      if (!positional) return;
+      findings.push({
+        level: "warn",
+        code: "positional-account",
+        path: `${relative}:${index + 1}`,
+        message: `reads instruction account ${positional[1]} by position; a change in the IDL's account order silently swaps it for another account`,
+        hint: "read it by name from the builder: `builder.resolved_accounts()?.<account>.pubkey`"
+      });
+    });
+  }
+}
+
+function rustSources(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) return rustSources(full);
+    return entry.isFile() && entry.name.endsWith(".rs") ? [full] : [];
+  });
 }
 
 export function renderSimManifestLintReport(report: SimManifestLintReport): string {
