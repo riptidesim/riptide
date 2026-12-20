@@ -21,8 +21,8 @@ use crate::{
     rng::RiptideRng,
     services::Service,
     spl::{
-        spl_mint_data, spl_token_2022_mint_data, spl_token_account_data, token_2022_program_id,
-        token_program_id,
+        associated_token_address, spl_mint_data, spl_token_2022_mint_data, spl_token_account_data,
+        token_2022_program_id, token_program_id,
     },
 };
 
@@ -656,6 +656,18 @@ impl World {
             },
         )?;
         Ok(pubkey)
+    }
+
+    /// Creates `owner`'s SPL Token associated token account for `mint`, holding `amount`, at the
+    /// address the ATA program derives, and returns that address.
+    pub fn spl_associated_token_account(
+        &mut self,
+        owner: Pubkey,
+        mint: Pubkey,
+        amount: u64,
+    ) -> Result<Pubkey> {
+        let address = associated_token_address(&owner, &mint, &token_program_id());
+        self.spl_token_account(address, mint, owner, amount)
     }
 
     pub fn add_service(&mut self, service: impl Service + 'static) {
