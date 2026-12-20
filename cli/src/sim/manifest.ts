@@ -53,6 +53,23 @@ const FORK_KEYS = new Set(["address", "cluster", "filename", "overwrite"]);
 const METRICS_KEYS = new Set(["enabled", "filename"]);
 const REGRESSION_KEYS = new Set(["enabled", "accounts", "state_hashes"]);
 const COVERAGE_KEYS = new Set(["enabled"]);
+
+/** The keys lint accepts in each table of a sim manifest, by table path. */
+export const SIM_MANIFEST_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "": TOP_LEVEL_KEYS,
+  sim: SIM_KEYS,
+  "sim.programs": PROGRAM_KEYS,
+  "sim.accounts": ACCOUNT_KEYS,
+  "sim.fork": FORK_KEYS,
+  "sim.metrics": METRICS_KEYS,
+  "sim.regression": REGRESSION_KEYS,
+  "sim.coverage": COVERAGE_KEYS,
+  "sim.sweep": SWEEP_KEYS,
+  "sim.sweep.axes": SWEEP_AXIS_KEYS,
+  "sim.cartography": CARTOGRAPHY_KEYS,
+  "sim.positive_control": POSITIVE_CONTROL_KEYS,
+  "sim.lifecycle": LIFECYCLE_KEYS
+};
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 export async function lintSimManifest(targetPath: string, cwd = process.cwd()): Promise<SimManifestLintReport> {

@@ -825,6 +825,19 @@ required_flows = ["deposit_liquidity", "open_swap"]
     }
 
     #[test]
+    fn manifest_parses_every_key_the_cli_lint_accepts() {
+        // The CLI test sim-manifest-keys.test.ts keeps these fixtures listing
+        // every key `riptide sim lint` accepts.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/sim-manifest");
+        for name in ["every-key.toml", "every-key-multi-axis.toml"] {
+            let raw = std::fs::read_to_string(dir.join(name)).unwrap();
+            if let Err(error) = toml::from_str::<SimManifest>(&raw) {
+                panic!("{name}: the CLI lint accepts a key the runtime rejects: {error}");
+            }
+        }
+    }
+
+    #[test]
     fn manifest_accepts_axis_control_on_both_sweep_shapes() {
         let single: SimManifest = toml::from_str(
             r#"

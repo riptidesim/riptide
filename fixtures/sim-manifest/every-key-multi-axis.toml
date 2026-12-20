@@ -1,0 +1,15 @@
+# The multi-axis sweep shape of every-key.toml: the sweep keys a single-axis
+# sweep cannot carry alongside `name` and `values`.
+
+[sim.sweep]
+seeds_per_value = 2
+
+[[sim.sweep.axes]]
+name = "fee_bps"
+control = "protocol"
+values = [10, 30]
+
+[[sim.sweep.axes]]
+name = "donation_multiple"
+control = "adversary"
+values = [0, 1000]

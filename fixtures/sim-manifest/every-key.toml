@@ -1,0 +1,48 @@
+# Every key `riptide sim lint` accepts in a sim manifest, with a single-axis
+# sweep. The CLI test checks this file covers lint's key sets; the runtime test
+# parses it with the runtime's strict manifest structs. A key one side accepts
+# and the other rejects fails one of them.
+
+[[sim.programs]]
+address = "11111111111111111111111111111111"
+program = "target/deploy/example.so"
+loader = "direct"
+
+[[sim.accounts]]
+address = "So11111111111111111111111111111111111111112"
+filename = "accounts/mint.json"
+
+[[sim.fork]]
+address = "So11111111111111111111111111111111111111112"
+cluster = "mainnet-beta"
+filename = "accounts/fork.json"
+overwrite = false
+
+[sim.metrics]
+enabled = false
+filename = "metrics.json"
+
+[sim.regression]
+enabled = false
+accounts = []
+state_hashes = []
+
+[sim.coverage]
+enabled = false
+
+[sim.sweep]
+name = "donation_multiple"
+control = "adversary"
+values = [0, 1, 1000]
+seeds_per_value = 2
+
+[sim.cartography]
+class = "amm.v1"
+risk_objective = "first depositor cannot steal from the second"
+
+[sim.positive_control]
+parameter = "donation_multiple"
+value = 0
+
+[sim.lifecycle]
+required_flows = ["deposit_liquidity"]
