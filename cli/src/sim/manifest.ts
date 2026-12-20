@@ -4,6 +4,8 @@ import path from "node:path";
 
 import TOML from "toml";
 
+import { AXIS_CONTROLS } from "../campaign/schema.js";
+
 export type SimManifestLevel = "pass" | "warn" | "fail";
 
 export interface SimManifestFinding {
@@ -36,10 +38,14 @@ const SIM_KEYS = new Set([
   "regression",
   "coverage",
   "sweep",
-  "cartography"
+  "cartography",
+  "positive_control",
+  "lifecycle"
 ]);
-const SWEEP_KEYS = new Set(["name", "values", "axes", "seeds_per_value"]);
-const SWEEP_AXIS_KEYS = new Set(["name", "values"]);
+const SWEEP_KEYS = new Set(["name", "values", "axes", "seeds_per_value", "control"]);
+const SWEEP_AXIS_KEYS = new Set(["name", "values", "control"]);
+const POSITIVE_CONTROL_KEYS = new Set(["parameter", "value"]);
+const LIFECYCLE_KEYS = new Set(["required_flows"]);
 const CARTOGRAPHY_KEYS = new Set(["class", "risk_objective"]);
 const PROGRAM_KEYS = new Set(["address", "program", "loader"]);
 const ACCOUNT_KEYS = new Set(["address", "filename"]);
@@ -168,6 +174,8 @@ function validateManifestObject(
   validateCoverage(sim["coverage"], findings);
   validateSweep(sim["sweep"], findings);
   validateCartography(sim["cartography"], findings);
+  validatePositiveControl(sim["positive_control"], sim["sweep"], findings);
+  validateLifecycle(sim["lifecycle"], findings);
   validateDuplicateBootstrapAddresses(addresses, findings);
 }
 
@@ -197,6 +205,7 @@ function validateSweep(value: unknown, findings: SimManifestFinding[]): void {
   } else {
     stringField(value, "name", "sim.sweep.name", findings);
     validateSweepValues(value["values"], "sim.sweep.values", findings);
+    validateAxisControl(value["control"], "sim.sweep.control", findings);
   }
 
   const seedsPerValue = value["seeds_per_value"];
@@ -240,7 +249,91 @@ function validateSweepAxes(value: unknown, findings: SimManifestFinding[]): void
     rejectUnknownKeys(axis, SWEEP_AXIS_KEYS, axisPath, findings);
     stringField(axis, "name", `${axisPath}.name`, findings);
     validateSweepValues(axis["values"], `${axisPath}.values`, findings);
+    validateAxisControl(axis["control"], `${axisPath}.control`, findings);
   });
+}
+
+function validateAxisControl(value: unknown, diagnosticPath: string, findings: SimManifestFinding[]): void {
+  if (value === undefined || (AXIS_CONTROLS as readonly unknown[]).includes(value)) return;
+  findings.push({
+    level: "fail",
+    code: "sweep-control",
+    path: diagnosticPath,
+    message: `${diagnosticPath} must be one of ${AXIS_CONTROLS.map((control) => `"${control}"`).join(", ")}`,
+    hint: "protocol: operators set it (a fee, a cap); market: prices move it; adversary: an attacker chooses it."
+  });
+}
+
+/** The declared sweep axes as name -> values, or null when the sweep is absent or malformed. */
+function declaredAxes(sweep: unknown): Map<string, unknown[]> | null {
+  if (!isRecord(sweep)) return null;
+  const axes = Array.isArray(sweep["axes"]) ? sweep["axes"] : [sweep];
+  const declared = new Map<string, unknown[]>();
+  for (const axis of axes) {
+    if (isRecord(axis) && typeof axis["name"] === "string" && Array.isArray(axis["values"])) {
+      declared.set(axis["name"], axis["values"]);
+    }
+  }
+  return declared.size > 0 ? declared : null;
+}
+
+function validatePositiveControl(value: unknown, sweep: unknown, findings: SimManifestFinding[]): void {
+  if (value === undefined) return;
+  const at = "sim.positive_control";
+  if (!isRecord(value)) {
+    findings.push({ level: "fail", code: "positive-control-shape", path: at, message: `${at} must be a TOML table` });
+    return;
+  }
+  rejectUnknownKeys(value, POSITIVE_CONTROL_KEYS, at, findings);
+  const controlValue = value["value"];
+  if (typeof controlValue !== "number" || !Number.isFinite(controlValue)) {
+    findings.push({
+      level: "fail",
+      code: "positive-control-value",
+      path: `${at}.value`,
+      message: `${at}.value must be a number: the swept value whose outcome is known-correct`
+    });
+    return;
+  }
+  const axes = declaredAxes(sweep);
+  if (axes === null) return;
+  const parameter = typeof value["parameter"] === "string" ? value["parameter"] : [...axes.keys()][0]!;
+  const swept = axes.get(parameter);
+  if (!swept || !swept.includes(controlValue)) {
+    findings.push({
+      level: "fail",
+      code: "positive-control-unswept",
+      path: at,
+      message: swept
+        ? `${at} names ${parameter} = ${controlValue}, which the sweep does not run`
+        : `${at} names ${parameter}, which the sweep does not declare`,
+      hint: `Point it at a value in [sim.sweep] (${[...axes.keys()].join(", ")}); an unswept control cannot pass.`
+    });
+  }
+}
+
+function validateLifecycle(value: unknown, findings: SimManifestFinding[]): void {
+  if (value === undefined) return;
+  const at = "sim.lifecycle";
+  if (!isRecord(value)) {
+    findings.push({ level: "fail", code: "lifecycle-shape", path: at, message: `${at} must be a TOML table` });
+    return;
+  }
+  rejectUnknownKeys(value, LIFECYCLE_KEYS, at, findings);
+  const flows = value["required_flows"];
+  if (
+    !Array.isArray(flows) ||
+    flows.length === 0 ||
+    !flows.every((flow) => typeof flow === "string" && flow.trim().length > 0)
+  ) {
+    findings.push({
+      level: "fail",
+      code: "lifecycle-required-flows",
+      path: `${at}.required_flows`,
+      message: `${at}.required_flows must be a non-empty list of transaction labels`,
+      hint: "Name the core labels the flows send with `.label(...)`, e.g. [\"deposit\", \"liquidate\"]."
+    });
+  }
 }
 
 function validateSweepValues(
