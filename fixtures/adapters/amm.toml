@@ -110,23 +110,23 @@ class = "amm.v1"
 
 [semantics.roles.pool]
 source = "account.pool"
-fields.reserve_a = "u128"
-fields.reserve_b = "u128"
-fields.total_lp_supply = "u128"
-fields.last_swap_price = "u128"
-fields.k_last = "u128"
+fields.reserve_a = "u64"
+fields.reserve_b = "u64"
+fields.total_lp_supply = "u64"
+fields.last_swap_price = "u64"
+fields.k_last = "u64"
 
 [semantics.roles.reserve_a]
 source = "account.pool"
-fields.reserve_a = "u128"
+fields.reserve_a = "u64"
 
 [semantics.roles.reserve_b]
 source = "account.pool"
-fields.reserve_b = "u128"
+fields.reserve_b = "u64"
 
 [semantics.roles.lp_supply]
 source = "account.pool"
-fields.total_lp_supply = "u128"
+fields.total_lp_supply = "u64"
 
 [semantics.roles.fee_config]
 source = "account.pool"
