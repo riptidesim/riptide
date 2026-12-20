@@ -11,6 +11,7 @@ import {
   type GenesisSeed
 } from "./genesis.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount, GenericTypeRef } from "./idl.js";
+import { wellKnownPubkey } from "./well-known.js";
 
 type PersonaDefinition = Adapter["personas"][string];
 
@@ -844,38 +845,6 @@ function normalizeIdlName(value: string): string {
   return value.replace(/-/g, "_").toLowerCase();
 }
 
-// Mirrors `engine/src/primitive/generic.rs::well_known_pubkey`.
-const WELL_KNOWN_PUBKEYS: Record<string, string> = {
-  system: "11111111111111111111111111111111",
-  system_program: "11111111111111111111111111111111",
-  spl_token: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  token: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  token_program: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  spl_token_2022: "TokenzQdBNbLqP5VEhdkAS6EPFNH4QFMM8erqD8J1x",
-  token_2022: "TokenzQdBNbLqP5VEhdkAS6EPFNH4QFMM8erqD8J1x",
-  token_2022_program: "TokenzQdBNbLqP5VEhdkAS6EPFNH4QFMM8erqD8J1x",
-  associated_token: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-  associated_token_program: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-  ata: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-  rent: "SysvarRent111111111111111111111111111111111",
-  rent_sysvar: "SysvarRent111111111111111111111111111111111",
-  sysvar_rent: "SysvarRent111111111111111111111111111111111",
-  clock: "SysvarC1ock11111111111111111111111111111111",
-  clock_sysvar: "SysvarC1ock11111111111111111111111111111111",
-  sysvar_clock: "SysvarC1ock11111111111111111111111111111111",
-  instructions_sysvar: "Sysvar1nstructions1111111111111111111111111",
-  sysvar_instructions: "Sysvar1nstructions1111111111111111111111111",
-  slot_hashes: "SysvarS1otHashes111111111111111111111111111",
-  slot_hashes_sysvar: "SysvarS1otHashes111111111111111111111111111",
-  sysvar_slot_hashes: "SysvarS1otHashes111111111111111111111111111",
-  stake_history: "SysvarStakeHistory1111111111111111111111111",
-  stake_history_sysvar: "SysvarStakeHistory1111111111111111111111111",
-  sysvar_stake_history: "SysvarStakeHistory1111111111111111111111111"
-};
-
-function wellKnownPubkey(value: string): string | undefined {
-  return WELL_KNOWN_PUBKEYS[value];
-}
 
 // Resolve an adapter/IDL `address` (well-known alias or base58 literal) to a
 // rust `Pubkey` expression.

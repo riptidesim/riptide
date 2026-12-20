@@ -16,6 +16,7 @@
 
 import type { AccountDefinition, Adapter, PdaDefinition } from "../schemas/adapter.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount } from "./idl.js";
+import { isWellKnownAddress, wellKnownPubkey } from "./well-known.js";
 
 /** Stable seam identifiers consumed by the agent tier; do not rename in place. */
 export type GenesisGapKind =
@@ -218,7 +219,7 @@ function classifyInstructionAccount(
   const definition = adapter.accounts[account.name];
   if (definition) {
     if (definition.address !== undefined) {
-      if (wellKnownPubkey(definition.address) !== undefined) return { consumedSigner: false };
+      if (isWellKnownAddress(definition.address)) return { consumedSigner: false };
       return {
         consumedSigner: false,
         gap: literalAddressGap(account.name, definition.address)
@@ -241,7 +242,7 @@ function classifyInstructionAccount(
   }
 
   if (account.address !== undefined) {
-    if (wellKnownPubkey(account.address) !== undefined) return { consumedSigner: false };
+    if (isWellKnownAddress(account.address)) return { consumedSigner: false };
     return { consumedSigner: false, gap: literalAddressGap(account.name, account.address) };
   }
 
@@ -533,38 +534,7 @@ function normalizeIdlName(value: string): string {
   return value.replace(/-/g, "_").toLowerCase();
 }
 
-// Mirrors `render-flows.ts::WELL_KNOWN_PUBKEYS`.
-const WELL_KNOWN_PUBKEYS: Record<string, string> = {
-  system: "11111111111111111111111111111111",
-  system_program: "11111111111111111111111111111111",
-  spl_token: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  token: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  token_program: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  spl_token_2022: "TokenzQdBNbLqP5VEhdkAS6EPFNH4QFMM8erqD8J1x",
-  token_2022: "TokenzQdBNbLqP5VEhdkAS6EPFNH4QFMM8erqD8J1x",
-  token_2022_program: "TokenzQdBNbLqP5VEhdkAS6EPFNH4QFMM8erqD8J1x",
-  associated_token: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-  associated_token_program: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-  ata: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-  rent: "SysvarRent111111111111111111111111111111111",
-  rent_sysvar: "SysvarRent111111111111111111111111111111111",
-  sysvar_rent: "SysvarRent111111111111111111111111111111111",
-  clock: "SysvarC1ock11111111111111111111111111111111",
-  clock_sysvar: "SysvarC1ock11111111111111111111111111111111",
-  sysvar_clock: "SysvarC1ock11111111111111111111111111111111",
-  instructions_sysvar: "Sysvar1nstructions1111111111111111111111111",
-  sysvar_instructions: "Sysvar1nstructions1111111111111111111111111",
-  slot_hashes: "SysvarS1otHashes111111111111111111111111111",
-  slot_hashes_sysvar: "SysvarS1otHashes111111111111111111111111111",
-  sysvar_slot_hashes: "SysvarS1otHashes111111111111111111111111111",
-  stake_history: "SysvarStakeHistory1111111111111111111111111",
-  stake_history_sysvar: "SysvarStakeHistory1111111111111111111111111",
-  sysvar_stake_history: "SysvarStakeHistory1111111111111111111111111"
-};
 
-function wellKnownPubkey(value: string): string | undefined {
-  return WELL_KNOWN_PUBKEYS[value];
-}
 
 function rustIdent(value: string): string {
   const ident = value

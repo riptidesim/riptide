@@ -642,3 +642,56 @@ test("packaged runtime is vendored next to the generated crate with relative pat
   assert.match(manifest, /riptide-sim-macros = \{ path = "vendor\/riptide-sim-macros" \}/);
   assert.ok(!manifest.includes(packageRoot), "manifest must not leak the install location");
 });
+
+test("genesis: programs the IDL pins to a well-known address are present, not literal-address gaps", async () => {
+  const { planGenesis } = await import("../src/sim/genesis.js");
+  const { GenericIdlSchema } = await import("../src/sim/idl.js");
+  const { validateAdapter } = await import("../src/schemas/adapter.js");
+  const TOML = (await import("toml")).default;
+  const idl = GenericIdlSchema.parse({
+    address: "UPxp2moQFWsGqfFd3ynqG2W9mj9CTjH68NN2bYUAqV1",
+    instructions: [
+      {
+        name: "deposit",
+        discriminator: [1, 2, 3, 4, 5, 6, 7, 8],
+        accounts: [
+          { name: "depositor", signer: true, writable: true },
+          { name: "vault", writable: true },
+          { name: "token_program", address: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" },
+          { name: "associated_token_program", address: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" },
+          { name: "sys", address: "11111111111111111111111111111111" }
+        ],
+        args: [{ name: "amount", type: "u64" }]
+      }
+    ],
+    accounts: [],
+    types: []
+  });
+  const adapter = validateAdapter(
+    TOML.parse(`protocol = "generic"
+program_so = "p.so"
+idl_path = "p.json"
+[accounts.vault]
+kind = "shared"
+space = 64
+[instructions.deposit]
+action = "deposit"
+amount = "amount"
+[actions.deposit]
+label = "Deposit"
+takes = ["amount"]
+[state_mapping]
+"vault.amount" = "vault.amount"
+[observations]
+"vault.amount" = "uint"
+[personas.depositor]
+label = "Depositor"
+action_rate_multiplier = 1.0
+action_weights = { deposit = 1.0 }
+triggers = []
+`),
+    "adapter.toml"
+  );
+  const plan = planGenesis(adapter, idl);
+  assert.deepEqual(plan.gaps.map((gap) => gap.seam), []);
+});
