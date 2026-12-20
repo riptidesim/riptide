@@ -6,6 +6,7 @@ import { loadAdapter, type AdapterLoadError } from "../adapter/resolve.js";
 import { cliPackageRootFromModule, monorepoRootFromModule } from "../orchestrator/index.js";
 import { resolveAdapterRuntime, resolveRuntimePath, type Adapter } from "../schemas/adapter.js";
 import { wireFloorInvariants, type Family, type WiredFloorInvariant } from "./floor-invariants.js";
+import { readAnchorCreatedAccounts } from "./anchor-source.js";
 import { planGenesis } from "./genesis.js";
 import { loadGenericIdl, type GenericIdl } from "./idl.js";
 import { renderAccounts } from "./render-accounts.js";
@@ -154,7 +155,7 @@ export async function generateSim(
       }),
       "utf8"
     );
-    const genesis = planGenesis(resolved.adapter, idl);
+    const genesis = planGenesis(resolved.adapter, idl, await readAnchorCreatedAccounts(idlPath));
     const flowsPath = path.join(srcDir, "flows.rs");
     const flowsAuthored = existsSync(flowsPath) && !forceUserOwned;
     await writeIfFirst(flowsPath, renderFlows(resolved.adapter, idl, genesis), forceUserOwned);

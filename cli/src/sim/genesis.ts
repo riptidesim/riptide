@@ -15,6 +15,7 @@
 // program expects.
 
 import type { AccountDefinition, Adapter, PdaDefinition } from "../schemas/adapter.js";
+import type { CreatedAccounts } from "./anchor-source.js";
 import { actorFillsSignerSeat } from "./signer-seats.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount } from "./idl.js";
 import { pascalCase, snakeCase } from "./render-types.js";
@@ -89,7 +90,7 @@ const FLOWS_FILE = "src/flows.rs";
 /** Every marker below is a literal string the generated `flows.rs` contains. */
 const GENESIS_MARKER = "pub fn init";
 
-export function planGenesis(adapter: Adapter, idl: GenericIdl): GenesisPlan {
+export function planGenesis(adapter: Adapter, idl: GenericIdl, created: CreatedAccounts = new Map()): GenesisPlan {
   const mapped = mappedInstructions(adapter, idl);
   if (Object.keys(adapter.personas).length === 0 || mapped.length === 0) {
     return {
@@ -109,8 +110,23 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl): GenesisPlan {
     };
   }
 
+  // From the program source: an account a mapped instruction creates is the
+  // program's to create (pre-creating it would make that create fail); one
+  // only an unmapped instruction creates is set up by calling it.
+  const mappedNames = new Set(mapped.map((entry) => normalizeIdlName(entry.idl.name)));
+  const createdByMapped = new Set<string>();
+  const creators = new Map<string, string[]>();
+  for (const [instruction, accounts] of created) {
+    const isMapped = mappedNames.has(normalizeIdlName(instruction));
+    for (const account of accounts) {
+      if (isMapped) createdByMapped.add(account);
+      else creators.set(account, [...(creators.get(account) ?? []), instruction].sort());
+    }
+  }
+
   const gaps = new Map<string, GenesisGap>();
-  const addGap = (gap: Omit<GenesisGap, "instructions">, instruction?: string): void => {
+  const addGap = (raw: Omit<GenesisGap, "instructions">, instruction?: string): void => {
+    const gap = withCreator(raw, creators);
     const existing = gaps.get(gap.seam);
     if (!existing) {
       gaps.set(gap.seam, { ...gap, instructions: instruction ? [instruction] : [] });
@@ -136,6 +152,7 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl): GenesisPlan {
       plan ? entry.idl.accounts.map((account) => account.name).filter((name) => !plan.free.includes(name)) : []
     );
     for (const account of entry.idl.accounts) {
+      if (account.signer !== true && createdByMapped.has(account.name)) continue;
       const classification = classifyInstructionAccount(account, adapter, signerSeen, derived.has(account.name));
       if (classification.consumedSigner) signerSeen = true;
       if (classification.gap) {
@@ -198,6 +215,19 @@ export function resolveRouteFor(
  * from the IDL: say which, so the agent authors setup with it instead of
  * copying the seeds into the adapter.
  */
+function withCreator(
+  gap: Omit<GenesisGap, "instructions">,
+  creators: ReadonlyMap<string, string[]>
+): Omit<GenesisGap, "instructions"> {
+  const by = gap.account === undefined ? undefined : creators.get(gap.account);
+  if (!by || gap.kind === "additional_signer") return gap;
+  const names = by.map((name) => `\`${name}\``).join(" or ");
+  return {
+    ...gap,
+    reason: `${names} creates it (the adapter does not map ${by.length > 1 ? "them" : "it"}): call ${names} in \`init\` at tick 0 so the program writes its own data, rather than allocating the account by hand. Otherwise: ${gap.reason}`
+  };
+}
+
 function withResolveRoute(gap: Omit<GenesisGap, "instructions">, idl: GenericIdl): Omit<GenesisGap, "instructions"> {
   if (gap.kind !== "program_constrained_address" || gap.account === undefined) return gap;
   const route = resolveRouteFor(gap.account, idl);
