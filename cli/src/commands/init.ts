@@ -65,7 +65,7 @@ export function createInitCommand(deps: InitDeps = {}): Command {
 
   return command.action(async (options: InitOptions) => {
     const exitCode = await runInit(options, deps);
-    process.exit(exitCode);
+    process.exitCode = exitCode;
   });
 }
 

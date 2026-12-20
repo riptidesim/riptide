@@ -141,7 +141,7 @@ export function createAssessCommand(deps: AssessCommandDeps = {}): Command {
     .option("--json", "Emit the result as a command envelope instead of the cold-read summary", false)
     .action(async (campaignRoot: string, options: AssessOptions) => {
       const exitCode = await runAssess(campaignRoot, options, deps);
-      process.exit(exitCode);
+      process.exitCode = exitCode;
     });
 }
 

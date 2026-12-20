@@ -82,7 +82,7 @@ export function createReadinessCommand(deps: ReadinessCommandDeps = {}): Command
     )
     .action(async (inputPath: string | undefined, options: ReadinessOptions) => {
       const exitCode = await runReadiness(inputPath, options, deps);
-      process.exit(exitCode);
+      process.exitCode = exitCode;
     });
 }
 

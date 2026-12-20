@@ -113,7 +113,7 @@ export function createReviewCommand(deps: ReviewCommandDeps = {}): Command {
     .option("--json", "Emit the review as a command envelope", false)
     .action(async (pack: string, options: ReviewOptions) => {
       const exitCode = await runReview(pack, options, deps);
-      process.exit(exitCode);
+      process.exitCode = exitCode;
     });
 }
 

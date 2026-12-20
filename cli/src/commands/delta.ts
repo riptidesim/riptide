@@ -29,7 +29,7 @@ export function createDeltaCommand(deps: CommandIO = {}): Command {
     .option("--json", "Emit the result as a command envelope", false)
     .action(async (previous: string, current: string, options: DeltaOptions) => {
       const exitCode = await runDelta(previous, current, options, deps);
-      process.exit(exitCode);
+      process.exitCode = exitCode;
     });
 }
 
