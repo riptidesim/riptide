@@ -12,7 +12,9 @@ gives its builder a `resolve` method and a
 signer, the pool you pick). `resolve` fills the rest from the IDL's fixed
 addresses, PDA seeds and `has_one` relations. Read a derived address back by
 name with `resolved_accounts()`, never by position in the instruction's
-account list:
+account list. The generated executor in `flows.rs` already builds every mapped
+instruction this way; a `TODO(account)` marks only a `Free` field it could not
+fill:
 
 ```rust
 let deposit = types::deposit_liquidity(program_id)

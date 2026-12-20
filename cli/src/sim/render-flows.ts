@@ -11,6 +11,7 @@ import {
   type GenesisSeed
 } from "./genesis.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount, GenericTypeRef } from "./idl.js";
+import { planInstructionResolution, type ResolvePlan } from "./resolve-plan.js";
 import { wellKnownPubkey } from "./well-known.js";
 
 type PersonaDefinition = Adapter["personas"][string];
@@ -64,13 +65,16 @@ export function renderFlows(adapter: Adapter, idl: GenericIdl, plan?: GenesisPla
   const actionOrder: string[] = [];
 
   for (const entry of mapped) {
-    const resolution = resolveAccounts(entry, adapter, sharedFields, agentFields);
+    // The IDL derives PDAs, `has_one` relations and fixed addresses through the
+    // generated `resolve`; the executor supplies only the accounts it cannot derive.
+    const resolvePlan = planInstructionResolution(entry.idl, idl);
+    const resolution = resolveAccounts(entry, adapter, sharedFields, agentFields, resolvePlan);
     if (resolution.usesPersonaArgs) usesPersonaArgs = true;
     const argResult = resolveArgs(entry, idlProgramId);
     if (argResult.usesPersonaArgs) usesPersonaArgs = true;
 
     const fnName = `exec_${rustIdent(entry.ixName)}`;
-    execFns.push(renderExecFn(fnName, entry, resolution.fields, argResult.fields));
+    execFns.push(renderExecFn(fnName, entry, resolution.fields, argResult.fields, resolvePlan !== undefined));
     if (!actionArms.has(entry.mapping.action)) {
       actionArms.set(entry.mapping.action, fnName);
       actionOrder.push(entry.mapping.action);
@@ -115,6 +119,7 @@ interface MappedInstruction {
 interface AccountField {
   field: string; // rust ident for the IDL account name
   expr: string; // rust expression producing the AccountMeta
+  pubkey: string; // rust expression producing the account's Pubkey
   todo?: string;
 }
 
@@ -127,23 +132,32 @@ function resolveAccounts(
   entry: MappedInstruction,
   adapter: Adapter,
   sharedFields: Map<string, string>,
-  agentFields: Map<string, string>
+  agentFields: Map<string, string>,
+  resolvePlan: ResolvePlan | undefined
 ): { fields: AccountField[]; usesPersonaArgs: boolean } {
   const fields: AccountField[] = [];
   let signerSeen = false;
+  // With a resolve plan only the free accounts are the executor's to supply.
+  // Signers are always free, so the first signer is still the actor.
+  const free = resolvePlan ? new Set(resolvePlan.free) : undefined;
   for (const account of entry.idl.accounts) {
+    if (free && !free.has(account.name)) continue;
     const field = rustIdent(account.name);
     const writable = account.writable === true;
     const resolved = resolveOneAccount(
       account,
       adapter,
-      writable,
       signerSeen,
       sharedFields,
       agentFields
     );
     if (resolved.consumedSigner) signerSeen = true;
-    fields.push({ field, expr: resolved.expr, todo: resolved.todo });
+    fields.push({
+      field,
+      expr: `meta(${resolved.pubkey}, ${rustBool(account.signer === true && resolved.consumedSigner)}, ${rustBool(writable)})`,
+      pubkey: resolved.pubkey,
+      todo: resolved.todo
+    });
   }
   return { fields, usesPersonaArgs: false };
 }
@@ -151,14 +165,13 @@ function resolveAccounts(
 function resolveOneAccount(
   account: GenericInstructionAccount,
   adapter: Adapter,
-  writable: boolean,
   signerSeen: boolean,
   sharedFields: Map<string, string>,
   agentFields: Map<string, string>
-): { expr: string; consumedSigner: boolean; todo?: string } {
+): { pubkey: string; consumedSigner: boolean; todo?: string } {
   // (1) the first signer account -> the on-chain actor (the persona's signer).
   if (account.signer && !signerSeen) {
-    return { expr: `meta(*actor, true, ${rustBool(writable)})`, consumedSigner: true };
+    return { pubkey: "*actor", consumedSigner: true };
   }
 
   const definition: AccountDefinition | undefined = adapter.accounts[account.name];
@@ -168,7 +181,7 @@ function resolveOneAccount(
     // (2) adapter account with a fixed address / well-known alias.
     if (definition.address) {
       return {
-        expr: `meta(${pubkeyExpr(definition.address)}, false, ${rustBool(writable)})`,
+        pubkey: `${pubkeyExpr(definition.address)}`,
         consumedSigner: false
       };
     }
@@ -176,21 +189,19 @@ function resolveOneAccount(
     if (definition.kind === "agent") {
       agentFields.set(ident, account.name);
       return {
-        expr: `meta(*self.${ident}.get(actor).ok_or_else(|| anyhow!("GeneratedExecutor: agent account \`${account.name}\` missing for actor {actor}"))?, false, ${rustBool(
-          writable
-        )})`,
+        pubkey: `*self.${ident}.get(actor).ok_or_else(|| anyhow!("GeneratedExecutor: agent account \`${account.name}\` missing for actor {actor}"))?`,
         consumedSigner: false
       };
     }
     // (4) shared account -> captured from sim.accounts.
     sharedFields.set(ident, account.name);
-    return { expr: `meta(self.${ident}, false, ${rustBool(writable)})`, consumedSigner: false };
+    return { pubkey: `self.${ident}`, consumedSigner: false };
   }
 
   // (5) account with a fixed IDL address (program ids / sysvars).
   if (account.address) {
     return {
-      expr: `meta(${pubkeyExpr(account.address)}, false, ${rustBool(writable)})`,
+      pubkey: `${pubkeyExpr(account.address)}`,
       consumedSigner: false
     };
   }
@@ -199,14 +210,14 @@ function resolveOneAccount(
   const wellKnown = wellKnownPubkey(account.name);
   if (wellKnown) {
     return {
-      expr: `meta(${pubkeyLiteral(wellKnown)}, false, ${rustBool(writable)})`,
+      pubkey: `${pubkeyLiteral(wellKnown)}`,
       consumedSigner: false
     };
   }
 
   // (7) unresolved — emit a default with a TODO so the crate still compiles.
   return {
-    expr: `meta(Pubkey::default(), false, ${rustBool(writable)})`,
+    pubkey: `Pubkey::default()`,
     consumedSigner: false,
     todo: `TODO(account): \`${account.name}\` is not declared under [accounts], not a recognized signer, and not a well-known program/sysvar — resolve it by hand.`
   };
@@ -290,16 +301,25 @@ function renderExecFn(
   fnName: string,
   entry: MappedInstruction,
   accountFields: AccountField[],
-  argFields: ArgField[]
+  argFields: ArgField[],
+  resolved: boolean
 ): string {
   const pascal = pascalCase(entry.idl.name);
   const builderFn = rustIdent(entry.idl.name);
   const accountsLines = accountFields
     .map((f) => {
       const todo = f.todo ? `            // ${f.todo}\n` : "";
-      return `${todo}            ${f.field}: ${f.expr},`;
+      return `${todo}            ${f.field}: ${resolved ? f.pubkey : f.expr},`;
     })
     .join("\n");
+  // `resolve` derives the rest from the IDL's seeds, relations and addresses.
+  const accountsCall = resolved
+    ? `.resolve(world, crate::types::${pascal}Free {
+${accountsLines || "                // (every account is derived from the IDL)"}
+            })?`
+    : `.accounts(crate::types::${pascal}InstructionAccounts {
+${accountsLines}
+            })`;
   const argsLines = argFields.map((f) => `            ${f.field}: ${f.expr},`).join("\n");
   const label = rustStr(entry.mapping.action);
   return `    fn ${fnName}(
@@ -313,9 +333,7 @@ function renderExecFn(
             .args(crate::types::${pascal}InstructionData {
 ${argsLines || "                // (this instruction declares no args)"}
             })
-            .accounts(crate::types::${pascal}InstructionAccounts {
-${accountsLines}
-            })
+            ${accountsCall}
             .instruction();
         world
             .transaction()
@@ -541,6 +559,8 @@ pub fn guided_flow(sim: &mut Simulation) -> Result<()> {
   // program, an adapter address, a `@persona.*` pubkey arg, or a PDA seed). An
   // unconditional import trips `unused_imports` on adapters that have none.
   const fromStrImport = body.includes("Pubkey::from_str(") ? "use std::str::FromStr;\n" : "";
+  // `anyhow!` is used only by per-agent account lookups the IDL cannot derive.
+  const anyhowImport = body.includes("anyhow!(") ? "anyhow, bail, Result" : "bail, Result";
 
   return `// @generated by riptide sim generate. Persona-driven flows.
 //
@@ -549,7 +569,7 @@ ${headerNote}
 
 use std::collections::BTreeMap;
 ${fromStrImport}
-use riptide_sim::anyhow::{anyhow, bail, Result};
+use riptide_sim::anyhow::{${anyhowImport}};
 use riptide_sim::kernel::persona::{Agent, AgentObservation, AgentRuntime, RuntimeAction};
 ${kernelTypesImport}
 ${genesisAccountImport}use riptide_sim::solana_sdk::instruction::AccountMeta;

@@ -9,6 +9,8 @@ import assert from "node:assert/strict";
 import { GenericIdlSchema } from "../src/sim/idl.js";
 import { planInstructionResolution } from "../src/sim/resolve-plan.js";
 import { renderTypes } from "../src/sim/render-types.js";
+import { renderFlows } from "../src/sim/render-flows.js";
+import { validateAdapter } from "../src/schemas/adapter.js";
 
 const TOKEN = [6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169];
 const ATA_PROGRAM = [140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218, 255, 16, 132, 4, 142, 123, 216, 219, 233, 248, 89];
@@ -240,4 +242,34 @@ test("generated builders expose the accounts they hold by name", () => {
   const noResolvers = renderTypes(GenericIdlSchema.parse({ ...IDL, instructions: [instruction("grouped")] }));
   assert.match(noResolvers, /use riptide_sim::anyhow::\{anyhow, Result\};/);
   assert.match(noResolvers, /pub fn resolved_accounts\(&self\) -> Result<&GroupedInstructionAccounts>/);
+});
+
+test("the generated executor resolves an instruction's derivable accounts from the IDL", () => {
+  const adapter = validateAdapter(
+    {
+      protocol: "generic",
+      program_so: "out/amm.so",
+      idl_path: "out/amm.json",
+      accounts: { pool: { kind: "shared", space: 128 } },
+      instructions: { swap: { action: "swap", amount: "input_amount" } },
+      state_mapping: { "pool.reserve": "reserve" },
+      actions: { swap: { takes: [] } },
+      observations: { reserve: "uint" },
+      personas: { trader: { action_rate_multiplier: 1, action_weights: { swap: 1 }, triggers: [] } }
+    },
+    "amm.toml"
+  );
+  const flows = renderFlows(adapter, IDL);
+  const exec = flows.slice(flows.indexOf("fn exec_swap("), flows.indexOf("fn exec_swap(") + 2000);
+
+  assert.match(exec, /\.resolve\(world, crate::types::SwapFree \{/);
+  assert.match(exec, /pool: self\.pool,/);
+  assert.match(exec, /trader: \*actor,/);
+  // Derived by `resolve` from IDL seeds and relations: never declared, never a TODO.
+  assert.doesNotMatch(exec, /pool_authority:/);
+  assert.doesNotMatch(exec, /trader_account_a:/);
+  assert.doesNotMatch(exec, /TODO\(account\): `(amm|pool_authority|mint_a|pool_account_a|trader_account_a)`/);
+  assert.doesNotMatch(exec, /SwapInstructionAccounts/);
+  // No per-agent lookup is left, so the `anyhow!` macro import would be unused.
+  assert.match(flows, /use riptide_sim::anyhow::\{bail, Result\};/);
 });
