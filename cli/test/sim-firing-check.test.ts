@@ -13,6 +13,7 @@ import { promisify } from "node:util";
 
 import type { CommandIO } from "../src/contract/index.js";
 import { runSimRun } from "../src/commands/sim.js";
+import { renderRustToolchain } from "../src/sim/generate.js";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(process.cwd(), "..");
@@ -71,6 +72,9 @@ async function fixtureWorkspace(prefix: string, main?: string): Promise<string> 
     "utf8"
   );
   await copyFile(path.join(REPO_ROOT, "Cargo.lock"), path.join(crate, "Cargo.lock"));
+  // The toolchain pin `sim generate` writes, so the crate builds on the rustc
+  // riptide-sim needs rather than whatever the host defaults to.
+  await writeFile(path.join(crate, "rust-toolchain.toml"), renderRustToolchain(), "utf8");
   await writeFile(
     path.join(crate, "src", "main.rs"),
     main ?? (await readFile(FIXTURE_MAIN, "utf8")),
