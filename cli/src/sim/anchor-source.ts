@@ -1,50 +1,72 @@
-// Which accounts each instruction creates, read from Anchor source.
+// Per-instruction account facts read from Anchor source.
 //
 // An Anchor IDL does not say that an instruction creates an account (`init`,
-// `init_if_needed`); the `#[derive(Accounts)]` struct does. Setup gaps need it:
-// an account a mapped instruction creates must not be pre-created at tick 0
-// (the program's own create would then fail), and one an unmapped instruction
-// creates is best set up by calling that instruction. Parsing is lexical and
-// conservative: whatever it cannot read yields no entry, which leaves setup
-// gaps as they would be without source.
+// `init_if_needed`), nor that an account is a token mint or token account; the
+// `#[derive(Accounts)]` struct does. Setup gaps need both: an account a mapped
+// instruction creates must not be pre-created at tick 0 (the program's own
+// create would then fail), one an unmapped instruction creates is best set up by
+// calling that instruction, and a mint or token account nothing creates is made
+// with the runtime's SPL helpers. Parsing is lexical and conservative: whatever
+// it cannot read yields no entry, which leaves setup gaps as they would be
+// without source.
 
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
-/** Per instruction name, the accounts its Anchor accounts struct creates. */
-export type CreatedAccounts = ReadonlyMap<string, ReadonlySet<string>>;
+export type AnchorTokenFacts =
+  | { kind: "mint" }
+  | { kind: "token_account"; mint?: string; authority?: string; associated: boolean };
 
-export function accountsCreatedByInstruction(sources: readonly string[]): Map<string, Set<string>> {
+export interface AnchorAccountField {
+  name: string;
+  /** `init` or `init_if_needed`: the instruction creates the account. */
+  creates: boolean;
+  token?: AnchorTokenFacts;
+}
+
+export interface AnchorProgramFacts {
+  /** Per instruction name, its accounts struct's fields. */
+  instructions: ReadonlyMap<string, readonly AnchorAccountField[]>;
+}
+
+export const NO_ANCHOR_FACTS: AnchorProgramFacts = { instructions: new Map() };
+
+export function readAnchorFacts(sources: readonly string[]): AnchorProgramFacts {
   const code = sources.map(stripComments);
-  const createdByStruct = new Map<string, Set<string>>();
+  const structs = new Map<string, AnchorAccountField[]>();
   for (const source of code) {
-    for (const [struct, fields] of accountsStructs(source)) createdByStruct.set(struct, fields);
+    for (const [name, fields] of accountsStructs(source)) structs.set(name, fields);
   }
-  const created = new Map<string, Set<string>>();
+  const instructions = new Map<string, AnchorAccountField[]>();
   for (const source of code) {
     for (const [instruction, struct] of instructionContexts(source)) {
-      const fields = createdByStruct.get(struct);
-      if (!fields || fields.size === 0) continue;
-      const entry = created.get(instruction) ?? new Set<string>();
-      for (const field of fields) entry.add(field);
-      created.set(instruction, entry);
+      const fields = structs.get(struct);
+      if (fields) instructions.set(instruction, fields);
     }
+  }
+  return { instructions };
+}
+
+/** Per instruction, the accounts it creates. */
+export function accountsCreatedByInstruction(facts: AnchorProgramFacts): Map<string, Set<string>> {
+  const created = new Map<string, Set<string>>();
+  for (const [instruction, fields] of facts.instructions) {
+    const names = fields.filter((field) => field.creates).map((field) => field.name);
+    if (names.length > 0) created.set(instruction, new Set(names));
   }
   return created;
 }
 
 /**
  * Reads the Anchor workspace that holds `idlPath` (the nearest Anchor.toml
- * above it) and returns what each instruction creates. Empty when there is no
- * Anchor workspace or no readable source.
+ * above it). Empty when there is no Anchor workspace or no readable source.
  */
-export async function readAnchorCreatedAccounts(idlPath: string): Promise<Map<string, Set<string>>> {
+export async function readAnchorProgramFacts(idlPath: string): Promise<AnchorProgramFacts> {
   const root = anchorRoot(path.dirname(path.resolve(idlPath)));
-  if (!root) return new Map();
+  if (!root) return NO_ANCHOR_FACTS;
   const files = await rustFiles(path.join(root, "programs"));
-  const sources = await Promise.all(files.map((file) => readFile(file, "utf8").catch(() => "")));
-  return accountsCreatedByInstruction(sources);
+  return readAnchorFacts(await Promise.all(files.map((file) => readFile(file, "utf8").catch(() => ""))));
 }
 
 function anchorRoot(start: string): string | undefined {
@@ -78,9 +100,9 @@ function stripComments(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
 }
 
-/** `#[derive(Accounts)] pub struct Name` → the fields whose `#[account(...)]` creates them. */
-function accountsStructs(source: string): Map<string, Set<string>> {
-  const structs = new Map<string, Set<string>>();
+/** `#[derive(Accounts)] pub struct Name { ... }` → its fields. */
+function accountsStructs(source: string): Map<string, AnchorAccountField[]> {
+  const structs = new Map<string, AnchorAccountField[]>();
   const header = /#\[derive\(([^)]*)\)\][\s\S]*?\bpub\s+struct\s+(\w+)/g;
   for (let match = header.exec(source); match; match = header.exec(source)) {
     if (!/\bAccounts\b/.test(match[1]!)) continue;
@@ -88,25 +110,46 @@ function accountsStructs(source: string): Map<string, Set<string>> {
     if (open < 0) continue;
     const close = matching(source, open, "{", "}");
     if (close < 0) continue;
-    structs.set(match[2]!, createdFields(source.slice(open + 1, close)));
+    structs.set(match[2]!, topLevelItems(source.slice(open + 1, close), true).flatMap(structField));
   }
   return structs;
 }
 
-function createdFields(body: string): Set<string> {
-  const created = new Set<string>();
+function structField(item: string): AnchorAccountField[] {
+  const declaration = /\bpub\s+(\w+)\s*:\s*([\s\S]+)$/.exec(item);
+  if (!declaration) return [];
+  const constraints: string[] = [];
   const attribute = /#\[account\(/g;
-  for (let match = attribute.exec(body); match; match = attribute.exec(body)) {
+  for (let match = attribute.exec(item); match; match = attribute.exec(item)) {
     const open = match.index + match[0].length - 1;
-    const close = matching(body, open, "(", ")");
+    const close = matching(item, open, "(", ")");
     if (close < 0) break;
-    const field = /^\)\]\s*(?:#\[[^\]]*\]\s*)*pub\s+(\w+)\s*:/.exec(body.slice(close));
-    if (field && topLevelItems(body.slice(open + 1, close)).some((item) => item === "init" || item === "init_if_needed")) {
-      created.add(field[1]!);
-    }
+    constraints.push(...topLevelItems(item.slice(open + 1, close), false));
     attribute.lastIndex = close;
   }
-  return created;
+  const creates = constraints.some((constraint) => constraint === "init" || constraint === "init_if_needed");
+  const token = tokenFacts(declaration[2]!, constraints);
+  return [{ name: declaration[1]!, creates, ...(token ? { token } : {}) }];
+}
+
+function tokenFacts(type: string, constraints: string[]): AnchorTokenFacts | undefined {
+  if (/\bMint\b/.test(type)) return { kind: "mint" };
+  if (!/\bTokenAccount\b/.test(type)) return undefined;
+  const value = (key: string): string | undefined => {
+    for (const constraint of constraints) {
+      const match = new RegExp(`^${key}\\s*=\\s*([\\s\\S]+)$`).exec(constraint);
+      if (match) return match[1]!.trim();
+    }
+    return undefined;
+  };
+  const mint = value("associated_token::mint") ?? value("token::mint");
+  const authority = value("associated_token::authority") ?? value("token::authority");
+  return {
+    kind: "token_account",
+    ...(mint ? { mint } : {}),
+    ...(authority ? { authority } : {}),
+    associated: constraints.some((constraint) => constraint.startsWith("associated_token::"))
+  };
 }
 
 /** `fn name(ctx: Context<..., Struct<'info>>` → [name, Struct]. */
@@ -132,19 +175,28 @@ function matching(text: string, open: number, opener: string, closer: string): n
   return -1;
 }
 
-function topLevelItems(text: string): string[] {
+/**
+ * Splits at commas outside brackets. With `angles`, generic `<...>` nests too
+ * (struct fields such as `Account<'info, Mint>`), counted only outside
+ * brackets so a `>=` inside a constraint cannot unbalance it.
+ */
+function topLevelItems(text: string, angles: boolean): string[] {
   const items: string[] = [];
   let depth = 0;
+  let angle = 0;
   let start = 0;
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index]!;
     if ("([{".includes(char)) depth += 1;
     else if (")]}".includes(char)) depth -= 1;
-    else if (char === "," && depth === 0) {
+    else if (angles && depth === 0 && char === "<") angle += 1;
+    else if (angles && depth === 0 && char === ">") angle -= 1;
+    else if (char === "," && depth === 0 && angle === 0) {
       items.push(text.slice(start, index).trim());
       start = index + 1;
     }
   }
-  items.push(text.slice(start).trim());
+  const last = text.slice(start).trim();
+  if (last.length > 0) items.push(last);
   return items;
 }

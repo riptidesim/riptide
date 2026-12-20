@@ -29,6 +29,25 @@ derivation `resolve` cannot reproduce exactly is a field of the `Free` struct
 rather than a guess. An instruction with nested account groups gets no
 `resolve`: set its accounts with `.accounts(...)`.
 
+**Tick-0 setup from the setup gaps.** `riptide sim generate` reads the Anchor
+source next to the IDL, so each setup gap says how its account comes to exist:
+
+- An instruction the adapter does not map creates it (a pool, a vault): call
+  that instruction in `init`, built with its `resolve`, so the program writes
+  its own data. Never allocate a program data account by hand that an
+  instruction creates: the program's own create then fails.
+- A data account a mapped instruction creates (`init_if_needed`) is no gap: the
+  program creates it on first use.
+- A token mint or token account: make it with the runtime's SPL helpers, never
+  with hand-rolled bytes. Token accounts are gaps even when the program creates
+  them, since it creates them empty and a persona needs a balance to move:
+
+```rust
+let mint = sim.world.spl_mint(Pubkey::new_unique(), mint_authority, 0, 6)?;
+// Writes the account at the address the program and `resolve` derive.
+let ata = sim.world.spl_associated_token_account(actor, mint, 1_000_000_000)?;
+```
+
 **Oracle-account construction (Trigger B).** Use
 `riptide_sim::oracle::PythPriceUpdate` to build the Pyth `PriceUpdateV2` account
 a program's `get_price_no_older_than(...)` reads. The builder owns the full

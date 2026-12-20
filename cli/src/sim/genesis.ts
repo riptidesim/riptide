@@ -15,7 +15,7 @@
 // program expects.
 
 import type { AccountDefinition, Adapter, PdaDefinition } from "../schemas/adapter.js";
-import type { CreatedAccounts } from "./anchor-source.js";
+import { NO_ANCHOR_FACTS, accountsCreatedByInstruction, type AnchorProgramFacts, type AnchorTokenFacts } from "./anchor-source.js";
 import { actorFillsSignerSeat } from "./signer-seats.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount } from "./idl.js";
 import { pascalCase, snakeCase } from "./render-types.js";
@@ -90,7 +90,7 @@ const FLOWS_FILE = "src/flows.rs";
 /** Every marker below is a literal string the generated `flows.rs` contains. */
 const GENESIS_MARKER = "pub fn init";
 
-export function planGenesis(adapter: Adapter, idl: GenericIdl, created: CreatedAccounts = new Map()): GenesisPlan {
+export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorProgramFacts = NO_ANCHOR_FACTS): GenesisPlan {
   const mapped = mappedInstructions(adapter, idl);
   if (Object.keys(adapter.personas).length === 0 || mapped.length === 0) {
     return {
@@ -110,23 +110,29 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, created: CreatedA
     };
   }
 
-  // From the program source: an account a mapped instruction creates is the
-  // program's to create (pre-creating it would make that create fail); one
-  // only an unmapped instruction creates is set up by calling it.
+  // From the program source: a data account a mapped instruction creates is
+  // the program's to create (pre-creating it would make that create fail on the
+  // discriminator); one only an unmapped instruction creates is set up by
+  // calling it. A token account is the exception: the program creates it
+  // empty, an existing one passes `init_if_needed`, and a persona that spends
+  // from it needs a funded one, so it stays a gap.
   const mappedNames = new Set(mapped.map((entry) => normalizeIdlName(entry.idl.name)));
-  const createdByMapped = new Set<string>();
+  const createdByMapped = new Map<string, string[]>();
   const creators = new Map<string, string[]>();
-  for (const [instruction, accounts] of created) {
-    const isMapped = mappedNames.has(normalizeIdlName(instruction));
-    for (const account of accounts) {
-      if (isMapped) createdByMapped.add(account);
-      else creators.set(account, [...(creators.get(account) ?? []), instruction].sort());
-    }
+  for (const [instruction, accounts] of accountsCreatedByInstruction(anchor)) {
+    const into = mappedNames.has(normalizeIdlName(instruction)) ? createdByMapped : creators;
+    for (const account of accounts) into.set(account, [...(into.get(account) ?? []), instruction].sort());
   }
 
   const gaps = new Map<string, GenesisGap>();
+  const tokens = new Map<string, AnchorTokenFacts>();
+  for (const fields of anchor.instructions.values()) {
+    for (const field of fields) if (field.token && !tokens.has(field.name)) tokens.set(field.name, field.token);
+  }
+  const signers = new Set(mapped.flatMap((entry) => entry.idl.accounts.filter((account) => account.signer).map((account) => account.name)));
+
   const addGap = (raw: Omit<GenesisGap, "instructions">, instruction?: string): void => {
-    const gap = withCreator(raw, creators);
+    const gap = withSourceFacts(raw, { creators, createdByMapped, tokens, signers });
     const existing = gaps.get(gap.seam);
     if (!existing) {
       gaps.set(gap.seam, { ...gap, instructions: instruction ? [instruction] : [] });
@@ -152,7 +158,7 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, created: CreatedA
       plan ? entry.idl.accounts.map((account) => account.name).filter((name) => !plan.free.includes(name)) : []
     );
     for (const account of entry.idl.accounts) {
-      if (account.signer !== true && createdByMapped.has(account.name)) continue;
+      if (account.signer !== true && createdByMapped.has(account.name) && !tokens.has(account.name)) continue;
       const classification = classifyInstructionAccount(account, adapter, signerSeen, derived.has(account.name));
       if (classification.consumedSigner) signerSeen = true;
       if (classification.gap) {
@@ -215,16 +221,54 @@ export function resolveRouteFor(
  * from the IDL: say which, so the agent authors setup with it instead of
  * copying the seeds into the adapter.
  */
-function withCreator(
+// What the program source adds to a gap: the instruction that creates the
+// account, else the runtime helper that creates a mint or token account.
+function withSourceFacts(
   gap: Omit<GenesisGap, "instructions">,
-  creators: ReadonlyMap<string, string[]>
+  source: {
+    creators: ReadonlyMap<string, string[]>;
+    createdByMapped: ReadonlyMap<string, string[]>;
+    tokens: ReadonlyMap<string, AnchorTokenFacts>;
+    signers: ReadonlySet<string>;
+  }
 ): Omit<GenesisGap, "instructions"> {
-  const by = gap.account === undefined ? undefined : creators.get(gap.account);
-  if (!by || gap.kind === "additional_signer") return gap;
-  const names = by.map((name) => `\`${name}\``).join(" or ");
+  const account = gap.account;
+  if (account === undefined || gap.kind === "additional_signer") return gap;
+  const by = source.creators.get(account);
+  if (by) {
+    const names = by.map((name) => `\`${name}\``).join(" or ");
+    return {
+      ...gap,
+      reason: `${names} creates it (the adapter does not map ${by.length > 1 ? "them" : "it"}): call ${names} in \`init\` at tick 0 so the program writes its own data, rather than allocating the account by hand. Otherwise: ${gap.reason}`
+    };
+  }
+  const token = source.tokens.get(account);
+  if (!token) return gap;
+  if (token.kind === "mint") {
+    return {
+      ...gap,
+      reason: `\`${account}\` is an SPL token mint the program never creates: create it in \`init\` with \`sim.world.spl_mint(address, mint_authority, supply, decimals)\` at a fresh address, and use that address wherever an instruction takes \`${account}\``
+    };
+  }
+  const owner = token.authority ? `\`${token.authority}\`'s` : "an";
+  const ofMint = token.mint ? ` for \`${token.mint}\`` : "";
+  const emptyBy = source.createdByMapped.get(account);
+  const origin = emptyBy
+    ? `${emptyBy.map((name) => `\`${name}\``).join(" or ")} creates it empty when missing, so for a balance to move`
+    : "the program never creates it";
+  if (token.associated) {
+    const forWhom =
+      token.authority && source.signers.has(token.authority)
+        ? `give each persona actor one (\`${token.authority}\` is the signer)`
+        : `create it for \`${token.authority ?? "its owner"}\``;
+    return {
+      ...gap,
+      reason: `\`${account}\` is ${owner} associated token account${ofMint}; ${origin}: in \`init\`, ${forWhom} with \`sim.world.spl_associated_token_account(owner, mint, amount)\`, holding what the persona will move; it lands at the address \`resolve\` derives`
+    };
+  }
   return {
     ...gap,
-    reason: `${names} creates it (the adapter does not map ${by.length > 1 ? "them" : "it"}): call ${names} in \`init\` at tick 0 so the program writes its own data, rather than allocating the account by hand. Otherwise: ${gap.reason}`
+    reason: `\`${account}\` is ${owner} SPL token account${ofMint}; ${origin}: create it in \`init\` with \`sim.world.spl_token_account(address, mint, authority, amount)\``
   };
 }
 

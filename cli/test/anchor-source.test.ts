@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { accountsCreatedByInstruction, readAnchorCreatedAccounts } from "../src/sim/anchor-source.js";
+import { accountsCreatedByInstruction, readAnchorFacts, readAnchorProgramFacts } from "../src/sim/anchor-source.js";
 import { planGenesis } from "../src/sim/genesis.js";
 import { GenericIdlSchema } from "../src/sim/idl.js";
 import { validateAdapter } from "../src/schemas/adapter.js";
@@ -57,6 +57,7 @@ pub struct Initialize<'info> {
 pub struct Contribute<'info> {
     #[account(mut)]
     pub contributor: Signer<'info>,
+    pub mint_to_raise: Box<InterfaceAccount<'info, Mint>>,
     // #[account(init)] in a comment is not a constraint
     #[account(mut, has_one = mint_to_raise)]
     pub fundraiser: Account<'info, Fundraiser>,
@@ -74,13 +75,13 @@ pub struct Contribute<'info> {
 `;
 
 test("init and init_if_needed accounts are read per instruction from Anchor source", () => {
-  const created = accountsCreatedByInstruction([LIB_RS, INSTRUCTIONS_RS]);
+  const created = accountsCreatedByInstruction(readAnchorFacts([LIB_RS, INSTRUCTIONS_RS]));
   assert.deepEqual([...(created.get("initialize") ?? [])].sort(), ["fundraiser", "vault"]);
   assert.deepEqual([...(created.get("contribute") ?? [])], ["contributor_account"]);
 });
 
 test("source that is not Anchor yields nothing, so setup gaps stay as they are", () => {
-  assert.equal(accountsCreatedByInstruction(["fn main() {}"]).size, 0);
+  assert.equal(readAnchorFacts(["fn main() {}"]).instructions.size, 0);
 });
 
 async function fundraiserRepo(): Promise<string> {
@@ -99,8 +100,8 @@ async function fundraiserRepo(): Promise<string> {
 
 test("the Anchor workspace is found from the IDL path", async () => {
   const root = await fundraiserRepo();
-  const created = await readAnchorCreatedAccounts(path.join(root, "target", "idl", "fundraiser.json"));
-  assert.deepEqual([...(created.get("contribute") ?? [])], ["contributor_account"]);
+  const facts = await readAnchorProgramFacts(path.join(root, "target", "idl", "fundraiser.json"));
+  assert.deepEqual([...(accountsCreatedByInstruction(facts).get("contribute") ?? [])], ["contributor_account"]);
 });
 
 test("an account a mapped instruction creates is no setup gap; one an unmapped instruction creates names it", async () => {
@@ -120,11 +121,78 @@ test("an account a mapped instruction creates is no setup gap; one an unmapped i
     },
     path.join(root, ".riptide", "adapters", "fundraiser.toml")
   );
-  const created = await readAnchorCreatedAccounts(path.join(root, "target", "idl", "fundraiser.json"));
-  const gaps = planGenesis(adapter, idl, created).gaps;
+  const facts = await readAnchorProgramFacts(path.join(root, "target", "idl", "fundraiser.json"));
+  const gaps = planGenesis(adapter, idl, facts).gaps;
   assert.ok(!gaps.some((gap) => gap.account === "contributor_account"), JSON.stringify(gaps.map((gap) => gap.account)));
   const fundraiser = gaps.find((gap) => gap.account === "fundraiser");
   assert.match(fundraiser!.reason, /`initialize` creates it/);
   const vault = gaps.find((gap) => gap.account === "vault");
   assert.match(vault!.reason, /`initialize` creates it/);
+});
+
+test("token accounts and mints the program never creates get the runtime helper that creates them", async () => {
+  const facts = readAnchorFacts([LIB_RS, INSTRUCTIONS_RS]);
+  const contribute = facts.instructions.get("contribute")!;
+  assert.deepEqual(contribute.find((field) => field.name === "mint_to_raise")?.token, { kind: "mint" });
+  assert.deepEqual(contribute.find((field) => field.name === "contributor_ata")?.token, {
+    kind: "token_account",
+    mint: "mint_to_raise",
+    authority: "contributor",
+    associated: true
+  });
+
+  const root = await fundraiserRepo();
+  const idl = GenericIdlSchema.parse(JSON.parse(await readFile(path.join(root, "target", "idl", "fundraiser.json"), "utf8")));
+  const adapter = validateAdapter(
+    {
+      protocol: "generic",
+      program_so: "target/deploy/fundraiser.so",
+      idl_path: path.join(root, "target", "idl", "fundraiser.json"),
+      accounts: { fundraiser: { kind: "shared", space: 99 } },
+      instructions: { contribute: { action: "contribute", amount: "amount" } },
+      state_mapping: { "fundraiser.current_amount": "raised" },
+      actions: { contribute: { takes: ["amount"] } },
+      observations: { raised: "uint" },
+      personas: { backer: { action_rate_multiplier: 1, action_weights: { contribute: 1 }, triggers: [] } }
+    },
+    path.join(root, ".riptide", "adapters", "fundraiser.toml")
+  );
+  const gaps = planGenesis(adapter, idl, await readAnchorProgramFacts(path.join(root, "target", "idl", "fundraiser.json"))).gaps;
+  assert.match(gaps.find((gap) => gap.account === "mint_to_raise")!.reason, /sim\.world\.spl_mint\(/);
+  const ata = gaps.find((gap) => gap.account === "contributor_ata")!.reason;
+  assert.match(ata, /`contributor`'s associated token account for `mint_to_raise`; the program never creates it/);
+  assert.match(ata, /sim\.world\.spl_associated_token_account\(/);
+});
+
+test("a token account a mapped instruction creates empty still needs a funded one: the gap stays", async () => {
+  // As in an AMM swap: the trader's input token account is `init_if_needed`,
+  // so the program creates it empty, and a swap from it needs a balance.
+  const source = INSTRUCTIONS_RS.replace(
+    "#[account(mut, associated_token::mint = mint_to_raise, associated_token::authority = contributor)]",
+    "#[account(init_if_needed, payer = contributor, associated_token::mint = mint_to_raise, associated_token::authority = contributor)]"
+  );
+  const facts = readAnchorFacts([LIB_RS, source]);
+  assert.deepEqual([...accountsCreatedByInstruction(facts).get("contribute")!].sort(), ["contributor_account", "contributor_ata"]);
+
+  const root = await fundraiserRepo();
+  const idl = GenericIdlSchema.parse(JSON.parse(await readFile(path.join(root, "target", "idl", "fundraiser.json"), "utf8")));
+  const adapter = validateAdapter(
+    {
+      protocol: "generic",
+      program_so: "target/deploy/fundraiser.so",
+      idl_path: path.join(root, "target", "idl", "fundraiser.json"),
+      accounts: { fundraiser: { kind: "shared", space: 99 } },
+      instructions: { contribute: { action: "contribute", amount: "amount" } },
+      state_mapping: { "fundraiser.current_amount": "raised" },
+      actions: { contribute: { takes: ["amount"] } },
+      observations: { raised: "uint" },
+      personas: { backer: { action_rate_multiplier: 1, action_weights: { contribute: 1 }, triggers: [] } }
+    },
+    path.join(root, ".riptide", "adapters", "fundraiser.toml")
+  );
+  const gaps = planGenesis(adapter, idl, facts).gaps;
+  assert.ok(!gaps.some((gap) => gap.account === "contributor_account"));
+  const ata = gaps.find((gap) => gap.account === "contributor_ata")!.reason;
+  assert.match(ata, /`contribute` creates it empty when missing/);
+  assert.match(ata, /sim\.world\.spl_associated_token_account\(/);
 });
