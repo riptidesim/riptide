@@ -1,0 +1,232 @@
+// IDL account resolution: which instruction accounts the generated `resolve`
+// derives from declared seeds, relations and addresses, and which the caller
+// must pass. The IDL below has the shape of an Anchor 1.x constant-product
+// AMM (PDA pool, PDA authority, ATA vaults, `has_one` relations).
+
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { GenericIdlSchema } from "../src/sim/idl.js";
+import { planInstructionResolution } from "../src/sim/resolve-plan.js";
+import { renderTypes } from "../src/sim/render-types.js";
+
+const TOKEN = [6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169];
+const ATA_PROGRAM = [140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218, 255, 16, 132, 4, 142, 123, 216, 219, 233, 248, 89];
+const AUTHORITY = [...Buffer.from("authority")];
+
+function ata(name: string, owner: string, mint: string, writable = true) {
+  return {
+    name,
+    writable,
+    pda: {
+      seeds: [
+        { kind: "account", path: owner },
+        { kind: "const", value: TOKEN },
+        { kind: "account", path: mint }
+      ],
+      program: { kind: "const", value: ATA_PROGRAM }
+    }
+  };
+}
+
+const poolSelfSeeds = {
+  seeds: [
+    { kind: "account", path: "pool.amm", account: "Pool" },
+    { kind: "account", path: "pool.mint_a", account: "Pool" },
+    { kind: "account", path: "pool.mint_b", account: "Pool" }
+  ]
+};
+const authoritySeeds = {
+  seeds: [
+    { kind: "account", path: "pool.amm", account: "Pool" },
+    { kind: "account", path: "mint_a" },
+    { kind: "account", path: "mint_b" },
+    { kind: "const", value: AUTHORITY }
+  ]
+};
+
+const IDL = GenericIdlSchema.parse({
+  address: "UPxp2moQFWsGqfFd3ynqG2W9mj9CTjH68NN2bYUAqV1",
+  instructions: [
+    {
+      name: "create_amm",
+      discriminator: [242, 91, 21, 170, 5, 68, 125, 64],
+      accounts: [
+        { name: "amm", writable: true, pda: { seeds: [{ kind: "arg", path: "id" }] } },
+        { name: "admin" },
+        { name: "payer", writable: true, signer: true },
+        { name: "system_program", address: "11111111111111111111111111111111" }
+      ],
+      args: [
+        { name: "id", type: "pubkey" },
+        { name: "fee", type: "u16" }
+      ]
+    },
+    {
+      name: "create_pool",
+      discriminator: [233, 146, 209, 142, 207, 104, 64, 188],
+      accounts: [
+        { name: "amm", pda: { seeds: [{ kind: "account", path: "amm.id", account: "Amm" }] } },
+        {
+          name: "pool",
+          writable: true,
+          pda: {
+            seeds: [
+              { kind: "account", path: "amm" },
+              { kind: "account", path: "mint_a" },
+              { kind: "account", path: "mint_b" }
+            ]
+          }
+        },
+        {
+          name: "pool_authority",
+          pda: {
+            seeds: [
+              { kind: "account", path: "amm" },
+              { kind: "account", path: "mint_a" },
+              { kind: "account", path: "mint_b" },
+              { kind: "const", value: AUTHORITY }
+            ]
+          }
+        },
+        { name: "mint_a" },
+        { name: "mint_b" },
+        ata("pool_account_a", "pool_authority", "mint_a"),
+        { name: "payer", writable: true, signer: true },
+        { name: "token_program", address: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" }
+      ],
+      args: []
+    },
+    {
+      name: "swap",
+      discriminator: [248, 198, 158, 145, 225, 117, 135, 200],
+      accounts: [
+        { name: "amm", pda: { seeds: [{ kind: "account", path: "amm.id", account: "Amm" }] }, relations: ["pool"] },
+        { name: "pool", pda: poolSelfSeeds },
+        { name: "pool_authority", pda: authoritySeeds },
+        { name: "trader", signer: true },
+        { name: "mint_a", relations: ["pool"] },
+        { name: "mint_b", relations: ["pool"] },
+        ata("pool_account_a", "pool_authority", "mint_a"),
+        ata("trader_account_a", "trader", "mint_a"),
+        { name: "payer", writable: true, signer: true },
+        { name: "token_program", address: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" }
+      ],
+      args: [
+        { name: "swap_a", type: "bool" },
+        { name: "input_amount", type: "u64" }
+      ]
+    },
+    {
+      name: "grouped",
+      discriminator: [1, 1, 1, 1, 1, 1, 1, 1],
+      accounts: [{ name: "group", accounts: [{ name: "inner" }] }],
+      args: []
+    }
+  ],
+  accounts: [
+    { name: "Amm", discriminator: [143, 245, 200, 17, 74, 214, 196, 135] },
+    { name: "Pool", discriminator: [241, 154, 109, 4, 17, 177, 109, 188] }
+  ],
+  types: [
+    {
+      name: "Amm",
+      type: {
+        kind: "struct",
+        fields: [
+          { name: "id", type: "pubkey" },
+          { name: "admin", type: "pubkey" },
+          { name: "fee", type: "u16" }
+        ]
+      }
+    },
+    {
+      name: "Pool",
+      type: {
+        kind: "struct",
+        fields: [
+          { name: "amm", type: "pubkey" },
+          { name: "mint_a", type: "pubkey" },
+          { name: "mint_b", type: "pubkey" }
+        ]
+      }
+    }
+  ]
+});
+
+function instruction(name: string) {
+  const found = IDL.instructions.find((ix) => ix.name === name);
+  assert.ok(found, name);
+  return found;
+}
+
+test("resolve plan: an arg-seeded PDA is derived; the unconstrained account and the signer are free", () => {
+  const plan = planInstructionResolution(instruction("create_amm"), IDL)!;
+  assert.deepEqual(plan.free, ["admin", "payer"]);
+  assert.deepEqual(plan.steps.find((step) => step.account === "amm"), {
+    account: "amm",
+    how: "pda",
+    seeds: [{ kind: "arg", arg: "id", type: "pubkey" }],
+    program: { kind: "self" }
+  });
+});
+
+test("resolve plan: a PDA seeded by its own fields is free; everything downstream of it derives", () => {
+  const plan = planInstructionResolution(instruction("create_pool"), IDL)!;
+  assert.deepEqual(plan.free, ["amm", "mint_a", "mint_b", "payer"]);
+  assert.deepEqual(
+    plan.steps.map((step) => [step.account, step.how]),
+    [
+      ["token_program", "address"],
+      ["pool", "pda"],
+      ["pool_authority", "pda"],
+      ["pool_account_a", "pda"]
+    ]
+  );
+  const vault = plan.steps.find((step) => step.account === "pool_account_a");
+  assert.deepEqual(vault, {
+    account: "pool_account_a",
+    how: "pda",
+    seeds: [
+      { kind: "account", account: "pool_authority" },
+      { kind: "const", bytes: TOKEN },
+      { kind: "account", account: "mint_a" }
+    ],
+    program: { kind: "const", bytes: ATA_PROGRAM }
+  });
+});
+
+test("resolve plan: relations read the related account's fields at their Borsh offsets", () => {
+  const plan = planInstructionResolution(instruction("swap"), IDL)!;
+  assert.deepEqual(plan.free, ["pool", "trader", "payer"]);
+  assert.deepEqual(plan.steps.find((step) => step.account === "mint_b"), {
+    account: "mint_b",
+    how: "relation",
+    from: "pool",
+    offset: 8 + 32 + 32
+  });
+  assert.deepEqual(plan.steps.find((step) => step.account === "pool_authority"), {
+    account: "pool_authority",
+    how: "pda",
+    seeds: [
+      { kind: "field", account: "pool", offset: 8, length: 32 },
+      { kind: "account", account: "mint_a" },
+      { kind: "account", account: "mint_b" },
+      { kind: "const", bytes: AUTHORITY }
+    ],
+    program: { kind: "self" }
+  });
+});
+
+test("resolve plan: an instruction with a nested account group gets no resolver", () => {
+  assert.equal(planInstructionResolution(instruction("grouped"), IDL), undefined);
+});
+
+test("generated types: each resolvable instruction gets a Free struct and a resolve method", () => {
+  const rust = renderTypes(IDL);
+  assert.match(rust, /pub struct SwapFree \{\n    pub pool: Pubkey,\n    pub trader: Pubkey,\n    pub payer: Pubkey,\n\}/);
+  assert.match(rust, /pub fn resolve\(self, world: &World, free: SwapFree\) -> Result<Self>/);
+  assert.match(rust, /let mint_b = read_pubkey\(world, &pool, 72, "swap", "mint_b"\)\?;/);
+  assert.match(rust, /Pubkey::find_program_address\(&\[&self\.data\.id\.to_bytes\(\)\], &program_id\)/);
+  assert.doesNotMatch(rust, /pub struct GroupedFree/);
+});

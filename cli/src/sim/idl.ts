@@ -39,16 +39,25 @@ export const GenericInstructionAccountSchema = z.object({
   isMut: z.boolean().optional(),
   address: z.string().min(1).optional(),
   // Anchor emits `pda` for accounts the program constrains to its own seeds.
-  // Only its presence is kept: the seed encoding is Anchor-version-specific and
-  // the genesis classifier treats a program-constrained address it cannot
-  // reproduce as an unresolved seam rather than guessing bytes.
-  pda: z.unknown().optional()
+  // The genesis classifier only reads its presence; `resolve-plan.ts` reads
+  // the seeds themselves and derives an address only from seed kinds it can
+  // reproduce exactly.
+  pda: z.unknown().optional(),
+  // `relations: ["pool"]` declares this account equal to `pool.<name>`.
+  relations: z.array(z.string()).optional(),
+  optional: z.boolean().optional(),
+  // A nested account group (`{ name, accounts: [...] }`), not one account.
+  accounts: z.unknown().optional()
 }).passthrough().transform((value) => ({
   name: value.name,
   signer: value.isSigner ?? value.signer,
   writable: value.isMut ?? value.writable,
   address: value.address,
-  programConstrainedAddress: value.pda !== undefined && value.pda !== null
+  programConstrainedAddress: value.pda !== undefined && value.pda !== null,
+  pda: value.pda ?? undefined,
+  relations: value.relations ?? [],
+  optional: value.optional ?? false,
+  composite: value.accounts !== undefined
 }));
 export type GenericInstructionAccount = z.infer<typeof GenericInstructionAccountSchema>;
 
