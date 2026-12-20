@@ -16,6 +16,8 @@
 
 import type { AccountDefinition, Adapter, PdaDefinition } from "../schemas/adapter.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount } from "./idl.js";
+import { pascalCase, snakeCase } from "./render-types.js";
+import { planInstructionResolution } from "./resolve-plan.js";
 import { isWellKnownAddress, wellKnownPubkey } from "./well-known.js";
 
 /** Stable seam identifiers consumed by the agent tier; do not rename in place. */
@@ -130,7 +132,7 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl): GenesisPlan {
       const classification = classifyInstructionAccount(account, adapter, signerSeen);
       if (classification.consumedSigner) signerSeen = true;
       if (classification.gap) {
-        addGap(classification.gap, entry.ixName);
+        addGap(withResolveRoute(classification.gap, idl), entry.ixName);
         continue;
       }
       const name = classification.adapterAccount;
@@ -169,6 +171,41 @@ interface MappedInstruction {
   ixName: string;
   idl: GenericInstruction;
 }
+
+/** The IDL instruction whose generated `resolve` derives `account` from the fewest free accounts. */
+export function resolveRouteFor(
+  account: string,
+  idl: GenericIdl
+): { instruction: string; free: string[] } | undefined {
+  let best: { instruction: string; free: string[] } | undefined;
+  for (const instruction of idl.instructions) {
+    const plan = planInstructionResolution(instruction, idl);
+    if (!plan?.steps.some((step) => step.account === account)) continue;
+    if (!best || plan.free.length < best.free.length) best = { instruction: instruction.name, free: plan.free };
+  }
+  return best;
+}
+
+/**
+ * A program-derived account some instruction's generated `resolve` derives
+ * from the IDL: say which, so the agent authors setup with it instead of
+ * copying the seeds into the adapter.
+ */
+function withResolveRoute(gap: Omit<GenesisGap, "instructions">, idl: GenericIdl): Omit<GenesisGap, "instructions"> {
+  if (gap.kind !== "program_constrained_address" || gap.account === undefined) return gap;
+  const route = resolveRouteFor(gap.account, idl);
+  if (!route) return gap;
+  const free = route.free.length > 0 ? route.free.map((name) => `\`${name}\``).join(", ") : "nothing";
+  return {
+    ...gap,
+    reason:
+      `the IDL constrains \`${gap.account}\` to a program-derived address, and ` +
+      `\`types::${snakeCase(route.instruction)}(program_id).resolve(&sim.world, ${pascalCase(route.instruction)}Free { ... })\` derives it from the IDL's seeds ` +
+      `given ${free}; author the tick-0 setup with it and read it back with \`resolved_accounts()?.${snakeCase(gap.account)}.pubkey\`, ` +
+      `or declare \`[accounts.${gap.account}].pda\` seeds`
+  };
+}
+
 
 function mappedInstructions(adapter: Adapter, idl: GenericIdl): MappedInstruction[] {
   const mapped: MappedInstruction[] = [];

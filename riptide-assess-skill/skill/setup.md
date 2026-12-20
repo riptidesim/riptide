@@ -109,6 +109,15 @@ Fill every `TODO(setup)` seam and every `setup-gaps.json` entry with
 programs, oracle accounts — derived from local source, IDL, tests, constants
 and fixtures. Fixed amounts, fixed decimals, fixed seeds, no network calls.
 
+A `program_constrained_address` gap whose reason names a
+`types::<instruction>(program_id).resolve(...)` call is already derivable: the
+generated `resolve` reproduces the IDL's seeds. Author the setup by calling
+the program's own initializing instructions (`create_amm`, `create_pool`, ...)
+built with `resolve`, and read each address back with
+`resolved_accounts()?.<account>.pubkey` (see
+[authoring-patterns.md](./authoring-patterns.md)). Copy seeds into
+`[accounts.<name>].pda` only when no instruction derives the account.
+
 The crate may build with `TODO(setup)` seams still present, but
 **TODO-only setup is not acceptable** when setup-heavy accounts are required
 and derivable. Before declaring a blocker, inspect source, tests, IDL, dependency

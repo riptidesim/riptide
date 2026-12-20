@@ -13,7 +13,8 @@ import {
   renderCargoToml,
   runtimeSourceFromRoots
 } from "../src/sim/generate.js";
-import { loadGenericIdl } from "../src/sim/idl.js";
+import { GenericIdlSchema, loadGenericIdl } from "../src/sim/idl.js";
+import { resolveRouteFor } from "../src/sim/genesis.js";
 import { renderTypes } from "../src/sim/render-types.js";
 import { SETUP_GAPS_SCHEMA, type SetupGapsReport } from "../src/sim/setup-gaps.js";
 
@@ -695,4 +696,34 @@ triggers = []
   );
   const plan = planGenesis(adapter, idl);
   assert.deepEqual(plan.gaps.map((gap) => gap.seam), []);
+});
+
+test("a program-derived account gap names the generated resolve that derives it", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-genesis-resolve-"));
+  const result = await generateQuiet(root, gapsAdapter);
+  const vault = result.setupGaps!.gaps.find((gap) => gap.seam === "accounts.vault")!;
+  assert.match(
+    vault.reason,
+    /`types::deposit\(program_id\)\.resolve\(&sim\.world, DepositFree \{ \.\.\. \}\)` derives it from the IDL's seeds/
+  );
+  assert.match(vault.reason, /read it back with `resolved_accounts\(\)\?\.vault\.pubkey`/);
+  assert.match(vault.reason, /or declare `\[accounts\.vault\]\.pda` seeds/);
+});
+
+test("a program-derived account's resolve route is the IDL instruction deriving it from the fewest free accounts", () => {
+  const pdaAccount = (name: string) => ({ name, writable: true, pda: { seeds: [{ kind: "const", value: [...Buffer.from(name)] }] } });
+  const idl = GenericIdlSchema.parse({
+    address: "UPxp2moQFWsGqfFd3ynqG2W9mj9CTjH68NN2bYUAqV1",
+    metadata: { name: "swap", version: "0.1.0", spec: "0.1.0" },
+    instructions: [
+      { name: "swap", discriminator: [1], accounts: [{ name: "trader", signer: true }, pdaAccount("amm"), { name: "pool" }, { name: "vault" }], args: [] },
+      { name: "create_amm", discriminator: [2], accounts: [{ name: "admin", signer: true }, pdaAccount("amm")], args: [] }
+    ],
+    accounts: [],
+    types: []
+  });
+  const route = resolveRouteFor("amm", idl);
+  assert.equal(route?.instruction, "create_amm");
+  assert.deepEqual(route?.free, ["admin"]);
+  assert.equal(resolveRouteFor("pool", idl), undefined);
 });
