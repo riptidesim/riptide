@@ -86,7 +86,10 @@ riptide readiness . --json
 ```
 
 If `data.health` names an adapter field error, fix that field before moving
-on. If the health check passes but a later sim load fails on missing account
+on. Each adapter's `findings` lists what its lint found: fix every `fail`;
+a `warn` names IDL surface the adapter neither maps nor lists in
+`[lineage].unsupported_fields`, so map it or list it there. An instruction's
+first signer is the persona actor, so it needs no `[accounts]` binding. If the health check passes but a later sim load fails on missing account
 bindings, repair the adapter and rerun readiness — that is a `CLI validation gap` (see
 [repair.md](./repair.md)).
 

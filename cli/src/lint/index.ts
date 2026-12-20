@@ -337,9 +337,12 @@ export function lintAdapterAgainstJsonIdl(
       }
     }
 
+    // The first signer seat is the persona actor the generated sim signs as,
+    // whatever the IDL calls it (genesis classifies accounts the same way).
+    const actorSeat = idlIx.accounts.find((account) => account.signer === true);
     const missingAccounts = uniqueSorted(
       idlIx.accounts
-        .filter((account) => !idlInstructionAccountIsSatisfied(adapter, account))
+        .filter((account) => account !== actorSeat && !idlInstructionAccountIsSatisfied(adapter, account))
         .map((account) => account.name)
     );
     if (missingAccounts.length > 0) {
@@ -348,7 +351,7 @@ export function lintAdapterAgainstJsonIdl(
         code: "instruction-account-not-declared",
         subject: `[instructions].${ixName}`,
         message:
-          `adapter maps instruction \`${ixName}\`, but required IDL account(s) ${formatList(missingAccounts)} are not declared under [accounts] and are not recognized signers or well-known program/sysvar accounts.`,
+          `adapter maps instruction \`${ixName}\`, but required IDL account(s) ${formatList(missingAccounts)} are not declared under [accounts] and are neither the instruction's first signer (the persona actor), a recognized signer alias nor a well-known program/sysvar account.`,
         hint: `Add account bindings such as:\n${missingAccounts.map(suggestAccountStub).join("\n\n")}`,
       });
     }

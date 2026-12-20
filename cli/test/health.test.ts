@@ -652,7 +652,29 @@ test("readiness health: discovered adapter with broken instruction → lint FAIL
   assert.equal(exit, 2, `expected 2, got ${exit}. stdout:\n${out}`);
   assert.match(out, /my-program/);
   assert.match(out, /lint=fail/);
-  assert.match(out, /riptide readiness \.` for the full diagnostic on my-program/);
+  // The finding itself is printed: rerunning the same command would show nothing new.
+  assert.match(out, /FAIL\s+instruction-not-in-idl\s+\[instructions\]\.ghost_ix/);
+  assert.doesNotMatch(out, /for the full diagnostic/);
+
+  let json = "";
+  await runReadiness(
+    ".",
+    { json: true },
+    {
+      cwd,
+      stdoutWrite: (c) => { json += c; },
+      stderrWrite: () => {},
+      buildHealth: (input) => buildHealthReport({ ...input, probeTool: fakeProbe(HEALTHY_VERSIONS) }),
+    }
+  );
+  const envelope = JSON.parse(json) as {
+    error: { next: string };
+    data: { health: { adapters: Array<{ findings?: Array<{ level: string; code: string; subject: string }> }> } };
+  };
+  const findings = envelope.data.health.adapters[0]!.findings!;
+  assert.ok(findings.some((f) => f.level === "fail" && f.code === "instruction-not-in-idl" && f.subject === "[instructions].ghost_ix"));
+  assert.ok(findings.every((f) => f.level === "fail" || f.level === "warn"));
+  assert.match(envelope.error.next, /ghost_ix/);
 });
 
 test("readiness health: adapter present + no IDL on disk → idl-unreadable FAIL", async () => {

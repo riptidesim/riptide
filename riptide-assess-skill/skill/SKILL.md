@@ -122,7 +122,8 @@ every one of them: each writes one envelope to stdout, and on failure its
 - `riptide readiness <dir> --json` — read-only repo classification evidence,
   plus toolchain presence and adapter load and lint under `data.health`. A
   warning-only health check is still `ok: true`; a failing one is
-  `health_checks_failed`, with the full report still in `data`.
+  `health_checks_failed`, with the full report still in `data` and the first
+  failing lint finding in `error.next`.
 - `riptide sim generate --adapter <adapter.toml> --json` — scaffold the sim
   crate with the family's Floor Invariants wired in, listed under
   `data.floor_invariants`. Unresolved tick-0 seams come back as

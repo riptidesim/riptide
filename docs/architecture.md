@@ -283,7 +283,12 @@ text output without it is a debugging aid for contributors.
   `init_scaffold_failed`.
 - **`readiness`**: `data` is the readiness report with the health report
   under `data.health` (or the case-study corpus, which has no health
-  block). PASS and WARN health are a success envelope; a FAIL is
+  block). Each adapter in `data.health.adapters` lists its lint fail and
+  warn findings, fails first, under `findings` (`level`, `code`,
+  `subject`, `message`, `hint`), and a FAIL's `error.next` quotes the
+  first failing finding. A mapped instruction's first signer is the
+  persona actor whatever the IDL names it, as in the generated sim, so it
+  needs no `[accounts]` binding. PASS and WARN health are a success envelope; a FAIL is
   `health_checks_failed` with the whole report still as `data`, and a
   health report that cannot be assembled is `health_report_failed`. Other
   failures: `readiness_missing_target`, `readiness_case_studies_not_found`,

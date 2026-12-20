@@ -30,7 +30,7 @@ import { promisify } from "node:util";
 
 import { monorepoRootFromModule } from "../orchestrator/index.js";
 import { loadAdapter } from "../adapter/resolve.js";
-import { lintAdapter, deriveRepoRoot } from "../lint/index.js";
+import { lintAdapter, deriveRepoRoot, type LintFinding } from "../lint/index.js";
 import { resolveAdapterRuntime, type Adapter } from "../schemas/adapter.js";
 
 const execFileAsync = promisify(execFile);
@@ -65,6 +65,16 @@ export interface HealthAdapter {
   /** One-line note explaining the lint result (machine-validation availability + counts). */
   note?: string;
   /** One-line next-step hint when not pass. */
+  hint?: string;
+  /** The lint's fail and warn findings, fails first: what to fix, not a count. */
+  findings?: HealthLintFinding[];
+}
+
+export interface HealthLintFinding {
+  level: "fail" | "warn";
+  code: string;
+  subject: string;
+  message: string;
   hint?: string;
 }
 
@@ -399,7 +409,7 @@ async function checkAdapter(d: DiscoveredAdapter): Promise<HealthAdapter> {
   if (failCount > 0) {
     lintStatus = "fail";
     note = `${lintReport.sourceKind}: ${failCount} fail / ${warnCount} warn`;
-    hint = `run \`riptide readiness .\` for the full diagnostic on ${d.name}`;
+    hint = "fix the FAIL findings listed under this adapter, then rerun `riptide readiness .`";
   } else if (warnCount > 0) {
     lintStatus = "warn";
     if (lintReport.sourceKind === "non-json") {
@@ -407,7 +417,7 @@ async function checkAdapter(d: DiscoveredAdapter): Promise<HealthAdapter> {
       hint = `run \`riptide readiness .\` for the reviewer-readable inspection surface on ${d.name}`;
     } else {
       note = `${lintReport.sourceKind}: ${warnCount} warn (uncovered surface)`;
-      hint = `run \`riptide readiness .\` to see uncovered fields on ${d.name}`;
+      hint = "map each listed field or instruction, or name it in `[lineage].unsupported_fields`";
     }
   } else if (skipCount > 0 && passCount === 0) {
     // Pure SKIP — no [lineage] block at all. Skipped machine validation
@@ -431,7 +441,19 @@ async function checkAdapter(d: DiscoveredAdapter): Promise<HealthAdapter> {
     lint: lintStatus,
     note,
     hint,
+    ...(failCount + warnCount > 0 ? { findings: healthFindings(lintReport.findings) } : {}),
   };
+}
+
+function healthFindings(findings: LintFinding[]): HealthLintFinding[] {
+  const listed: HealthLintFinding[] = [];
+  for (const level of ["fail", "warn"] as const) {
+    for (const f of findings) {
+      if (f.level !== level) continue;
+      listed.push({ level, code: f.code, subject: f.subject, message: f.message, ...(f.hint ? { hint: f.hint } : {}) });
+    }
+  }
+  return listed;
 }
 
 // ---------- runtime-path existence (mirrors engine/src/adapter/loader.rs) ----------
