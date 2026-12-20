@@ -44,6 +44,8 @@ export interface InspectAndAnalyzeReadinessResult {
 interface ReadinessFacts {
   evidenceSnapshot: SupportEvidenceSnapshot;
   buildArtifactPaths: string[];
+  /** The command that compiles this repo's program. */
+  buildCommand: string;
   validAdapters: ReadinessAdapterInspection[];
   invalidAdapters: ReadinessAdapterInspection[];
   simCratePaths: string[];
@@ -171,6 +173,7 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
       assessment: assessmentPaths.length > 0,
     },
     buildArtifactPaths,
+    buildCommand: inspection.build.anchorToml ? "anchor build" : "cargo build-sbf",
     validAdapters,
     invalidAdapters,
     simCratePaths,
@@ -264,6 +267,14 @@ function buildReasons(
       layer: "build",
       message:
         "No Anchor, Rust program source, IDL, or SBF artifact was discovered, so an adapter has no program surface to bind to.",
+    });
+  } else if (inspection.build.programBinaries.length === 0 && facts.validAdapters.length === 0) {
+    blocked.push({
+      code: "program-not-built",
+      layer: "build",
+      message:
+        "The program has source but no compiled binary (target/deploy/*.so) or IDL yet, so there is nothing to simulate and no IDL to map from.",
+      evidence: facts.buildArtifactPaths,
     });
   }
 
@@ -379,6 +390,12 @@ function buildNextActions(facts: ReadinessFacts, reasons: ReadinessReason[]): Re
     switch (reason.code) {
       case "local-repo-not-found":
         add("repo", "Clone the protocol repo locally, then rerun `riptide readiness <path> --json` against it.");
+        break;
+      case "program-not-built":
+        add(
+          "build",
+          `Build the program: \`${facts.buildCommand}\`, so target/deploy/*.so and target/idl/*.json exist. Then run \`riptide init --json\` (with \`--force\` if init ran before the build) so the adapter maps instructions from the IDL.`
+        );
         break;
       case "missing-build-or-program-artifacts":
         add("build", "Build the program (`anchor build` or `cargo build-sbf`) so target/idl and target/deploy exist, then rerun readiness.");

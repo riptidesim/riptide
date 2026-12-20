@@ -233,3 +233,28 @@ test("readiness --json health: checks the inspected repo, not the caller's direc
     ["simple"]
   );
 });
+
+test("readiness --json on an unbuilt program: error.next is the build, not an adapter edit", async () => {
+  const repo = await mkdtemp(path.join(os.tmpdir(), "riptide-readiness-unbuilt-"));
+  await writeFile(path.join(repo, "Anchor.toml"), "[programs.localnet]\nvault = \"11111111111111111111111111111111\"\n");
+  await mkdir(path.join(repo, "programs", "vault", "src"), { recursive: true });
+  await writeFile(path.join(repo, "programs", "vault", "src", "lib.rs"), "// program\n");
+  // What `riptide init` writes before the IDL exists.
+  await mkdir(path.join(repo, ".riptide", "adapters"), { recursive: true });
+  await writeFile(
+    path.join(repo, ".riptide", "adapters", "vault.toml"),
+    'protocol = "generic"\nprogram_so = "target/deploy/vault.so"\nidl_path = "target/idl/vault.json"\n'
+  );
+  let stdout = "";
+  const exitCode = await runReadiness(repo, { json: true }, {
+    cwd: repo,
+    stdoutWrite: (chunk) => {
+      stdout += chunk;
+    },
+    stderrWrite: () => {},
+    buildHealth: probing(HEALTHY_VERSIONS),
+  });
+  const envelope = JSON.parse(stdout) as { ok: boolean; error?: { next: string } };
+  assert.equal(exitCode, 2);
+  assert.match(envelope.error!.next, /`anchor build`/);
+});

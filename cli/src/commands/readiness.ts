@@ -125,11 +125,12 @@ export async function runReadiness(
   }
 
   if (options.json) {
-    const data = { ...(JSON.parse(output.json) as object), health: healthReportJson(health) };
+    const readiness = JSON.parse(output.json) as ReadinessJsonHead;
+    const data = { ...readiness, health: healthReportJson(health) };
     stdout(
       renderEnvelope(
         health.exitCode === 2
-          ? errorEnvelope("readiness", healthFailure(health), data)
+          ? errorEnvelope("readiness", withUpstreamNext(healthFailure(health), readiness), data)
           : successEnvelope("readiness", data)
       )
     );
@@ -137,6 +138,20 @@ export async function runReadiness(
     stdout(`${output.markdown}\n${renderHealthReport(health, { color: deps.color })}`);
   }
   return health.exitCode === 2 ? 2 : 0;
+}
+
+interface ReadinessJsonHead {
+  support?: { blockedReasons?: Array<{ layer: string }> };
+  nextActions?: Array<{ layer: string; action: string }>;
+}
+
+// A missing repo or an unbuilt program makes every adapter check fail; the
+// fix is upstream of the adapter, so it outranks the first lint finding.
+function withUpstreamNext(failure: CommandError, readiness: ReadinessJsonHead): CommandError {
+  const upstream = (readiness.support?.blockedReasons ?? []).find((reason) => ["repo", "build"].includes(reason.layer));
+  const action = readiness.nextActions?.find((entry) => entry.layer === upstream?.layer);
+  if (!upstream || !action) return failure;
+  return { ...failure, next: action.action };
 }
 
 class HealthReportError extends Error {}

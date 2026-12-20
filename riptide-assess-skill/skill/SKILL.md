@@ -104,6 +104,7 @@ and install nothing but the pinned Engine.
 | `cargo` | `cargo --version` | it exits 0 |
 | `cargo-build-sbf` | `cargo-build-sbf --version` | it exits 0 |
 | the Engine | `npx --yes @riptidesim/cli@0.12.0 --version` | it prints `0.12.0` |
+| `anchor`, only when an Anchor program has no `target/deploy/*.so` yet | `anchor --version` | it prints the `anchor_version` that `Anchor.toml` `[toolchain]` pins, or any version when none is pinned |
 
 If any check fails, stop and deliver a **Blocker Report** that names the
 missing piece: `blocker.command` is the failed check, the Gap's `subject` is

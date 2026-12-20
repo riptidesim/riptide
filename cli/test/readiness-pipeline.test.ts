@@ -174,3 +174,18 @@ test("a sim crate names its adapter relative to itself, and readiness still sees
   assert.equal(report.support.current, "L3");
   assert.match(report.nextActions[0]!.action, /--adapter \.riptide\/adapters\/pool\.toml/);
 });
+
+async function unbuiltAnchorRepo(): Promise<string> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-readiness-unbuilt-"));
+  await writeFile(path.join(root, "Anchor.toml"), "[programs.localnet]\nvault = \"11111111111111111111111111111111\"\n");
+  await put(path.join(root, "programs", "vault", "src", "lib.rs"), "// program\n", 0);
+  return root;
+}
+
+test("a cloned program that was never built is told to build before anything else", async () => {
+  const { report } = await inspectAndAnalyzeReadiness(await unbuiltAnchorRepo());
+  assert.equal(report.support.current, "L2");
+  assert.equal(report.support.currentName, "program found");
+  assert.equal(report.support.blockedReasons[0]?.code, "program-not-built");
+  assert.match(report.nextActions[0]!.action, /^Build the program: `anchor build`/);
+});

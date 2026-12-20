@@ -8,9 +8,19 @@ all of it.
 
 ## a. The Workspace
 
+The Engine simulates the compiled program and maps instructions from its IDL,
+so build before anything else when `target/deploy/<program>.so` or
+`target/idl/<program>.json` is missing:
+
 ```bash
+anchor build             # an Anchor program; cargo build-sbf for a native one
 riptide init --json      # only when .riptide/ is absent
 ```
+
+Build first: `riptide init` reads the IDL to map instructions and declare
+accounts, and without one it writes only a thin scaffold. When init already ran
+before the build, rerun it with `--force`. A build that fails is a Blocker
+Report whose `blocker.command` is the build command.
 
 `riptide init` never reads stdin. It writes one adapter per detected program
 and the Workspace ignore file `.riptide/.gitignore`, which excludes build

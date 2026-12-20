@@ -53,8 +53,8 @@ export const SUPPORT_LEVELS = [
   {
     id: "L2",
     rank: 2,
-    name: "build artifacts discovered",
-    summary: "Build, IDL, or program artifacts are present enough for adapter work to begin.",
+    name: "program found",
+    summary: "Anchor or Rust program source, an IDL, or a compiled program is present.",
     scope: "repo",
     requiredEvidence: ["candidate_record", "local_repo", "build_or_program_artifacts"],
   },
