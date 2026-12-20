@@ -119,8 +119,9 @@ every one of them: each writes one envelope to stdout, and on failure its
 `error.code` and `error.next` name the repair to make.
 
 - `riptide init --json` — scaffold the Workspace (non-interactive).
-- `riptide readiness <dir> --json` — read-only repo classification evidence,
-  plus toolchain presence and adapter load and lint under `data.health`. A
+- `riptide readiness <dir> --json` — read-only repo classification evidence
+  and the pipeline stage the repo has reached (`data.support.current`, with
+  the command for the next stage in `data.nextActions[0]`), plus toolchain presence and adapter load and lint under `data.health`. A
   warning-only health check is still `ok: true`; a failing one is
   `health_checks_failed`, with the full report still in `data` and the first
   failing lint finding in `error.next`.

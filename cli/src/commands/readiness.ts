@@ -1,9 +1,9 @@
-// `riptide readiness` — read-only protocol support inspection plus the
-// static health check (toolchain presence, adapter load + lint).
+// `riptide readiness` — read-only inspection of where a repo stands on the
+// sim pipeline (adapter, sim crate, risk surface, assessment) plus the static
+// health check (toolchain presence, adapter load + lint).
 //
-// The command surfaces readiness reports without depending on campaign
-// execution internals. JSON mode is stable and banner-free; Markdown mode is
-// reviewer-facing and uses the same report model.
+// JSON mode is stable and banner-free; Markdown mode is reviewer-facing and
+// uses the same report model.
 //
 // A single-repo run also reports health for that repo. `--json` carries it
 // as `data.health`; a failing health check turns the envelope into the
@@ -51,7 +51,6 @@ export interface ReadinessOptions {
   markdown?: string;
   out?: string;
   caseStudies?: boolean | string;
-  slice?: string;
 }
 
 export interface ReadinessCommandDeps extends CommandIO {
@@ -81,7 +80,6 @@ export function createReadinessCommand(deps: ReadinessCommandDeps = {}): Command
       "--case-studies [root]",
       `Inspect each immediate child repo under a case-study root (default: ${DEFAULT_CASE_STUDIES_ROOT})`
     )
-    .option("--slice <name>", "Focus on .riptide/slices/<name>.toml")
     .action(async (inputPath: string | undefined, options: ReadinessOptions) => {
       const exitCode = await runReadiness(inputPath, options, deps);
       process.exit(exitCode);
@@ -162,7 +160,6 @@ async function buildReadinessOutput(
   const cwd = deps.cwd ?? process.cwd();
   const inspectAndAnalyze = deps.inspectAndAnalyzeImpl ?? inspectAndAnalyzeReadiness;
   const analyzerOptions: AnalyzeReadinessGapsOptions = {
-    ...(options.slice ? { sliceName: options.slice } : {}),
   };
 
   if (options.caseStudies !== undefined && options.caseStudies !== false) {

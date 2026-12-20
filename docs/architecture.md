@@ -207,9 +207,15 @@ runs the simulation.
 Several commands let the Skill diagnose the Workspace before any
 simulation runs:
 
-- **`riptide readiness <path>`** inspects local protocol evidence
-  readiness (adapter, guided-sim crate, artifacts) and runs the static
-  health check for that repo. The health check probes the documented
+- **`riptide readiness <path>`** reports where the repo stands on the
+  sim pipeline and runs the static health check for that repo. The
+  `readiness.v2` levels are L0 candidate, L1 local repo, L2 build
+  artifacts, L3 a `.riptide` adapter that loads, L4 a generated sim crate
+  (`Riptide.toml`), L5 a risk surface (`risk-surface.json`) and L6 an
+  assessment (`assessment.json`); each output is found anywhere under
+  `.riptide/`, and `nextActions[0]` is the command for the first missing
+  stage. Readiness checks that an output exists, not that it is current.
+  The health check probes the documented
   toolchain surface (`node`, `npm`, `rustc`, `cargo`, `solana`,
   `cargo-build-sbf`) via `execFile` without spawning a shell, and walks
   adapters under `<path>/.riptide/adapters/*.toml` and

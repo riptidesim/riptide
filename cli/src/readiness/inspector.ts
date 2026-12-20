@@ -10,13 +10,7 @@ import {
   AdapterSchema,
   isSupportedSemanticClass,
   validateAdapter,
-  type SemanticClass,
 } from "../schemas/adapter.js";
-import {
-  SliceManifestValidationError,
-  parseSliceManifestToml,
-  type SliceManifest,
-} from "./slices.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -34,7 +28,6 @@ export type ArtifactKind =
   | "adapter"
   | "scenario"
   | "harness"
-  | "slice"
   | "run-collection"
   | "run"
   | "last-run"
@@ -43,7 +36,9 @@ export type ArtifactKind =
   | "manifest"
   | "guided-sim-manifest"
   | "replay"
-  | "campaign-input";
+  | "campaign-input"
+  | "risk-surface"
+  | "assessment";
 
 export interface ReadinessArtifact {
   kind: ArtifactKind;
@@ -131,29 +126,6 @@ export interface ReadinessAdapterInspection {
   };
 }
 
-export type SliceValidationStatus = "valid" | "invalid" | "unreadable";
-
-export interface ReadinessSliceInspection {
-  name: string;
-  path: string;
-  relativePath: string;
-  validationStatus: SliceValidationStatus;
-  validationError?: string;
-  class?: SemanticClass;
-  supportLevelTarget?: string;
-  actions: string[];
-  accounts: string[];
-  observations: string[];
-  invariants: string[];
-  scenarios: string[];
-  runEvidence: string[];
-  runEvidencePaths: ReadinessArtifact[];
-  missingRunEvidence: string[];
-  knownBoundaries: string[];
-  customObservations: string[];
-  extensionCandidates: string[];
-}
-
 export type CoverageCheckStatus = "pass" | "warn" | "fail" | "missing";
 
 export interface ReadinessRunScenarioInspection {
@@ -216,7 +188,6 @@ export interface ReadinessRiptideInspection {
   adapters: ReadinessAdapterInspection[];
   scenarios: ReadinessArtifact[];
   harnesses: ReadinessHarnessInspection[];
-  slices: ReadinessSliceInspection[];
   runCollections: ReadinessRunCollectionInspection[];
   lastRun?: ReadinessLastRunInspection;
   reports: ReadinessArtifact[];
@@ -226,6 +197,10 @@ export interface ReadinessRiptideInspection {
   replays: ReadinessArtifact[];
   runs: ReadinessArtifact[];
   campaignInputs: ReadinessArtifact[];
+  /** `risk-surface.json` files `riptide sim surface` wrote anywhere under `.riptide/`. */
+  riskSurfaces: ReadinessArtifact[];
+  /** `assessment.json` files `riptide assess` wrote anywhere under `.riptide/`. */
+  assessments: ReadinessArtifact[];
 }
 
 export interface ReadinessInspection {
@@ -508,7 +483,6 @@ async function inspectRiptideWorkspace(
     adapters,
     scenarios,
     harnesses,
-    slices,
     runCollections,
     lastRun,
     reports,
@@ -518,11 +492,12 @@ async function inspectRiptideWorkspace(
     replays,
     runs,
     campaignInputs,
+    riskSurfaces,
+    assessments,
   ] = await Promise.all([
     inspectAdapters(rootPath, path.join(riptidePath, "adapters"), options),
     inspectScenarioArtifacts(rootPath, path.join(riptidePath, "scenarios")),
     inspectHarnesses(rootPath, riptidePath),
-    inspectSlices(rootPath, path.join(riptidePath, "slices")),
     inspectRunCollections(rootPath, riptidePath),
     inspectLastRun(rootPath, path.join(riptidePath, "last-run.json")),
     inspectReportArtifacts(rootPath, riptidePath),
@@ -532,6 +507,8 @@ async function inspectRiptideWorkspace(
     inspectReplayArtifacts(rootPath, riptidePath),
     inspectRunDirectories(rootPath, path.join(riptidePath, "runs")),
     inspectCampaignInputs(rootPath, riptidePath),
+    inspectNamedArtifacts(rootPath, riptidePath, "risk-surface.json", "risk-surface"),
+    inspectNamedArtifacts(rootPath, riptidePath, "assessment.json", "assessment"),
   ]);
 
   return {
@@ -540,7 +517,6 @@ async function inspectRiptideWorkspace(
     adapters,
     scenarios,
     harnesses,
-    slices,
     runCollections,
     ...(lastRun ? { lastRun } : {}),
     reports,
@@ -550,6 +526,8 @@ async function inspectRiptideWorkspace(
     replays,
     runs,
     campaignInputs,
+    riskSurfaces,
+    assessments,
   };
 }
 
@@ -559,7 +537,6 @@ function emptyRiptideInspection(): ReadinessRiptideInspection {
     adapters: [],
     scenarios: [],
     harnesses: [],
-    slices: [],
     runCollections: [],
     reports: [],
     packs: [],
@@ -568,6 +545,8 @@ function emptyRiptideInspection(): ReadinessRiptideInspection {
     replays: [],
     runs: [],
     campaignInputs: [],
+    riskSurfaces: [],
+    assessments: [],
   };
 }
 
@@ -799,107 +778,6 @@ async function inspectHarnesses(
   ];
 }
 
-async function inspectSlices(rootPath: string, slicesDir: string): Promise<ReadinessSliceInspection[]> {
-  const files = await findFiles(slicesDir, {
-    maxDepth: 1,
-    include: (_filePath, basename) => basename.endsWith(".toml"),
-  });
-  const slices = await Promise.all(files.map((entry) => inspectSlice(rootPath, entry.path)));
-  return slices.sort((left, right) => compareStrings(left.relativePath, right.relativePath));
-}
-
-async function inspectSlice(rootPath: string, slicePath: string): Promise<ReadinessSliceInspection> {
-  const fallbackName = path.basename(slicePath, ".toml");
-  let raw: string;
-  try {
-    raw = await readFile(slicePath, "utf8");
-  } catch (err) {
-    return {
-      name: fallbackName,
-      path: slicePath,
-      relativePath: relativeToRoot(rootPath, slicePath),
-      validationStatus: "unreadable",
-      validationError: errorMessage(err),
-      actions: [],
-      accounts: [],
-      observations: [],
-      invariants: [],
-      scenarios: [],
-      runEvidence: [],
-      runEvidencePaths: [],
-      missingRunEvidence: [],
-      knownBoundaries: [],
-      customObservations: [],
-      extensionCandidates: [],
-    };
-  }
-
-  try {
-    return summarizeValidSlice(rootPath, slicePath, parseSliceManifestToml(raw, slicePath));
-  } catch (err) {
-    return {
-      name: fallbackName,
-      path: slicePath,
-      relativePath: relativeToRoot(rootPath, slicePath),
-      validationStatus: "invalid",
-      validationError:
-        err instanceof SliceManifestValidationError ? err.message : errorMessage(err),
-      actions: [],
-      accounts: [],
-      observations: [],
-      invariants: [],
-      scenarios: [],
-      runEvidence: [],
-      runEvidencePaths: [],
-      missingRunEvidence: [],
-      knownBoundaries: [],
-      customObservations: [],
-      extensionCandidates: [],
-    };
-  }
-}
-
-function summarizeValidSlice(
-  rootPath: string,
-  slicePath: string,
-  manifest: SliceManifest
-): ReadinessSliceInspection {
-  const existingEvidence: ReadinessArtifact[] = [];
-  const missingEvidence: string[] = [];
-  for (const declared of manifest.runEvidence) {
-    const resolved = path.isAbsolute(declared) ? declared : path.resolve(rootPath, declared);
-    if (existsSync(resolved)) {
-      existingEvidence.push(artifact("run-collection", resolved, rootPath));
-    } else {
-      missingEvidence.push(declared);
-    }
-  }
-
-  return {
-    name: manifest.name,
-    path: slicePath,
-    relativePath: relativeToRoot(rootPath, slicePath),
-    validationStatus: "valid",
-    class: manifest.class,
-    supportLevelTarget: manifest.supportLevelTarget,
-    actions: [...manifest.actions].sort(compareStrings),
-    accounts: [...manifest.accounts].sort(compareStrings),
-    observations: [...manifest.observations].sort(compareStrings),
-    invariants: [...manifest.invariants].sort(compareStrings),
-    scenarios: [...manifest.scenarios].sort(compareStrings),
-    runEvidence: [...manifest.runEvidence].sort(compareStrings),
-    runEvidencePaths: existingEvidence,
-    missingRunEvidence: missingEvidence.sort(compareStrings),
-    knownBoundaries: [...manifest.knownBoundaries].sort(compareStrings),
-    customObservations: manifest.customObservations
-      .map((entry) => entry.name)
-      .sort(compareStrings),
-    extensionCandidates: manifest.extensionCandidates
-      .map((entry) => entry.name)
-      .sort(compareStrings),
-  };
-}
-
 async function inspectRunCollections(
   rootPath: string,
   riptidePath: string
@@ -1091,7 +969,6 @@ async function inspectManifestArtifacts(
     skipDirs: new Set([...DEFAULT_SKIP_DIRS, "harness"]),
     include: (_filePath, basename) =>
       basename === "manifest.json" ||
-      basename === "slice-manifest.toml" ||
       basename === "run-manifest.json",
   });
   return files.map((entry) => artifact("manifest", entry.path, rootPath));
@@ -1166,7 +1043,7 @@ function stackMarkers(
   if (riptide.present) markers.add("riptide-workspace");
   if (riptide.adapters.length > 0) markers.add("riptide-adapters");
   if (riptide.runCollections.length > 0) markers.add("riptide-run-evidence");
-  if (riptide.slices.length > 0) markers.add("riptide-slices");
+  if (riptide.guidedSimManifests.length > 0) markers.add("riptide-sim-crate");
   return [...markers].sort(compareStrings);
 }
 
@@ -1325,3 +1202,18 @@ const DEFAULT_SKIP_DIRS = new Set([
   "reports",
   "target",
 ]);
+
+/** Every file called `basename` under `.riptide/`, wherever the agent pointed `--out`. */
+async function inspectNamedArtifacts(
+  rootPath: string,
+  riptidePath: string,
+  basename: string,
+  kind: ArtifactKind
+): Promise<ReadinessArtifact[]> {
+  const files = await findFiles(riptidePath, {
+    maxDepth: 5,
+    skipDirs: DEFAULT_SKIP_DIRS,
+    include: (_filePath, name) => name === basename,
+  });
+  return files.map((entry) => artifact(kind, entry.path, rootPath));
+}

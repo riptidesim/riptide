@@ -186,7 +186,7 @@ test("readiness --json: a repo report is a success envelope", async () => {
     ),
     "readiness"
   );
-  assert.equal(data.schemaVersion, "readiness.v1");
+  assert.equal(data.schemaVersion, "readiness.v2");
   assert.equal((data.health as { verdict: string }).verdict, "pass");
 });
 

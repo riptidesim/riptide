@@ -140,7 +140,7 @@ test("readiness --json health: a passing report is one success envelope on stdou
   assert.equal(envelope.command, "readiness");
   assert.equal(envelope.ok, true);
   assert.equal(envelope.error, undefined);
-  assert.equal(envelope.data?.schemaVersion, "readiness.v1");
+  assert.equal(envelope.data?.schemaVersion, "readiness.v2");
   assert.equal(envelope.data?.health.verdict, "pass");
   assert.ok(envelope.data?.health.environment.some((check) => check.id === "cargo-build-sbf"));
 });
@@ -172,7 +172,7 @@ test("readiness --json health: a missing prerequisite is the error shape with a 
   assert.equal(envelope.error?.code, "health_checks_failed");
   assert.match(envelope.error?.message ?? "", /cargo-build-sbf/);
   assert.match(envelope.error?.next ?? "", /cargo-build-sbf/);
-  assert.equal(envelope.data?.schemaVersion, "readiness.v1");
+  assert.equal(envelope.data?.schemaVersion, "readiness.v2");
   assert.equal(envelope.data?.health.verdict, "fail");
 });
 
@@ -206,7 +206,7 @@ test("readiness --json health: the files --out writes stay readiness-only", asyn
     string,
     unknown
   >;
-  assert.equal(file.schemaVersion, "readiness.v1");
+  assert.equal(file.schemaVersion, "readiness.v2");
   assert.equal(file.health, undefined);
   const { health: _health, ...readiness } = envelope.data!;
   assert.deepEqual(file, readiness);

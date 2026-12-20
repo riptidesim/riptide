@@ -1,3 +1,10 @@
+// Readiness gap analysis: where a repo stands on the sim pipeline an agent
+// runs (adapter → `sim generate` → `sim run` + `sim surface` → `assess`) and
+// the exact command for the stage that is missing.
+//
+// A stage counts as done when the file it writes exists under `.riptide/`;
+// readiness never runs a stage, so it cannot say whether an output is current.
+
 import path from "node:path";
 
 import {
@@ -9,7 +16,6 @@ import {
   type ReadinessNextAction,
   type ReadinessReason,
   type ReadinessReport,
-  type ReadinessSliceRef,
   type ReadinessSemanticHygieneFinding,
   type SupportEvidenceSnapshot,
   type SupportLevelId,
@@ -18,15 +24,12 @@ import {
   inspectReadinessWorkspace,
   type ReadinessAdapterInspection,
   type ReadinessInspection,
-  type ReadinessRunCollectionInspection,
-  type ReadinessRunScenarioInspection,
-  type ReadinessSliceInspection,
 } from "./inspector.js";
+import { FAMILIES, FAMILY_CLASS, FLOOR_INVARIANTS } from "../sim/floor-invariants.js";
 
 export interface AnalyzeReadinessGapsOptions {
   candidate?: string;
   targetLevel?: SupportLevelId | null;
-  sliceName?: string;
   includeTargetArtifacts?: boolean;
   validateAdapters?: boolean;
 }
@@ -39,21 +42,11 @@ export interface InspectAndAnalyzeReadinessResult {
 interface ReadinessFacts {
   evidenceSnapshot: SupportEvidenceSnapshot;
   buildArtifactPaths: string[];
-  adapterPaths: string[];
   validAdapters: ReadinessAdapterInspection[];
   invalidAdapters: ReadinessAdapterInspection[];
-  semanticAdapters: ReadinessAdapterInspection[];
-  unreadableRunCollections: ReadinessRunCollectionInspection[];
-  genericRuns: ReadinessRunCollectionInspection[];
-  semanticRuns: ReadinessRunCollectionInspection[];
-  falsePositiveRuns: ReadinessRunCollectionInspection[];
-  validSlices: ReadinessSliceInspection[];
-  invalidSlices: ReadinessSliceInspection[];
-  reportedSlices: ReadinessSliceInspection[];
-  requestedSliceName?: string;
-  requestedSliceMissing: boolean;
-  riskSliceEvidence: ReadinessSliceInspection[];
-  missingSliceEvidence: ReadinessSliceInspection[];
+  simCratePaths: string[];
+  riskSurfacePaths: string[];
+  assessmentPaths: string[];
 }
 
 type CoreSemanticClass =
@@ -81,16 +74,13 @@ export function analyzeReadinessInspection(
   inspection: ReadinessInspection,
   options: AnalyzeReadinessGapsOptions = {}
 ): ReadinessReport {
-  const facts = collectFacts(inspection, options);
+  const facts = collectFacts(inspection);
   const evaluation = evaluateSupportLevel(facts.evidenceSnapshot);
-  const blockerTarget =
+  const nextLevel =
     options.targetLevel && compareSupportLevels(evaluation.current, options.targetLevel) >= 0
       ? null
       : evaluation.next;
-  const reasons = buildReasons(inspection, facts, blockerTarget);
-  const nextActions = buildNextActions(inspection, facts, reasons.blockers, blockerTarget);
-  const warnings = buildWarnings(inspection, facts);
-  const semanticHygieneFindings = buildSemanticHygieneFindings(inspection, facts);
+  const reasons = buildReasons(inspection, facts, nextLevel);
 
   return createReadinessReport({
     repo: {
@@ -106,19 +96,15 @@ export function analyzeReadinessInspection(
     evidence: buildEvidence(inspection, facts),
     partialReasons: reasons.partial,
     blockedReasons: reasons.blocked,
-    blockers: reasons.blockers,
-    nextActions,
-    warnings,
-    boundaries: buildBoundaries(inspection, facts),
-    slices: facts.validSlices.map((slice) => buildSliceRef(slice, facts, evaluation.current)),
-    semanticHygieneFindings,
+    blockers: reasons.blocked,
+    nextActions: buildNextActions(facts, [...reasons.blocked, ...reasons.partial]),
+    warnings: buildWarnings(inspection, facts),
+    boundaries: buildBoundaries(facts),
+    semanticHygieneFindings: buildSemanticHygieneFindings(inspection, facts),
   });
 }
 
-function collectFacts(
-  inspection: ReadinessInspection,
-  options: AnalyzeReadinessGapsOptions
-): ReadinessFacts {
+function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
   const buildArtifactPaths = uniqueSorted([
     ...(inspection.build.anchorToml ? [inspection.build.anchorToml.relativePath] : []),
     ...(inspection.build.cargoToml ? [inspection.build.cargoToml.relativePath] : []),
@@ -132,75 +118,32 @@ function collectFacts(
   const invalidAdapters = inspection.riptide.adapters.filter(
     (adapter) => adapter.validationStatus !== "valid"
   );
-  const semanticAdapters = validAdapters.filter((adapter) => adapter.semanticClassSupported);
-  const unreadableRunCollections = inspection.riptide.runCollections.filter((run) => !run.readable);
-  const genericRuns = inspection.riptide.runCollections.filter(isGenericE2eEvidence);
-  const semanticRuns = genericRuns.filter(
-    (run) => semanticAdapters.length > 0 && isSemanticE2eEvidence(run)
-  );
-  const falsePositiveRuns = inspection.riptide.runCollections.filter(
-    (run) => run.readable && run.totalScenarios > 0 && !isGenericE2eEvidence(run)
-  );
-  const validSlices = inspection.riptide.slices.filter(
-    (slice) =>
-      slice.validationStatus === "valid" &&
-      (options.sliceName === undefined || slice.name === options.sliceName)
-  );
-  const invalidSlices = inspection.riptide.slices.filter(
-    (slice) =>
-      slice.validationStatus !== "valid" &&
-      (options.sliceName === undefined || slice.name === options.sliceName)
-  );
-  const reportedSlices =
-    options.sliceName === undefined
-      ? inspection.riptide.slices
-      : inspection.riptide.slices.filter((slice) => slice.name === options.sliceName);
-  const requestedSliceMissing =
-    options.sliceName !== undefined &&
-    !inspection.riptide.slices.some((slice) => slice.name === options.sliceName);
-  const trustworthyRunPaths = new Set(semanticRuns.map((run) => run.relativePath));
-  const riskSliceEvidence = validSlices.filter((slice) =>
-    slice.runEvidencePaths.some((entry) => trustworthyRunPaths.has(entry.relativePath))
-  );
-  const missingSliceEvidence = validSlices.filter(
-    (slice) => slice.runEvidence.length > 0 && riskSliceEvidence.indexOf(slice) === -1
-  );
+  const simCratePaths = uniqueSorted(inspection.riptide.guidedSimManifests.map((entry) => entry.relativePath));
+  const riskSurfacePaths = uniqueSorted(inspection.riptide.riskSurfaces.map((entry) => entry.relativePath));
+  const assessmentPaths = uniqueSorted(inspection.riptide.assessments.map((entry) => entry.relativePath));
 
   return {
     evidenceSnapshot: {
       candidate_record: true,
       local_repo: inspection.repo.exists && inspection.repo.isDirectory,
       build_or_program_artifacts: buildArtifactPaths.length > 0,
-      riptide_workspace: inspection.riptide.present,
-      generic_e2e_run: genericRuns.length > 0,
-      semantic_e2e_run: semanticRuns.length > 0,
-      risk_slice_e2e_run: riskSliceEvidence.length > 0,
-      campaign_ready_inputs: inspection.riptide.campaignInputs.length > 0,
+      riptide_workspace: inspection.riptide.present && validAdapters.length > 0,
+      sim_crate: simCratePaths.length > 0,
+      risk_surface: riskSurfacePaths.length > 0,
+      assessment: assessmentPaths.length > 0,
     },
     buildArtifactPaths,
-    adapterPaths: inspection.riptide.adapters.map((adapter) => adapter.relativePath),
     validAdapters,
     invalidAdapters,
-    semanticAdapters,
-    unreadableRunCollections,
-    genericRuns,
-    semanticRuns,
-    falsePositiveRuns,
-    validSlices,
-    invalidSlices,
-    reportedSlices,
-    ...(options.sliceName ? { requestedSliceName: options.sliceName } : {}),
-    requestedSliceMissing,
-    riskSliceEvidence,
-    missingSliceEvidence,
+    simCratePaths,
+    riskSurfacePaths,
+    assessmentPaths,
   };
 }
 
-function buildEvidence(
-  inspection: ReadinessInspection,
-  facts: ReadinessFacts
-): ReadinessEvidence[] {
-  const evidence: ReadinessEvidence[] = [
+function buildEvidence(inspection: ReadinessInspection, facts: ReadinessFacts): ReadinessEvidence[] {
+  const snapshot = facts.evidenceSnapshot;
+  return [
     {
       key: "candidate_record",
       present: true,
@@ -210,137 +153,54 @@ function buildEvidence(
     },
     {
       key: "local_repo",
-      present: facts.evidenceSnapshot.local_repo === true,
+      present: snapshot.local_repo === true,
       label: "local repository",
-      paths: facts.evidenceSnapshot.local_repo ? [inspection.rootPath] : [],
+      paths: snapshot.local_repo ? [inspection.rootPath] : [],
       notes: repoNotes(inspection),
     },
     {
       key: "build_or_program_artifacts",
-      present: facts.evidenceSnapshot.build_or_program_artifacts === true,
+      present: snapshot.build_or_program_artifacts === true,
       label: "build, IDL, or program artifacts",
       paths: facts.buildArtifactPaths,
       notes: inspection.repo.stackMarkers,
     },
     {
       key: "riptide_workspace",
-      present: facts.evidenceSnapshot.riptide_workspace === true,
-      label: ".riptide workspace",
-      paths: inspection.riptide.path ? [relativeToRoot(inspection, inspection.riptide.path)] : [],
-      notes: [
-        `${inspection.riptide.adapters.length} adapter(s)`,
-        `${inspection.riptide.scenarios.length} scenario artifact(s)`,
-        `${inspection.riptide.harnesses.length} harness(es)`,
-        `${inspection.riptide.slices.length} slice manifest(s)`,
-      ],
+      present: snapshot.riptide_workspace === true,
+      label: ".riptide workspace with a valid adapter",
+      paths: facts.validAdapters.map((adapter) => adapter.relativePath),
+      notes: inspection.riptide.adapters.map(adapterSummaryNote),
     },
     {
-      key: "generic_e2e_run",
-      present: facts.evidenceSnapshot.generic_e2e_run === true,
-      label: "generic E2E run evidence",
-      paths: facts.genericRuns.map((run) => run.relativePath),
-      notes: facts.genericRuns.map(runSummaryNote),
+      key: "sim_crate",
+      present: snapshot.sim_crate === true,
+      label: "generated sim crate (Riptide.toml)",
+      paths: facts.simCratePaths,
+      notes: [],
     },
     {
-      key: "semantic_e2e_run",
-      present: facts.evidenceSnapshot.semantic_e2e_run === true,
-      label: "semantic E2E run evidence",
-      paths: facts.semanticRuns.map((run) => run.relativePath),
-      notes: facts.semanticAdapters.map(
-        (adapter) => `${adapter.relativePath}: ${adapter.semanticClass}`
-      ),
+      key: "risk_surface",
+      present: snapshot.risk_surface === true,
+      label: "risk surface (risk-surface.json)",
+      paths: facts.riskSurfacePaths,
+      notes: [],
     },
     {
-      key: "risk_slice_e2e_run",
-      present: facts.evidenceSnapshot.risk_slice_e2e_run === true,
-      label: "risk-slice E2E run evidence",
-      paths: facts.riskSliceEvidence.flatMap((slice) =>
-        slice.runEvidencePaths.map((entry) => entry.relativePath)
-      ),
-      notes: facts.riskSliceEvidence.map((slice) => `${slice.name}: ${slice.class}`),
-    },
-    {
-      key: "campaign_ready_inputs",
-      present: facts.evidenceSnapshot.campaign_ready_inputs === true,
-      label: "campaign-ready inputs",
-      paths: inspection.riptide.campaignInputs.map((entry) => entry.relativePath),
-      notes: ["input presence only; readiness does not execute campaigns"],
+      key: "assessment",
+      present: snapshot.assessment === true,
+      label: "assessment (assessment.json)",
+      paths: facts.assessmentPaths,
+      notes: [],
     },
   ];
-
-  evidence.push({
-    key: "custom:readiness.adapters",
-    present: inspection.riptide.adapters.length > 0,
-    label: "adapter summaries",
-    paths: inspection.riptide.adapters.map((adapter) => adapter.relativePath),
-    notes: inspection.riptide.adapters.map(adapterSummaryNote),
-  });
-  evidence.push({
-    key: "custom:readiness.slices",
-    present: facts.reportedSlices.length > 0,
-    label: "slice manifests",
-    paths: facts.reportedSlices.map((slice) => slice.relativePath),
-    notes: facts.reportedSlices.map(sliceSummaryNote),
-  });
-  evidence.push({
-    key: "custom:readiness.run_collections",
-    present: inspection.riptide.runCollections.length > 0,
-    label: "run collection summaries",
-    paths: inspection.riptide.runCollections.map((run) => run.relativePath),
-    notes: inspection.riptide.runCollections.map(runSummaryNote),
-  });
-
-  return evidence;
-}
-
-function buildSliceRef(
-  slice: ReadinessSliceInspection,
-  facts: ReadinessFacts,
-  currentLevel: SupportLevelId
-): ReadinessSliceRef {
-  const hasTrustworthyEvidence = facts.riskSliceEvidence.includes(slice);
-  const notes = slice.missingRunEvidence.map(
-    (entry) => `missing declared evidence: ${entry}`
-  );
-  if (!hasTrustworthyEvidence && slice.runEvidencePaths.length > 0) {
-    notes.push(
-      "declared run evidence was found but did not satisfy trustworthy risk-slice E2E checks"
-    );
-  }
-
-  return {
-    name: slice.name,
-    class: slice.class!,
-    supportLevelTarget: slice.supportLevelTarget as SupportLevelId,
-    currentLevel: sliceCurrentLevel(currentLevel, hasTrustworthyEvidence),
-    evidence: [
-      {
-        key: "risk_slice_e2e_run",
-        present: hasTrustworthyEvidence,
-        label: `slice ${slice.name} run evidence`,
-        paths: hasTrustworthyEvidence
-          ? slice.runEvidencePaths.map((entry) => entry.relativePath)
-          : [],
-        notes,
-      },
-    ],
-    boundaries: slice.knownBoundaries,
-  };
-}
-
-function sliceCurrentLevel(
-  currentLevel: SupportLevelId,
-  hasTrustworthyEvidence: boolean
-): SupportLevelId {
-  if (hasTrustworthyEvidence) return "L6";
-  return compareSupportLevels(currentLevel, "L5") > 0 ? "L5" : currentLevel;
 }
 
 function buildReasons(
   inspection: ReadinessInspection,
   facts: ReadinessFacts,
   nextLevel: SupportLevelId | null
-): { partial: ReadinessReason[]; blocked: ReadinessReason[]; blockers: ReadinessReason[] } {
+): { partial: ReadinessReason[]; blocked: ReadinessReason[] } {
   const blocked: ReadinessReason[] = [];
   const partial: ReadinessReason[] = [];
 
@@ -348,47 +208,30 @@ function buildReasons(
     blocked.push({
       code: "local-repo-not-found",
       layer: "repo",
-      message:
-        "No local repository directory was discovered at the requested path. Add or clone the repo locally before readiness can inspect protocol support.",
+      message: "No local repository directory was discovered at the requested path.",
       evidence: [inspection.inputPath],
     });
-  }
-
-  if (inspection.repo.exists && facts.buildArtifactPaths.length === 0) {
+  } else if (facts.buildArtifactPaths.length === 0) {
     blocked.push({
       code: "missing-build-or-program-artifacts",
       layer: "build",
       message:
-        "No Anchor, Rust program source, IDL, or SBF artifact was discovered yet. This means adapter work has no local program surface to bind to.",
+        "No Anchor, Rust program source, IDL, or SBF artifact was discovered, so an adapter has no program surface to bind to.",
     });
   }
 
   if (facts.evidenceSnapshot.build_or_program_artifacts && !inspection.riptide.present) {
-    blocked.push({
+    partial.push({
       code: "missing-riptide-workspace",
       layer: "adapter",
-      message:
-        "Program artifacts exist, but no .riptide workspace was discovered. Initialize local support artifacts before claiming Riptide workspace support.",
+      message: "Program artifacts exist, but no .riptide workspace was discovered.",
     });
-  }
-
-  if (inspection.riptide.present && inspection.riptide.adapters.length === 0) {
-    blocked.push({
+  } else if (inspection.riptide.present && inspection.riptide.adapters.length === 0) {
+    partial.push({
       code: "missing-adapter",
       layer: "adapter",
-      message:
-        "The .riptide workspace has no adapter TOML. Add an adapter that maps local program instructions and state into Riptide.",
+      message: "The .riptide workspace has no adapter TOML.",
       evidence: inspection.riptide.path ? [relativeToRoot(inspection, inspection.riptide.path)] : [],
-    });
-  }
-
-  if (facts.requestedSliceMissing) {
-    const sliceName = facts.requestedSliceName!;
-    blocked.push({
-      code: "requested-slice-not-found",
-      layer: "slice",
-      message: `Slice ${sliceName} was requested, but .riptide/slices/${sliceName}.toml is not currently wired in this repo-local workspace.`,
-      evidence: [`.riptide/slices/${sliceName}.toml`],
     });
   }
 
@@ -396,78 +239,33 @@ function buildReasons(
     blocked.push({
       code: "adapter-unreadable-or-invalid",
       layer: "adapter",
-      message: `Adapter ${adapter.relativePath} exists but is not yet machine-readable: ${adapter.validationError ?? "unknown validation error"}.`,
+      message: `Adapter ${adapter.relativePath} does not load: ${adapter.validationError ?? "unknown validation error"}.`,
       evidence: [adapter.relativePath],
     });
   }
 
-  if (inspection.riptide.present && inspection.riptide.harnesses.length === 0) {
+  if (nextLevel === "L4" && facts.validAdapters.length > 0) {
     partial.push({
-      code: "missing-harness",
-      layer: "harness",
-      message:
-        "No `.riptide/harness` was discovered. Some adapters may still be inspectable, but local E2E execution will need a harness entry point.",
+      code: "sim-crate-missing",
+      layer: "sim",
+      message: "The adapter loads, but no sim crate has been generated from it yet.",
+      evidence: facts.validAdapters.map((adapter) => adapter.relativePath),
     });
   }
-
-  if (inspection.riptide.present && inspection.riptide.scenarios.length === 0) {
+  if (nextLevel === "L5") {
     partial.push({
-      code: "missing-scenarios",
-      layer: "scenario",
-      message:
-        "No scenario artifacts were discovered under .riptide/scenarios. Runs need at least one scenario to become evidence.",
+      code: "risk-surface-missing",
+      layer: "surface",
+      message: "The sim crate exists, but no sweep has been turned into a risk surface yet.",
+      evidence: facts.simCratePaths,
     });
   }
-
-  if (
-    nextLevel === "L4" &&
-    inspection.riptide.adapters.length > 0 &&
-    inspection.riptide.runCollections.length === 0
-  ) {
-    blocked.push({
-      code: "adapter-without-run-evidence",
-      layer: "run-evidence",
-      message:
-        "An adapter exists, but no run collection or last-run evidence was discovered. This is not yet E2E support.",
-      evidence: facts.adapterPaths,
-    });
-  }
-
-  for (const run of facts.unreadableRunCollections) {
-    blocked.push({
-      code: "run-collection-unreadable",
-      layer: "run-evidence",
-      message: `Run collection ${run.relativePath} exists but is not machine-readable: ${run.parseError ?? "unknown parse error"}. Treat it as no E2E evidence until the JSON can be parsed and checked.`,
-      evidence: [run.relativePath],
-    });
-  }
-
-  for (const run of facts.falsePositiveRuns) {
-    if (!run.hasArtifactReadability) {
-      blocked.push({
-        code: "run-artifacts-unreadable",
-        layer: "run-evidence",
-        message: `Run collection ${run.relativePath} exists, but artifact readability did not pass. Treat it as partial evidence until simulation-result.json and report.md are readable.`,
-        evidence: [run.relativePath],
-      });
-    }
-    if (!run.hasStateMovement) {
-      blocked.push({
-        code: "run-without-state-movement",
-        layer: "run-evidence",
-        message: `Run collection ${run.relativePath} exists, but no passing state-movement check was observed. A passing run with no state movement is not meaningful economic stress evidence yet.`,
-        evidence: [run.relativePath],
-      });
-    }
-  }
-
-  if (nextLevel === "L5" && facts.genericRuns.length > 0 && facts.semanticRuns.length === 0) {
-    blocked.push({
-      code: "generic-e2e-without-semantic-mapping",
-      layer: "semantics",
-      message:
-        "Generic E2E run evidence exists, but no semantic E2E evidence was observed. This means the repo may execute locally without yet mapping economic meaning.",
-      evidence: facts.genericRuns.map((run) => run.relativePath),
+  if (nextLevel === "L6") {
+    partial.push({
+      code: "assessment-missing",
+      layer: "assessment",
+      message: "A risk surface exists, but no assessment has been written from it yet.",
+      evidence: facts.riskSurfacePaths,
     });
   }
 
@@ -477,7 +275,7 @@ function buildReasons(
       partial.push({
         code: "core-semantic-class-available",
         layer: "semantics",
-        message: `Adapter ${adapter.relativePath} looks compatible with the existing ${inferred} semantic class. Migrate the adapter mapping before proposing new core semantics.`,
+        message: `Adapter ${adapter.relativePath} looks like a ${inferred} protocol but declares no [semantics] class; declaring it wires the family's Floor Invariants into the generated sim.`,
         evidence: [adapter.relativePath],
       });
     }
@@ -485,158 +283,64 @@ function buildReasons(
       partial.push({
         code: "semantic-mapping-without-expression-invariants",
         layer: "invariants",
-        message: `Adapter ${adapter.relativePath} declares ${adapter.semanticClass}, but no semantic expression invariants were discovered.`,
+        message: `Adapter ${adapter.relativePath} declares ${adapter.semanticClass} but no [[semantics.invariants]], so the sim checks only the family's Floor Invariants (${floorInvariantIds(adapter.semanticClass)}), not the protocol's own rules.`,
         evidence: [adapter.relativePath],
       });
     }
   }
 
-  if (nextLevel === "L6") {
-    if (facts.validSlices.length === 0) {
-      blocked.push({
-        code: "missing-risk-slice-manifest",
-        layer: "slice",
-        message:
-          "Semantic E2E evidence exists, but no valid risk-slice manifest was discovered. Declare the economic path before claiming risk-slice E2E support.",
-      });
-    }
-    for (const slice of facts.invalidSlices) {
-      blocked.push({
-        code: "slice-manifest-invalid",
-        layer: "slice",
-        message: `Slice manifest ${slice.relativePath} is not valid yet: ${slice.validationError ?? "unknown validation error"}.`,
-        evidence: [slice.relativePath],
-      });
-    }
-    for (const slice of facts.missingSliceEvidence) {
-      blocked.push({
-        code: "slice-run-evidence-missing",
-        layer: "run-evidence",
-        message: `Slice ${slice.name} declares run evidence, but no trustworthy matching run collection was observed. Add or rerun the declared slice scenario.`,
-        evidence: [slice.relativePath, ...slice.missingRunEvidence],
-      });
-    }
-  }
-
-  if (nextLevel === "L7" && inspection.riptide.campaignInputs.length === 0) {
-    blocked.push({
-      code: "campaign-inputs-missing",
-      layer: "campaign",
-      message:
-        "Risk-slice evidence exists, but campaign-ready input files were not discovered. This is only an input gap; readiness does not execute campaign internals.",
-    });
-  }
-
-  return { partial, blocked, blockers: blocked };
+  return { partial, blocked };
 }
 
-function buildNextActions(
-  inspection: ReadinessInspection,
-  facts: ReadinessFacts,
-  blockers: ReadinessReason[],
-  nextLevel: SupportLevelId | null
-): ReadinessNextAction[] {
+/** One action per reason, in the order the reasons were found: the first is the step to take now. */
+function buildNextActions(facts: ReadinessFacts, reasons: ReadinessReason[]): ReadinessNextAction[] {
   const actions: ReadinessNextAction[] = [];
   const add = (layer: ReadinessNextAction["layer"], action: string) => {
-    if (!actions.some((entry) => entry.layer === layer && entry.action === action)) {
-      actions.push({ layer, action });
-    }
+    if (!actions.some((entry) => entry.action === action)) actions.push({ layer, action });
   };
+  const adapter = facts.validAdapters[0]?.relativePath ?? ".riptide/adapters/<protocol>.toml";
+  const simDir = facts.simCratePaths[0] ? path.posix.dirname(facts.simCratePaths[0]) : ".riptide/sim";
+  const runDir = `${simDir}/artifacts/sweep`;
+  const surfaceDir = facts.riskSurfacePaths[0] ? path.posix.dirname(facts.riskSurfacePaths[0]) : runDir;
 
-  for (const blocker of blockers) {
-    switch (blocker.code) {
+  for (const reason of reasons) {
+    switch (reason.code) {
       case "local-repo-not-found":
-        add("repo", "Create or clone the protocol repo locally, then rerun readiness against that path.");
+        add("repo", "Clone the protocol repo locally, then rerun `riptide readiness <path> --json` against it.");
         break;
       case "missing-build-or-program-artifacts":
-        add(
-          "build",
-          "Add or point readiness at local Anchor/Rust program sources, target/idl JSON, or target/deploy SBF artifacts."
-        );
+        add("build", "Build the program (`anchor build` or `cargo build-sbf`) so target/idl and target/deploy exist, then rerun readiness.");
         break;
       case "missing-riptide-workspace":
-        add(
-          "adapter",
-          "Create a .riptide workspace with an adapter, scenario directory, and harness metadata for the discovered program."
-        );
-        break;
       case "missing-adapter":
-        add(
-          "adapter",
-          "Author .riptide/adapters/<protocol>.toml with instruction, account, observation, and lineage mappings."
-        );
+        add("adapter", "Run `riptide init --json` to scaffold .riptide/adapters/<protocol>.toml from the IDL, then complete its mappings.");
         break;
       case "adapter-unreadable-or-invalid":
-        add("adapter", "Fix the adapter TOML parse or schema error reported in the blocker evidence.");
+        add("adapter", `Fix the adapter error quoted in the blocker (${reason.evidence?.[0] ?? "the adapter"}), then rerun readiness.`);
         break;
-      case "adapter-without-run-evidence":
+      case "sim-crate-missing":
+        add("sim", `Run \`riptide sim generate --adapter ${adapter} --json\` and resolve any setup gaps it reports.`);
+        break;
+      case "risk-surface-missing":
         add(
-          "run-evidence",
-          "Run a smoke scenario and keep .riptide/run-collection.json plus scenario artifacts in the workspace."
+          "surface",
+          `Run \`riptide sim run ${simDir} --out ${runDir} --json\`, then \`riptide sim surface ${runDir} --sim ${simDir} --json\`.`
         );
         break;
-      case "run-collection-unreadable":
-        add(
-          "run-evidence",
-          "Fix or regenerate the unreadable run-collection.json file, then rerun readiness so artifact readability and state movement can be checked."
-        );
+      case "assessment-missing":
+        add("assessment", `Run \`riptide assess ${surfaceDir} --json --out .riptide/assessments/001\`.`);
         break;
-      case "run-artifacts-unreadable":
-        add(
-          "run-evidence",
-          "Regenerate or restore the run artifacts so each run collection points at readable simulation-result.json and report.md files."
-        );
+      case "core-semantic-class-available":
+        add("semantics", semanticMappingAction(facts.validAdapters));
         break;
-      case "run-without-state-movement":
+      case "semantic-mapping-without-expression-invariants":
         add(
-          "scenario",
-          "Adjust the scenario, personas, or adapter dispatch so the run produces a passing state_movement coverage check."
-        );
-        break;
-      case "generic-e2e-without-semantic-mapping":
-        add(
-          "semantics",
-          semanticMappingAction(facts.validAdapters)
-        );
-        break;
-      case "missing-risk-slice-manifest":
-        add(
-          "slice",
-          "Add .riptide/slices/<name>.toml declaring the risk path, semantic class, actions, accounts, observations, invariants, scenarios, and boundaries."
-        );
-        break;
-      case "requested-slice-not-found":
-        add(
-          "slice",
-          "Add the requested repo-local .riptide/slices/<name>.toml file or rerun readiness with an existing slice name."
-        );
-        break;
-      case "slice-manifest-invalid":
-        add("slice", "Fix the slice manifest validation diagnostics before using it as support evidence.");
-        break;
-      case "slice-run-evidence-missing":
-        add(
-          "run-evidence",
-          "Rerun the declared slice scenario and update slice.run_evidence to the resulting run collection path."
-        );
-        break;
-      case "campaign-inputs-missing":
-        add(
-          "campaign",
-          "Add campaign-ready input files when campaign input schema is available; do not treat this as campaign execution evidence."
+          "invariants",
+          "Add the protocol's own rules as [[semantics.invariants]] expressions over the adapter's roles (see the family library), then regenerate the sim crate."
         );
         break;
     }
   }
-
-  if (nextLevel === "L5" && facts.genericRuns.length > 0 && facts.semanticRuns.length === 0) {
-    add("semantics", semanticMappingAction(facts.validAdapters));
-  }
-
-  if (actions.length === 0 && inspection.riptide.present && facts.validAdapters.length > 0) {
-    add("documentation", "Record the inspected support level and evidence paths in readiness documentation.");
-  }
-
   return actions;
 }
 
@@ -656,50 +360,22 @@ function buildWarnings(inspection: ReadinessInspection, facts: ReadinessFacts): 
       warnings.push(`${adapter.relativePath}: no program error registry entries discovered`);
     }
   }
-  for (const run of facts.unreadableRunCollections) {
-    warnings.push(`${run.relativePath}: run collection is not machine-readable`);
-  }
-  for (const run of facts.falsePositiveRuns) {
-    warnings.push(`${run.relativePath}: run collection exists but did not satisfy E2E evidence checks`);
-  }
   return warnings;
 }
 
-function buildBoundaries(
-  inspection: ReadinessInspection,
-  facts: ReadinessFacts
-): ReadinessBoundary[] {
+function buildBoundaries(facts: ReadinessFacts): ReadinessBoundary[] {
   const boundaries: ReadinessBoundary[] = [];
-  if (facts.genericRuns.length > 0 && facts.semanticRuns.length === 0) {
+  if (facts.evidenceSnapshot.sim_crate) {
+    boundaries.push({
+      scope: "pipeline",
+      description:
+        "Readiness checks that each stage's output exists, not that it is current: after an adapter or program change, rerun `sim generate`, `sim run`, `sim surface` and `assess`.",
+    });
+  }
+  if (facts.validAdapters.length > 0 && !facts.validAdapters.some((adapter) => adapter.semanticClassSupported)) {
     boundaries.push({
       scope: "semantic",
-      description:
-        "Generic execution evidence does not claim semantic economic coverage until a supported [semantics] mapping is exercised.",
-    });
-  }
-  if (facts.validSlices.length === 0) {
-    boundaries.push({
-      scope: "slice",
-      description:
-        "No declared risk slice was validated, so the report does not claim coverage of a specific economic path.",
-    });
-  }
-  if (facts.requestedSliceMissing) {
-    boundaries.push({
-      scope: "slice",
-      description: `Requested slice ${facts.requestedSliceName} is not currently wired in .riptide/slices/.`,
-    });
-  }
-  for (const slice of facts.validSlices) {
-    for (const boundary of slice.knownBoundaries) {
-      boundaries.push({ scope: "slice", description: `${slice.name}: ${boundary}` });
-    }
-  }
-  if (inspection.riptide.campaignInputs.length === 0) {
-    boundaries.push({
-      scope: "campaign",
-      description:
-        "Campaign-ready status is an input check only and is not inferred from smoke, semantic, or slice runs.",
+      description: "No adapter declares a supported [semantics] class, so no family Floor Invariants are checked.",
     });
   }
   return boundaries;
@@ -718,7 +394,7 @@ function buildSemanticHygieneFindings(
         classification: "adapter",
         severity: "info",
         recommendedLocation: "adapter",
-        message: `Core semantic class ${inferred} already exists; ${adapter.relativePath} should migrate through adapter semantics instead of adding protocol-specific core concepts.`,
+        message: `Core semantic class ${inferred} already exists; ${adapter.relativePath} should map onto it through adapter semantics instead of adding protocol-specific core concepts.`,
       });
     }
     if (adapter.semanticClass && !adapter.semanticClassSupported) {
@@ -728,7 +404,7 @@ function buildSemanticHygieneFindings(
         severity: "warn",
         recommendedLocation: "extension_candidates",
         message:
-          "Unsupported semantic class names need reuse evidence before they become reusable core extensions; otherwise keep the concept in adapter, custom observation, or slice scope.",
+          "Unsupported semantic class names need reuse evidence before they become reusable core extensions; until then keep the concept in the adapter or a custom observation.",
       });
     }
   }
@@ -738,31 +414,15 @@ function buildSemanticHygieneFindings(
       classification: "adapter",
       severity: "warn",
       recommendedLocation: "adapter",
-      message:
-        "Adapters are present but not valid enough to evaluate semantic hygiene. Fix adapter parsing before changing core semantics.",
+      message: "Adapters are present but none loads, so semantic hygiene cannot be evaluated. Fix the adapter first.",
     });
   }
   return findings;
 }
 
-function isGenericE2eEvidence(run: ReadinessRunCollectionInspection): boolean {
-  if (!run.readable || run.totalScenarios <= 0) return false;
-  return run.scenarios.some(isGenericE2eScenario);
-}
-
-function isSemanticE2eEvidence(run: ReadinessRunCollectionInspection): boolean {
-  if (!run.readable || run.totalScenarios <= 0) return false;
-  return run.scenarios.some(
-    (scenario) => isGenericE2eScenario(scenario) && scenario.semanticsEvaluated === "pass"
-  );
-}
-
-function isGenericE2eScenario(scenario: ReadinessRunScenarioInspection): boolean {
-  return (
-    (scenario.status === "pass" || scenario.status === "fail") &&
-    scenario.artifactReadability === "pass" &&
-    scenario.stateMovement === "pass"
-  );
+function floorInvariantIds(semanticClass: string | undefined): string {
+  const family = FAMILIES.find((candidate) => FAMILY_CLASS[candidate] === semanticClass) ?? "generic";
+  return FLOOR_INVARIANTS[family].map((floor) => floor.id).join(", ");
 }
 
 function repoNotes(inspection: ReadinessInspection): string[] {
@@ -790,36 +450,16 @@ function adapterSummaryNote(adapter: ReadinessAdapterInspection): string {
   return `${adapter.relativePath}: ${parts.join(", ")}`;
 }
 
-function sliceSummaryNote(slice: ReadinessSliceInspection): string {
-  const status = slice.validationStatus === "valid" ? `${slice.class} target=${slice.supportLevelTarget}` : slice.validationStatus;
-  return `${slice.relativePath}: ${status}`;
-}
-
-function runSummaryNote(run: ReadinessRunCollectionInspection): string {
-  const statuses = run.statuses.length > 0 ? run.statuses.join("/") : "no-status";
-  const coverages = run.coverages.length > 0 ? run.coverages.join("/") : "no-coverage";
-  const confidences = run.confidences.length > 0 ? run.confidences.join("/") : "no-confidence";
-  return `${run.relativePath}: ${run.totalScenarios} scenario(s), status=${statuses}, coverage=${coverages}, confidence=${confidences}`;
-}
-
 function semanticMappingAction(adapters: ReadinessAdapterInspection[]): string {
-  const supported = uniqueSorted(
-    adapters
-      .filter((adapter) => adapter.semanticClassSupported && adapter.semanticClass)
-      .map((adapter) => adapter.semanticClass!)
-  );
-  if (supported.length > 0) {
-    return `Rerun or adjust a scenario using the existing ${supported.join(", ")} [semantics] mapping until semantics_evaluated, artifact_readability, and state_movement all pass in the same scenario.`;
-  }
   const inferred = uniqueSorted(
     adapters
       .map(inferCoreSemanticClassCandidate)
       .filter((value): value is CoreSemanticClass => value !== null)
   );
   if (inferred.length > 0) {
-    return `Add a [semantics] block using the existing ${inferred.join(", ")} core class and rerun until semantics_evaluated passes.`;
+    return `Add a [semantics] block with class = "${inferred[0]}" and map its roles, then regenerate the sim crate.`;
   }
-  return "Add a supported [semantics] mapping to the adapter and rerun until semantics_evaluated passes.";
+  return "Add a supported [semantics] mapping to the adapter, then regenerate the sim crate.";
 }
 
 function inferCoreSemanticClassCandidate(
