@@ -28,7 +28,14 @@ Assessment Context and, verbatim, under `## Breaches` in `assessment.md`
   (`sim_debug_coordinate_required`). `data.status` is `breached` when the
   replay fired an invariant, and `data.invariant_fires` and `data.metrics`
   hold what it recorded: confirm the Breach's invariant is among the fires
-  before tracing it. This reruns one iteration with verbose labelled
+  before tracing it. `data.ticks` groups the transactions by the tick they ran
+  in: `phase: "flow"` entries carry the flow step index as `tick` (cite it as
+  `T<tick>`) and the flow's name; `init` is the setup before the first step,
+  `between` the services after step `tick`, and `end` the end-of-run checks.
+  Cite setup and end-of-run transactions by those names, not by a tick number. A sim
+  whose one flow runs the whole lifecycle puts every transaction on `T0`;
+  cite those by their order within it ("`T0`, the fourth transaction:
+  `deposit_liquidity`"). This reruns one iteration with verbose labelled
   transaction logging, returned as
   `data.log`. The Breach's replay command in the Assessment is the same
   replay run by the pinned Engine, with the Assessment Context's

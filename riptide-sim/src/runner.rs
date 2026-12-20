@@ -422,11 +422,11 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         match result {
             Ok(Ok(())) => {
                 if self.config.debug {
-                    dump_tx_log(simulation.world());
+                    dump_tx_log(simulation.world(), &flow_trace);
                 }
             }
             Ok(Err(run_error)) => {
-                dump_tx_log(simulation.world());
+                dump_tx_log(simulation.world(), &flow_trace);
                 error = Some(format!("{run_error:#}"));
             }
             Err(payload) => {
@@ -456,7 +456,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                         ));
                     }
                 }
-                dump_tx_log(simulation.world());
+                dump_tx_log(simulation.world(), &flow_trace);
                 panic = true;
                 error = Some(panic_error);
             }
@@ -1096,25 +1096,57 @@ fn write_run_artifact_file(path: &PathBuf, artifact: &GuidedSimRunArtifact) -> R
     .map_err(|error| anyhow!("write guided sim artifact {}: {error}", path.display()))
 }
 
-fn dump_tx_log(world: &mut World) {
-    for outcome in world.tx_log() {
-        eprintln!(
+fn dump_tx_log(world: &World, flow_trace: &[GuidedSimFlowTraceStep]) {
+    for line in replay_log_lines(world.tx_log(), flow_trace) {
+        eprintln!("{line}");
+    }
+    for line in replay_signal_lines(world) {
+        eprintln!("{line}");
+    }
+}
+
+/// Every transaction with its error and program logs, each run of them headed
+/// by the tick it ran in: `init` before the first flow step, the step index and
+/// flow name during one, `after <n>` between steps (services), `end` after the
+/// last (the end-of-run checks). A Causal Trace cites these ticks.
+fn replay_log_lines(tx_log: &[TxOutcome], flow_trace: &[GuidedSimFlowTraceStep]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current_tick = None;
+    for (index, outcome) in tx_log.iter().enumerate() {
+        let index = index as u64;
+        let tick = match flow_trace
+            .iter()
+            .rev()
+            .find(|step| step.tx_log_start <= index)
+        {
+            None => "init".to_owned(),
+            Some(step) if index < step.tx_log_end => {
+                format!("{} flow={}", step.step_index, step.flow_name)
+            }
+            Some(step)
+                if flow_trace.last().map(|last| last.step_index) == Some(step.step_index) =>
+            {
+                "end".to_owned()
+            }
+            Some(step) => format!("after {}", step.step_index),
+        };
+        if current_tick.as_deref() != Some(tick.as_str()) {
+            lines.push(format!("riptide sim tick {tick}"));
+            current_tick = Some(tick);
+        }
+        lines.push(format!(
             "tx label={} ok={} signature={} compute_units={}",
             outcome.label.as_deref().unwrap_or("unlabelled"),
             outcome.ok,
             outcome.signature,
             outcome.compute_units_consumed
-        );
+        ));
         if let Some(error) = &outcome.error {
-            eprintln!("  error={error}");
+            lines.push(format!("  error={error}"));
         }
-        for log in &outcome.logs {
-            eprintln!("  {log}");
-        }
+        lines.extend(outcome.logs.iter().map(|log| format!("  {log}")));
     }
-    for line in replay_signal_lines(world) {
-        eprintln!("{line}");
-    }
+    lines
 }
 
 /// What the iteration recorded besides its transactions, one line each, so a
@@ -1259,6 +1291,70 @@ mod tests {
     use serde_json::Value;
     use solana_account::Account;
     use solana_system_interface::instruction::transfer;
+
+    fn tx(label: &str, ok: bool) -> TxOutcome {
+        TxOutcome {
+            label: Some(label.to_owned()),
+            ok,
+            expected_error: false,
+            signature: "sig".to_owned(),
+            error: (!ok).then(|| "custom program error: 0x1772".to_owned()),
+            logs: Vec::new(),
+            compute_units_consumed: 100,
+        }
+    }
+
+    fn step(step_index: u64, flow_name: &str, start: u64, end: u64) -> GuidedSimFlowTraceStep {
+        GuidedSimFlowTraceStep {
+            step_index,
+            flow_index: 0,
+            flow_name: flow_name.to_owned(),
+            tx_log_start: start,
+            tx_log_end: end,
+            service_ticks_before: 0,
+            service_ticks_after: 0,
+            status: "passed".to_owned(),
+            expected_errors: 0,
+            unexpected_errors: 0,
+            failure_message: None,
+        }
+    }
+
+    #[test]
+    fn replay_log_places_each_transaction_under_its_tick() {
+        let tx_log = [
+            tx("create_amm", true),
+            tx("deposit_liquidity", true),
+            tx("donate", true),
+            tx("deposit_liquidity", false),
+            tx("oracle_update", true),
+            tx("withdraw_liquidity", true),
+            tx("end_snapshot", true),
+        ];
+        let trace = [step(0, "attack", 1, 4), step(1, "exit", 5, 6)];
+        let lines = replay_log_lines(&tx_log, &trace);
+        let ticks: Vec<&str> = lines
+            .iter()
+            .filter(|line| line.starts_with("riptide sim tick "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            ticks,
+            [
+                "riptide sim tick init",
+                "riptide sim tick 0 flow=attack",
+                "riptide sim tick after 0",
+                "riptide sim tick 1 flow=exit",
+                "riptide sim tick end",
+            ]
+        );
+        assert_eq!(lines[0], "riptide sim tick init");
+        assert_eq!(
+            lines[1],
+            "tx label=create_amm ok=true signature=sig compute_units=100"
+        );
+        assert!(lines.contains(&"  error=custom program error: 0x1772".to_owned()));
+    }
 
     #[test]
     fn replay_signal_lines_name_parameters_metrics_and_fires() {

@@ -738,6 +738,7 @@ async function runCargoSim(
             status,
             failure: run.code === 0 ? null : runnerError(run.log),
             ...signals,
+            ticks: replayTicks(run.log),
             log: lines(run.log)
           })
         )
@@ -931,6 +932,45 @@ function replaySignals(log: string): {
     metrics: named("metric"),
     invariant_fires: [...log.matchAll(/^riptide sim invariant_fire (\S+)$/gm)].map((match) => match[1]!)
   };
+}
+
+interface ReplayTick {
+  /** `init` before the first flow step, `flow` during one, `between` steps (services), `end` after the last. */
+  phase: "init" | "flow" | "between" | "end";
+  /** The flow step index; for `between`, the step it follows. */
+  tick: number | null;
+  flow: string | null;
+  transactions: Array<{ label: string; ok: boolean; error: string | null }>;
+}
+
+/** The replay log's transactions grouped under the tick each ran in. */
+function replayTicks(log: string): ReplayTick[] {
+  const ticks: ReplayTick[] = [];
+  for (const line of log.split("\n")) {
+    const header = /^riptide sim tick (?:(init|end)|after (\d+)|(\d+) flow=(\S+))$/.exec(line);
+    if (header) {
+      const [, edge, after, step, flow] = header;
+      ticks.push(
+        edge
+          ? { phase: edge as "init" | "end", tick: null, flow: null, transactions: [] }
+          : after !== undefined
+            ? { phase: "between", tick: Number(after), flow: null, transactions: [] }
+            : { phase: "flow", tick: Number(step), flow: flow!, transactions: [] }
+      );
+      continue;
+    }
+    const current = ticks.at(-1);
+    if (!current) continue;
+    const tx = /^tx label=(\S+) ok=(true|false)\b/.exec(line);
+    if (tx) {
+      current.transactions.push({ label: tx[1]!, ok: tx[2] === "true", error: null });
+      continue;
+    }
+    const error = /^ {2}error=(.*)$/.exec(line);
+    const last = current.transactions.at(-1);
+    if (error && last) last.error = error[1]!;
+  }
+  return ticks;
 }
 
 interface ErroredIteration {

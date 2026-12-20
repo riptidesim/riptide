@@ -191,3 +191,45 @@ test("sim run on a sweep names the failing coordinate in the replay command", as
   );
   assert.deepEqual(envelope.data!.failing_coordinate, { donation_multiple: 10 });
 });
+
+/** Replays an iteration whose log heads each run of transactions with its tick. */
+const TICKED_MAIN = [
+  "fn main() {",
+  '    eprintln!("riptide sim iteration=0 seed=ab");',
+  '    eprintln!("riptide sim tick init");',
+  '    eprintln!("tx label=create_amm ok=true signature=s1 compute_units=10");',
+  '    eprintln!("riptide sim tick 0 flow=attack");',
+  '    eprintln!("tx label=donate ok=true signature=s2 compute_units=10");',
+  '    eprintln!("tx label=deposit_liquidity ok=false signature=s3 compute_units=10");',
+  '    eprintln!("  error=custom program error: 0x1772");',
+  '    eprintln!("  Program log: DepositTooSmall");',
+  '    eprintln!("riptide sim tick after 0");',
+  '    eprintln!("tx label=oracle_update ok=true signature=s4 compute_units=10");',
+  '    eprintln!("riptide sim tick end");',
+  '    eprintln!("tx label=snapshot ok=true signature=s5 compute_units=10");',
+  '    eprintln!("riptide sim parameter donation_multiple=10");',
+  "}",
+  ""
+].join("\n");
+
+test("sim debug returns each tick's transactions, so a Causal Trace can cite ticks", async () => {
+  const cwd = await sweepCrate(TICKED_MAIN);
+  const { envelope } = await drive(cwd, (io) =>
+    runSimDebug(".riptide/sim", { seed: "ab", at: ["donation_multiple=10"], json: true }, io)
+  );
+  assert.equal(envelope.ok, true, JSON.stringify(envelope.error));
+  assert.deepEqual(envelope.data!.ticks, [
+    { phase: "init", tick: null, flow: null, transactions: [{ label: "create_amm", ok: true, error: null }] },
+    {
+      phase: "flow",
+      tick: 0,
+      flow: "attack",
+      transactions: [
+        { label: "donate", ok: true, error: null },
+        { label: "deposit_liquidity", ok: false, error: "custom program error: 0x1772" }
+      ]
+    },
+    { phase: "between", tick: 0, flow: null, transactions: [{ label: "oracle_update", ok: true, error: null }] },
+    { phase: "end", tick: null, flow: null, transactions: [{ label: "snapshot", ok: true, error: null }] }
+  ]);
+});

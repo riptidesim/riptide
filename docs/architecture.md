@@ -413,8 +413,11 @@ text output without it is a debugging aid for contributors.
   captured, not streamed. `sim run`'s `data` names the crate, the `--out`
   directory, the sweep, a summary of `guided-sim-run.json` and any
   execution-honesty gate that would block at `assess`. `sim debug`'s `data`
-  is the replay: the seed, `status` (`passed` or `failed`), the runner's
-  failure and the verbose `log`; a failing seed is a successful replay.
+  is the replay: the seed, `status` (`passed`, `breached` when an invariant
+  fired, or `failed`), the runner's failure, the iteration's `parameters`,
+  `metrics` and `invariant_fires`, its transactions grouped by tick as
+  `ticks` (`init`, each flow step with its index and flow, `between` steps,
+  `end`), and the verbose `log`; a failing seed is a successful replay.
   Failures: `sim_crate_not_found`, `sim_build_failed` (compiler output as
   `data.diagnostics`, cargo's exit code), `sim_run_failed` (the seed to
   replay as `data.failing_seed`), `sim_runner_failed` (the runner stopped
