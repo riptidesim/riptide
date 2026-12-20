@@ -12,6 +12,7 @@ import {
 } from "./genesis.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount, GenericTypeRef } from "./idl.js";
 import { planInstructionResolution, type ResolvePlan } from "./resolve-plan.js";
+import { actorFillsSignerSeat } from "./signer-seats.js";
 import { wellKnownPubkey } from "./well-known.js";
 
 type PersonaDefinition = Adapter["personas"][string];
@@ -169,8 +170,8 @@ function resolveOneAccount(
   sharedFields: Map<string, string>,
   agentFields: Map<string, string>
 ): { pubkey: string; consumedSigner: boolean; todo?: string } {
-  // (1) the first signer account -> the on-chain actor (the persona's signer).
-  if (account.signer && !signerSeen) {
+  // (1) a signer seat the actor fills -> the on-chain actor (the persona's signer).
+  if (actorFillsSignerSeat(account, { firstSignerSeen: signerSeen, declaredByAdapter: account.name in adapter.accounts })) {
     return { pubkey: "*actor", consumedSigner: true };
   }
 

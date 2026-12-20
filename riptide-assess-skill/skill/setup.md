@@ -62,9 +62,11 @@ crate.
 - If `program_so` and `idl_path` are both set, the runtime is Generic SBF/IDL,
   even when a `protocol = "lending"` hint remains.
 - For mapped IDL instructions, every required IDL account must be represented
-  by `[accounts.<name>]`, a recognized signer alias (`authority`, `owner`,
-  `user`, `payer`), a well-known program/sysvar alias, or an IDL literal
-  `address`.
+  by `[accounts.<name>]`, a signer seat the persona actor fills (the first
+  signer, and any later one such as `payer` that the IDL ties to no stored
+  state), a well-known program/sysvar alias, or an IDL literal `address`. A
+  signer with a `has_one` relation (an admin, a manager) must be that stored
+  key: setup reports it as an `additional_signer` gap.
 - Do not omit setup-heavy accounts just because generated setup fills their
   bytes later. Declare bindings for accounts like `price_update_v2`,
   `receipt_mint`, reserve vault/token accounts and per-agent token accounts.
@@ -88,8 +90,8 @@ riptide readiness . --json
 If `data.health` names an adapter field error, fix that field before moving
 on. Each adapter's `findings` lists what its lint found: fix every `fail`;
 a `warn` names IDL surface the adapter neither maps nor lists in
-`[lineage].unsupported_fields`, so map it or list it there. An instruction's
-first signer is the persona actor, so it needs no `[accounts]` binding. If the health check passes but a later sim load fails on missing account
+`[lineage].unsupported_fields`, so map it or list it there. A signer seat the
+persona actor fills needs no `[accounts]` binding. If the health check passes but a later sim load fails on missing account
 bindings, repair the adapter and rerun readiness — that is a `CLI validation gap` (see
 [repair.md](./repair.md)).
 

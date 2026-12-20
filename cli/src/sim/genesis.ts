@@ -15,6 +15,7 @@
 // program expects.
 
 import type { AccountDefinition, Adapter, PdaDefinition } from "../schemas/adapter.js";
+import { actorFillsSignerSeat } from "./signer-seats.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount } from "./idl.js";
 import { pascalCase, snakeCase } from "./render-types.js";
 import { planInstructionResolution } from "./resolve-plan.js";
@@ -236,17 +237,21 @@ function classifyInstructionAccount(
   signerSeen: boolean
 ): AccountClassification {
   if (account.signer) {
-    // The first signer seat is the persona's actor: created and funded by the
-    // derived genesis. Any further signer would need a keypair genesis cannot
-    // invent, and the transaction is signed by the actor alone.
-    if (!signerSeen) return { consumedSigner: true };
+    // The actor (created and funded by genesis) fills every seat it can sign;
+    // see signer-seats.ts. Any other seat needs a key genesis cannot invent.
+    if (actorFillsSignerSeat(account, { firstSignerSeen: signerSeen, declaredByAdapter: account.name in adapter.accounts })) {
+      return { consumedSigner: true };
+    }
+    const why = (account.relations ?? []).length > 0
+      ? `the IDL ties it to stored state (\`has_one\` relation to ${account.relations!.map((name) => `\`${name}\``).join(", ")}), so it must be the key the program stored`
+      : "the adapter declares it as an account, which has no keypair to sign with";
     return {
       consumedSigner: false,
       gap: {
         seam: `accounts.${account.name}`,
         kind: "additional_signer",
         account: account.name,
-        reason: `IDL account \`${account.name}\` is a second signer seat; the generated executor signs as the persona actor only, so this instruction needs a hand-authored signer set`,
+        reason: `IDL account \`${account.name}\` is a signer seat the persona actor cannot fill: ${why}; register that keypair in tick-0 setup and sign this instruction with it in a hand-authored flow`,
         file: FLOWS_FILE,
         marker: "fn execute"
       }

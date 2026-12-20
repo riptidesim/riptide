@@ -53,6 +53,7 @@ function deriveRepoRootFromAdapterPath(adapterPath: string): string | null {
   return null;
 }
 import type { Adapter, AdapterLineage, AccountOwner } from "../schemas/adapter.js";
+import { actorFillsSignerSeat } from "../sim/signer-seats.js";
 import { lintSemantics } from "./semantics.js";
 import { lintSemanticsBreadth } from "./semantics_breadth.js";
 
@@ -113,6 +114,7 @@ interface IdlAccountSlot {
   writable?: boolean;
   optional?: boolean;
   address?: string;
+  relations?: string[];
 }
 
 interface IdlInstruction {
@@ -337,12 +339,19 @@ export function lintAdapterAgainstJsonIdl(
       }
     }
 
-    // The first signer seat is the persona actor the generated sim signs as,
-    // whatever the IDL calls it (genesis classifies accounts the same way).
-    const actorSeat = idlIx.accounts.find((account) => account.signer === true);
+    // Signer seats the persona actor fills need no binding, whatever the IDL
+    // calls them; the generated sim decides the same way (signer-seats.ts).
+    let firstSignerSeen = false;
+    const actorSeats = new Set<IdlAccountSlot>();
+    for (const account of idlIx.accounts) {
+      if (actorFillsSignerSeat(account, { firstSignerSeen, declaredByAdapter: account.name in adapter.accounts })) {
+        actorSeats.add(account);
+        firstSignerSeen = true;
+      }
+    }
     const missingAccounts = uniqueSorted(
       idlIx.accounts
-        .filter((account) => account !== actorSeat && !idlInstructionAccountIsSatisfied(adapter, account))
+        .filter((account) => !actorSeats.has(account) && !idlInstructionAccountIsSatisfied(adapter, account))
         .map((account) => account.name)
     );
     if (missingAccounts.length > 0) {
@@ -992,6 +1001,7 @@ function parseIdlInstructionAccounts(accountsRaw: unknown[]): IdlAccountSlot[] {
         isMut?: unknown;
         optional?: unknown;
         address?: unknown;
+        relations?: unknown;
       };
       if (Array.isArray(record.accounts)) {
         visit(record.accounts);
@@ -1004,6 +1014,9 @@ function parseIdlInstructionAccounts(accountsRaw: unknown[]): IdlAccountSlot[] {
         writable: boolValue(record.writable) ?? boolValue(record.isMut),
         optional: boolValue(record.optional),
         address: typeof record.address === "string" ? record.address : undefined,
+        relations: Array.isArray(record.relations)
+          ? record.relations.filter((value): value is string => typeof value === "string")
+          : undefined,
       });
     }
   };

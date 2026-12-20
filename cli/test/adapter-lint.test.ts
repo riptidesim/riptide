@@ -57,3 +57,22 @@ test("an undeclared account that is neither the actor nor a known program still 
   assert.equal(findings.length, 1);
   assert.match(findings[0]!.message, /`vault`/);
 });
+
+test("a later signer seat the IDL ties to nothing is the actor too", () => {
+  assert.deepEqual(
+    accountFindings([
+      { name: "depositor", signer: true },
+      { name: "fee_payer", signer: true },
+    ]),
+    []
+  );
+});
+
+test("a later signer seat tied to stored state needs a binding", () => {
+  const findings = accountFindings([
+    { name: "depositor", signer: true },
+    { name: "manager", signer: true, relations: ["pool"] } as { name: string; signer?: boolean },
+  ]);
+  assert.equal(findings.length, 1);
+  assert.match(findings[0]!.message, /`manager`/);
+});

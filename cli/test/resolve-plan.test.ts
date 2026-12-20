@@ -10,6 +10,7 @@ import { GenericIdlSchema } from "../src/sim/idl.js";
 import { planInstructionResolution } from "../src/sim/resolve-plan.js";
 import { renderTypes } from "../src/sim/render-types.js";
 import { renderFlows } from "../src/sim/render-flows.js";
+import { planGenesis } from "../src/sim/genesis.js";
 import { validateAdapter } from "../src/schemas/adapter.js";
 
 const TOKEN = [6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237, 95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169];
@@ -272,4 +273,42 @@ test("the generated executor resolves an instruction's derivable accounts from t
   assert.doesNotMatch(exec, /SwapInstructionAccounts/);
   // No per-agent lookup is left, so the `anyhow!` macro import would be unused.
   assert.match(flows, /use riptide_sim::anyhow::\{bail, Result\};/);
+});
+
+function swapAdapter() {
+  return validateAdapter(
+    {
+      protocol: "generic",
+      program_so: "out/amm.so",
+      idl_path: "out/amm.json",
+      accounts: { pool: { kind: "shared", space: 128 } },
+      instructions: { swap: { action: "swap", amount: "input_amount" } },
+      state_mapping: { "pool.reserve": "reserve" },
+      actions: { swap: { takes: [] } },
+      observations: { reserve: "uint" },
+      personas: { trader: { action_rate_multiplier: 1, action_weights: { swap: 1 }, triggers: [] } }
+    },
+    "amm.toml"
+  );
+}
+
+function withSwapAccount(account: Record<string, unknown>) {
+  const raw = JSON.parse(JSON.stringify(IDL)) as { instructions: Array<{ name: string; accounts: unknown[] }> };
+  raw.instructions.find((ix) => ix.name === "swap")!.accounts.push(account);
+  return GenericIdlSchema.parse(raw);
+}
+
+test("a second signer seat the IDL ties to nothing is the actor: the generated sim signs it", () => {
+  const flows = renderFlows(swapAdapter(), IDL);
+  const exec = flows.slice(flows.indexOf("fn exec_swap("), flows.indexOf("fn exec_swap(") + 2000);
+  assert.match(exec, /payer: \*actor,/);
+  assert.doesNotMatch(exec, /TODO\(account\): `payer`/);
+  assert.ok(!planGenesis(swapAdapter(), IDL).gaps.some((gap) => gap.kind === "additional_signer"));
+});
+
+test("a signer seat the IDL ties to stored state stays a gap: it must be that key", () => {
+  const idl = withSwapAccount({ name: "authority", signer: true, relations: ["pool"] });
+  const gap = planGenesis(swapAdapter(), idl).gaps.find((entry) => entry.account === "authority");
+  assert.equal(gap?.kind, "additional_signer");
+  assert.match(gap!.reason, /has_one|relation/);
 });
