@@ -185,6 +185,7 @@ Size it to the Depth in [SKILL.md](./SKILL.md).
 name = "collateral_price_drop_bps"
 values = [0, 1000, 2000, 3000, 4000, 5000, 6000]
 seeds_per_value = 4
+control = "market"               # who sets it: protocol, market or adversary
 
 [sim.positive_control]           # the known-correct baseline coordinate
 value = 0                        # usually axis value 0
@@ -192,6 +193,14 @@ value = 0                        # usually axis value 0
 [sim.lifecycle]                  # core flows that must execute on-chain
 required_flows = ["create_lend_offer", "accept_lend_offer", "liquidate_loan"]
 ```
+
+Declare `control` on every axis. It decides what the Engine may recommend: a
+`protocol` axis (a fee, a cap, a liquidation threshold) has a region operators
+can keep the protocol inside; a `market` axis (a price move) and an
+`adversary` axis (a donation, a sandwich size, an attacker's deposit) do not.
+When an invariant fires along an `adversary` axis the derived verdict is
+`needs_fix`, never tuning: the attacker picks the value. In a multi-axis
+sweep, set `control` in each `[[sim.sweep.axes]]` entry.
 
 These blocks are load-bearing: `riptide sim run` warns when the positive
 control or lifecycle checks fail, and `riptide assess` blocks the Engine Output

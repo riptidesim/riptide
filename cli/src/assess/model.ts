@@ -116,7 +116,8 @@ export const ASSESSMENT_VERDICTS = [
   "needs_guided_sim",
   "needs_campaign_tuning",
   "blocked",
-  "unsupported"
+  "unsupported",
+  "needs_fix"
 ] as const;
 
 export type AssessmentVerdict = (typeof ASSESSMENT_VERDICTS)[number];
@@ -2284,6 +2285,17 @@ function resolveVerdict(
   }
   if (summary.totals.invariant_failed_runs > 0) {
     const rate = formatRate(summary.totals.invariant_failure_rate);
+    const reach = adversaryReach(surface);
+    if (reach) {
+      return {
+        value: "needs_fix",
+        source: "derived",
+        rationale:
+          `An invariant fired in ${rate} of completed runs, past the ${formatRate(surface.safe_region.threshold)} ` +
+          `threshold once the adversary-controlled \`${reach.axis}\` reaches ${reach.value}; the adversary ` +
+          "chooses that value, so no protocol setting keeps the protocol out of the region. Fix the program before sending."
+      };
+    }
     if (surface.safe_region.status === "none") {
       return {
         value: "needs_campaign_tuning",
@@ -2309,6 +2321,26 @@ function resolveVerdict(
   };
 }
 
+/**
+ * The lowest value of an adversary-controlled axis at which some cell's
+ * invariant-failure rate exceeds the safe-region threshold, or null when no
+ * adversary axis reaches one. Axes are checked in surface order.
+ */
+function adversaryReach(surface: RiskSurfaceDocument): { axis: string; value: string } | null {
+  const threshold = surface.safe_region.threshold;
+  for (const axis of surface.axes) {
+    if (axis.control !== "adversary") continue;
+    const failing = surface.cells
+      .filter((cell) => cell.run_count > 0 && cell.invariant_failure_rate > threshold)
+      .map((cell) => cell.coords.find((coord) => coord.axis === axis.name)?.bin_index)
+      .filter((index): index is number => index !== undefined);
+    if (failing.length === 0) continue;
+    const bin = axis.bins[Math.min(...failing)];
+    if (bin) return { axis: axis.name, value: bin.label };
+  }
+  return null;
+}
+
 function declaredRationale(verdict: AssessmentVerdict): string {
   switch (verdict) {
     case "ready_to_send":
@@ -2321,6 +2353,8 @@ function declaredRationale(verdict: AssessmentVerdict): string {
       return "Declared blocked: required evidence is missing or a coverage flow is blocked.";
     case "unsupported":
       return "Declared unsupported for this assessment in the current scope.";
+    case "needs_fix":
+      return "Declared as needing a program fix: an adversary can reach the region where an invariant fires.";
   }
 }
 

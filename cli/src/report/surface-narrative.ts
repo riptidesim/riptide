@@ -170,11 +170,29 @@ function renderSafeRegion(doc: RiskSurfaceDocument, lines: string[]): void {
   lines.push(`### Safe region (failure rate ≤ ${formatPercent(region.threshold)})`, "");
   lines.push(region.message, "");
   if (region.status !== "none" && region.bounds.length > 0) {
-    lines.push("Recommended bounds within this declared, fixed-seed parameter region:", "");
-    for (const bound of region.bounds) {
-      lines.push(`- **${bound.axis}:** ${formatBound(bound)}`);
+    // An adversary sets its own axis, so the held values there are how far the
+    // attack can be pushed before it lands, never a bound to recommend.
+    const adversarial = (bound: RiskSurfaceAxisBound) =>
+      axisByName(doc, bound.axis)?.control === "adversary";
+    const settable = region.bounds.filter((bound) => !adversarial(bound));
+    const attacked = region.bounds.filter(adversarial);
+    if (settable.length > 0) {
+      lines.push("Recommended bounds within this declared, fixed-seed parameter region:", "");
+      for (const bound of settable) {
+        lines.push(`- **${bound.axis}:** ${formatBound(bound)}`);
+      }
+      lines.push("");
     }
-    lines.push("");
+    if (attacked.length > 0) {
+      lines.push(
+        "Held only here on adversary-controlled axes; the adversary chooses these values, so they are not bounds the protocol can keep:",
+        ""
+      );
+      for (const bound of attacked) {
+        lines.push(`- **${bound.axis}:** ${formatBound(bound).replace(/^allow /, "")}`);
+      }
+      lines.push("");
+    }
   }
   if (region.worst_case_failure_rate !== null) {
     lines.push(

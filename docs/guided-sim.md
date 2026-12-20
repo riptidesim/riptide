@@ -227,3 +227,10 @@ and writes the cartography artifacts (`risk-surface.json`,
 `assess` then renders the byte-deterministic Engine Output from them, which
 the Skill composes with its Assessment Context (see
 [ADR 0002](adr/0002-deterministic-engine-output-vs-agent-context.md)).
+
+Each sweep axis may declare `control = "protocol" | "market" | "adversary"`:
+who sets the value. The surface records it on the axis. When an invariant
+fires along an `adversary` axis, `assess` derives the verdict `needs_fix`
+and reports the held values on that axis as how far the attack was pushed,
+not as bounds to recommend; only `protocol` and undeclared axes get
+recommended bounds.

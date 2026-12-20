@@ -15,7 +15,7 @@ import type {
   CampaignRetentionManifest,
   CampaignParameterSummary
 } from "../campaign/aggregation.js";
-import type { JsonScalar, ParameterDistribution, RetentionLabel } from "../campaign/schema.js";
+import { AXIS_CONTROLS, type AxisControl, type JsonScalar, type ParameterDistribution, type RetentionLabel } from "../campaign/schema.js";
 import {
   buildExecutionHonestyReport,
   type ExecutionHonestyReport,
@@ -53,12 +53,15 @@ export interface SweepConfig {
   name: string;
   values: number[];
   seedsPerValue: number;
+  /** Who sets the single axis of the flat form; see {@link AxisControl}. */
+  control?: AxisControl;
   axes?: SweepAxisConfig[];
 }
 
 export interface SweepAxisConfig {
   name: string;
   values: number[];
+  control?: AxisControl;
 }
 
 export interface CartographyConfig {
@@ -85,7 +88,12 @@ export async function readSweepConfig(manifestPath: string): Promise<SweepConfig
     ? block.values.filter((v): v is number => typeof v === "number" && Number.isFinite(v))
     : [];
   if (!name || values.length === 0) return null;
-  return { name, values, seedsPerValue };
+  const control = readAxisControl(block.control);
+  return { name, values, seedsPerValue, ...(control ? { control } : {}) };
+}
+
+function readAxisControl(value: unknown): AxisControl | undefined {
+  return (AXIS_CONTROLS as readonly unknown[]).includes(value) ? (value as AxisControl) : undefined;
 }
 
 /** Read `[sim.cartography]` from a sim manifest. Returns null when absent. */
@@ -105,7 +113,7 @@ export async function readCartographyConfig(
 export function sweepAxes(sweep: SweepConfig): SweepAxisConfig[] {
   return sweep.axes && sweep.axes.length > 0
     ? sweep.axes
-    : [{ name: sweep.name, values: sweep.values }];
+    : [{ name: sweep.name, values: sweep.values, ...(sweep.control ? { control: sweep.control } : {}) }];
 }
 
 /** Format a single-axis {@link SweepConfig} as the runner `--sweep name=v1,v2,...` flag value. */
@@ -133,7 +141,8 @@ function readSweepAxis(value: unknown): SweepAxisConfig | null {
     ? value.values.filter((v): v is number => typeof v === "number" && Number.isFinite(v))
     : [];
   if (!name || values.length === 0) return null;
-  return { name, values };
+  const control = readAxisControl(value.control);
+  return { name, values, ...(control ? { control } : {}) };
 }
 
 async function readSimBlock(
@@ -254,7 +263,8 @@ export function buildSweepAxisDistribution(
     distributions[axis.name] = {
       distribution: "discrete",
       values: axis.values as JsonScalar[],
-      weights: axis.values.map(() => 1)
+      weights: axis.values.map(() => 1),
+      ...(axis.control ? { control: axis.control } : {})
     };
   }
   return distributions;
@@ -300,11 +310,22 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     base_seed: runDoc.base_seed,
     class: cartography.class,
     risk_objective: cartography.riskObjective,
+    // A declared control changes the claim, so it joins the identity; an
+    // undeclared one leaves the legacy payload untouched.
     sweep:
       axes.length === 1
-        ? { name: axes[0]!.name, values: axes[0]!.values, seeds_per_value: sweep.seedsPerValue }
+        ? {
+            name: axes[0]!.name,
+            values: axes[0]!.values,
+            seeds_per_value: sweep.seedsPerValue,
+            ...(axes[0]!.control ? { control: axes[0]!.control } : {})
+          }
         : {
-            axes: axes.map((axis) => ({ name: axis.name, values: axis.values })),
+            axes: axes.map((axis) => ({
+              name: axis.name,
+              values: axis.values,
+              ...(axis.control ? { control: axis.control } : {})
+            })),
             seeds_per_value: sweep.seedsPerValue
           }
   };

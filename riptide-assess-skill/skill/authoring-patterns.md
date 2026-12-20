@@ -52,6 +52,7 @@ risk-surface assessment declares these blocks in `.riptide/sim/Riptide.toml`:
 name = "collateral_price_drop_bps"
 values = [0, 1000, 2000, 3000, 4000, 5000, 6000]
 seeds_per_value = 4
+control = "market"               # who sets it: protocol, market or adversary
 
 [sim.positive_control]           # the known-correct baseline coordinate
 value = 0                        # parameter defaults to the sweep name

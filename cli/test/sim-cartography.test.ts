@@ -333,3 +333,93 @@ test("sim cartography: a 2-D sweep maps both axes into a full 2-D surface + rows
   assert.match(narrative, /\| 0 \| ░ 0\.0% \| ░ 0\.0% \| ░ 0\.0% \|/);
   assert.match(narrative, /\| 300 \| █ 100\.0% \| █ 100\.0% \| ▓ 50\.0% \|/);
 });
+
+test("sim cartography: a sweep axis declares who controls it, in both manifest forms", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-control-"));
+  try {
+    const flat = path.join(root, "flat.toml");
+    await writeFile(
+      flat,
+      '[sim.sweep]\nname = "donation_multiple"\nvalues = [0, 1, 10]\ncontrol = "adversary"\n',
+      "utf8"
+    );
+    assert.deepEqual(sweepAxes((await readSweepConfig(flat))!), [
+      { name: "donation_multiple", values: [0, 1, 10], control: "adversary" }
+    ]);
+
+    const multi = path.join(root, "multi.toml");
+    await writeFile(
+      multi,
+      [
+        "[sim.sweep]",
+        "[[sim.sweep.axes]]",
+        'name = "donation_multiple"',
+        "values = [0, 1]",
+        'control = "adversary"',
+        "[[sim.sweep.axes]]",
+        'name = "fee_bps"',
+        "values = [10, 30]",
+        'control = "protocol"',
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+    assert.deepEqual(sweepAxes((await readSweepConfig(multi))!), [
+      { name: "donation_multiple", values: [0, 1], control: "adversary" },
+      { name: "fee_bps", values: [10, 30], control: "protocol" }
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("sim cartography: the surface records a declared axis control, and only when declared", () => {
+  const plain = buildCartographyArtifacts({ runDoc: syntheticSweepDoc(), sweep: SWEEP, cartography: CARTO });
+  assert.doesNotMatch(plain.riskSurfaceJson, /"control"/);
+
+  const adversarial = buildCartographyArtifacts({
+    runDoc: syntheticSweepDoc(),
+    sweep: { ...SWEEP, control: "adversary" },
+    cartography: CARTO
+  });
+  const surface = JSON.parse(adversarial.riskSurfaceJson) as RiskSurfaceDocument;
+  assert.equal(surface.axes[0]!.control, "adversary");
+});
+
+test("sim cartography: invariant failures along an adversary axis are needs_fix, not tuning", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-needs-fix-"));
+  try {
+    // Without the returned-error iteration: incomplete evidence is `blocked` first.
+    const doc = syntheticSweepDoc();
+    doc.iterations = doc.iterations.filter((iteration) => iteration.status === "passed");
+    const artifacts = buildCartographyArtifacts({
+      runDoc: doc,
+      sweep: { ...SWEEP, control: "adversary" },
+      cartography: CARTO,
+      positiveControl: { parameter: "rate_shock_bps", value: 0 },
+      lifecycle: { required_flows: ["open_swap", "settle_period", "liquidate_position"] }
+    });
+    await emitCartographyRoot(artifacts, root);
+    let stdout = "";
+    const exitCode = await runAssess(root, {}, {
+      stdoutWrite: (chunk) => {
+        stdout += chunk;
+      },
+      stderrWrite: () => {},
+      color: false
+    });
+    assert.equal(exitCode, 0, stdout);
+    const model = JSON.parse(await readFile(path.join(root, "assessment.json"), "utf8")) as {
+      verdict: { value: string; rationale: string };
+    };
+    assert.equal(model.verdict.value, "needs_fix");
+    assert.match(model.verdict.rationale, /`rate_shock_bps` reaches 300/);
+    assert.match(model.verdict.rationale, /no protocol setting/);
+    const md = await readFile(path.join(root, "assessment.md"), "utf8");
+    assert.doesNotMatch(md, /tune parameters into it/);
+    assert.doesNotMatch(md, /Recommended bounds/);
+    assert.match(md, /Held only here on adversary-controlled axes/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -310,11 +310,18 @@ function buildNonFindings(model: CartographyAssessmentModel): AssessmentNonFindi
     highlights.safe_region_bounds.length > 0 &&
     safeRegionWorst === 0
   ) {
+    const adversarial = highlights.safe_region_bounds.every(
+      (bound) => model.surface.axes.find((axis) => axis.name === bound.axis)?.control === "adversary"
+    );
     return [
       {
-        flow: `recommended parameter region (${describeRegion(highlights.safe_region_bounds)})`,
+        flow: adversarial
+          ? `region the adversary did not push into (${describeRegion(highlights.safe_region_bounds)})`
+          : `recommended parameter region (${describeRegion(highlights.safe_region_bounds)})`,
         evidence,
-        statement: "No declared invariant fired under the inputs that fell inside the recommended bounds.",
+        statement: adversarial
+          ? "No declared invariant fired while the adversary-controlled values stayed inside this region; the adversary chooses them."
+          : "No declared invariant fired under the inputs that fell inside the recommended bounds.",
         limit:
           `Holds only within ${describeRegion(highlights.safe_region_bounds)} at or under the ` +
           `${formatRate(highlights.safe_region_threshold)} failure-rate threshold; cells outside it are covered by the finding above.`
@@ -395,6 +402,21 @@ function buildRecommendation(model: CartographyAssessmentModel): AssessmentRecom
       : primaryBound
         ? `${heldSubject} held while ${axisText} stayed ${where} and fired outside that observed region`
         : `${heldSubject} held inside the recommended bounds and fired outside them`;
+    const adversaryAxis = primaryBound
+      ? model.surface.axes.find((axis) => axis.name === primaryBound.axis)?.control === "adversary"
+      : false;
+    if (adversaryAxis) {
+      return {
+        kind: "bounded",
+        primary_axis: primary,
+        statement:
+          `${heldClause}. The adversary chooses ${axisText}, so this boundary is the cost of the attack, not a ` +
+          "setting the protocol can hold: change the program so the invariant holds across the swept region, " +
+          "then rerun the same sweep.",
+        threshold,
+        bounds: highlights.safe_region_bounds
+      };
+    }
     return {
       kind: "bounded",
       primary_axis: primary,

@@ -1,6 +1,6 @@
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 
-import type { JsonScalar, ParameterDistribution } from "./schema.js";
+import type { AxisControl, JsonScalar, ParameterDistribution } from "./schema.js";
 
 /**
  * risk-surface.v1 — quantitative risk-surface contract (Phase 1: types only).
@@ -212,6 +212,8 @@ export interface RiskSurfaceAxis {
   distribution: string;
   /** Optional unit carried from the parameter distribution. */
   unit?: string;
+  /** Who sets this parameter, when the sweep declares it. */
+  control?: AxisControl;
   kind: RiskSurfaceAxisKind;
   binning: RiskSurfaceBinningPolicy;
   /** Bins in canonical order; `bins[i].index === i`. */
@@ -599,7 +601,8 @@ function buildAxis(
   const base = {
     name,
     distribution: distributionLabel(distribution),
-    ...(distribution.unit !== undefined ? { unit: distribution.unit } : {})
+    ...(distribution.unit !== undefined ? { unit: distribution.unit } : {}),
+    ...(distribution.control !== undefined ? { control: distribution.control } : {})
   };
   if (distribution.distribution === "fixed" || distribution.distribution === "discrete") {
     const values = distribution.distribution === "fixed"
@@ -910,9 +913,12 @@ function buildSafeRegion(
   return {
     threshold,
     status: "found",
-    message:
-      `Recommended bounds are a single representable region whose populated cells stayed at or under the ` +
-      `${formatRate(threshold)} failure-rate threshold within this declared, fixed-seed parameter region.`,
+    message: axes.some((axis) => axis.control === "adversary")
+      ? `The safe region is a single representable region whose populated cells stayed at or under the ` +
+        `${formatRate(threshold)} failure-rate threshold within this declared, fixed-seed parameter region; ` +
+        "on adversary-controlled axes it is how far the adversary was held, not a bound to keep."
+      : `Recommended bounds are a single representable region whose populated cells stayed at or under the ` +
+        `${formatRate(threshold)} failure-rate threshold within this declared, fixed-seed parameter region.`,
     bounds: axes.map((axis, position) => axisBoundForIndices(axis, region.intervals[position]?.indices ?? [])),
     worst_case_failure_rate: region.worst
   };
