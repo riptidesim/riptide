@@ -6,6 +6,27 @@ once the A–F triggers tell you which patterns the protocol needs.
 When triggers fire, the hard-won parts are already library code. Wire these
 instead of re-deriving them.
 
+**Instruction accounts from the IDL.** For each instruction, `src/types.rs`
+gives its builder a `resolve` method and a
+`<Instruction>Free` struct holding only the accounts the IDL cannot derive (the
+signer, the pool you pick). `resolve` fills the rest from the IDL's fixed
+addresses, PDA seeds and `has_one` relations. Read a derived address back by
+name with `resolved_accounts()`, never by position in the instruction's
+account list:
+
+```rust
+let deposit = types::deposit_liquidity(program_id)
+    .args(DepositLiquidityInstructionData { amount_a, amount_b })
+    .resolve(&sim.world, DepositLiquidityFree { pool, depositor, payer: depositor })?;
+let vault_a = deposit.resolved_accounts()?.pool_account_a.pubkey;
+sim.world.transaction().instruction(deposit.instruction()).signer(depositor).label("deposit_liquidity").send()?;
+```
+
+Set the args before `resolve` (seeds may read them). An account whose
+derivation `resolve` cannot reproduce exactly is a field of the `Free` struct
+rather than a guess. An instruction with nested account groups gets no
+`resolve`: set its accounts with `.accounts(...)`.
+
 **Oracle-account construction (Trigger B).** Use
 `riptide_sim::oracle::PythPriceUpdate` to build the Pyth `PriceUpdateV2` account
 a program's `get_price_no_older_than(...)` reads. The builder owns the full

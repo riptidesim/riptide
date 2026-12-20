@@ -18,9 +18,7 @@ export function renderTypes(idl: GenericIdl): string {
     return plan ? [renderResolve(ix, plan, resolveNames(ix))] : [];
   });
   const instructions = idl.instructions.map((ix) => renderInstruction(ix, ctx)).join("\n\n");
-  const resolveImports = resolvers.length > 0
-    ? "use riptide_sim::anyhow::{anyhow, Result};\nuse riptide_sim::World;\n"
-    : "";
+  const resolveImports = `use riptide_sim::anyhow::{anyhow, Result};\n${resolvers.length > 0 ? "use riptide_sim::World;\n" : ""}`;
   const resolveSection = resolvers.length > 0
     ? `\n\n${RESOLVE_HELPERS}\n\n${resolvers.join("\n\n")}`
     : "";
@@ -266,6 +264,14 @@ impl ${builderStruct} {
     pub fn accounts(mut self, accounts: ${accountsStruct}) -> Self {
         self.accounts = Some(accounts);
         self
+    }
+
+    /// The accounts \`accounts\` or \`resolve\` set, by name: read a derived
+    /// address as \`builder.resolved_accounts()?.pool.pubkey\`, never by position.
+    pub fn resolved_accounts(&self) -> Result<&${accountsStruct}> {
+        self.accounts
+            .as_ref()
+            .ok_or_else(|| anyhow!("${ix.name}: no accounts set; call resolve or accounts first"))
     }
 
     pub fn remaining_accounts(mut self, remaining_accounts: Vec<AccountMeta>) -> Self {

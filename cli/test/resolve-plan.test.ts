@@ -230,3 +230,14 @@ test("generated types: each resolvable instruction gets a Free struct and a reso
   assert.match(rust, /Pubkey::find_program_address\(&\[&self\.data\.id\.to_bytes\(\)\], &program_id\)/);
   assert.doesNotMatch(rust, /pub struct GroupedFree/);
 });
+
+test("generated builders expose the accounts they hold by name", () => {
+  const rust = renderTypes(IDL);
+  assert.match(
+    rust,
+    /impl SwapBuilder \{[\s\S]*?pub fn resolved_accounts\(&self\) -> Result<&SwapInstructionAccounts> \{\n        self\.accounts\n            \.as_ref\(\)\n            \.ok_or_else\(\|\| anyhow!\("swap: no accounts set; call resolve or accounts first"\)\)/
+  );
+  const noResolvers = renderTypes(GenericIdlSchema.parse({ ...IDL, instructions: [instruction("grouped")] }));
+  assert.match(noResolvers, /use riptide_sim::anyhow::\{anyhow, Result\};/);
+  assert.match(noResolvers, /pub fn resolved_accounts\(&self\) -> Result<&GroupedInstructionAccounts>/);
+});
