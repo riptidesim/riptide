@@ -312,3 +312,15 @@ test("a signer seat the IDL ties to stored state stays a gap: it must be that ke
   assert.equal(gap?.kind, "additional_signer");
   assert.match(gap!.reason, /has_one|relation/);
 });
+
+test("an undeclared account resolve derives is a tick-0 setup gap whose marker is in flows.rs", () => {
+  const plan = planGenesis(swapAdapter(), IDL);
+  const flows = renderFlows(swapAdapter(), IDL, plan);
+  const authority = plan.gaps.find((gap) => gap.account === "pool_authority");
+  assert.equal(authority?.kind, "program_constrained_address");
+  assert.match(authority!.reason, /derives it|resolve/);
+  assert.ok(!plan.gaps.some((gap) => gap.kind === "unresolved_account"), JSON.stringify(plan.gaps.map((g) => [g.account, g.kind])));
+  for (const gap of plan.gaps) {
+    if (gap.file === "src/flows.rs") assert.ok(flows.includes(gap.marker), `${gap.account}: ${gap.marker}`);
+  }
+});

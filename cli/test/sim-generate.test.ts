@@ -707,7 +707,7 @@ test("a program-derived account gap names the generated resolve that derives it"
   const vault = result.setupGaps!.gaps.find((gap) => gap.seam === "accounts.vault")!;
   assert.match(
     vault.reason,
-    /`types::deposit\(program_id\)\.resolve\(&sim\.world, DepositFree \{ \.\.\. \}\)` derives it from the IDL's seeds/
+    /`types::deposit\(program_id\)\.resolve\(&sim\.world, DepositFree \{ \.\.\. \}\)` derives it from the IDL given/
   );
   assert.match(vault.reason, /read it back with `resolved_accounts\(\)\?\.vault\.pubkey`/);
   assert.match(vault.reason, /or declare `\[accounts\.vault\]\.pda` seeds/);

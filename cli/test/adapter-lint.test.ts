@@ -22,7 +22,10 @@ const adapter = validateAdapter(
   "swap.toml"
 );
 
-function accountFindings(accounts: Array<{ name: string; signer?: boolean }>): LintFinding[] {
+function accountFindings(
+  accounts: Array<{ name: string; signer?: boolean }>,
+  derived: ReadonlyMap<string, ReadonlySet<string>> = new Map()
+): LintFinding[] {
   const findings: LintFinding[] = [];
   lintAdapterAgainstJsonIdl(
     adapter,
@@ -32,7 +35,8 @@ function accountFindings(accounts: Array<{ name: string; signer?: boolean }>): L
       accounts: [],
       typeFieldsByName: new Map()
     },
-    findings
+    findings,
+    derived
   );
   return findings.filter((finding) => finding.code === "instruction-account-not-declared");
 }
@@ -75,4 +79,12 @@ test("a later signer seat tied to stored state needs a binding", () => {
   ]);
   assert.equal(findings.length, 1);
   assert.match(findings[0]!.message, /`manager`/);
+});
+
+test("an account the IDL derives for the generated executor needs no binding", () => {
+  const accounts = [{ name: "depositor", signer: true }, { name: "vault" }, { name: "fee_sink" }];
+  const findings = accountFindings(accounts, new Map([["deposit_liquidity", new Set(["vault"])]]));
+  assert.equal(findings.length, 1);
+  assert.match(findings[0]!.message, /`fee_sink`/);
+  assert.doesNotMatch(findings[0]!.message, /`vault`/);
 });

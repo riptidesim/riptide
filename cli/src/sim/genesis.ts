@@ -129,8 +129,14 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl): GenesisPlan {
 
   for (const entry of mapped) {
     let signerSeen = false;
+    // Accounts the generated executor derives through `resolve`: their address
+    // is settled, so only their tick-0 existence is a setup question.
+    const plan = planInstructionResolution(entry.idl, idl);
+    const derived = new Set(
+      plan ? entry.idl.accounts.map((account) => account.name).filter((name) => !plan.free.includes(name)) : []
+    );
     for (const account of entry.idl.accounts) {
-      const classification = classifyInstructionAccount(account, adapter, signerSeen);
+      const classification = classifyInstructionAccount(account, adapter, signerSeen, derived.has(account.name));
       if (classification.consumedSigner) signerSeen = true;
       if (classification.gap) {
         addGap(withResolveRoute(classification.gap, idl), entry.ixName);
@@ -200,8 +206,8 @@ function withResolveRoute(gap: Omit<GenesisGap, "instructions">, idl: GenericIdl
   return {
     ...gap,
     reason:
-      `the IDL constrains \`${gap.account}\` to a program-derived address, and ` +
-      `\`types::${snakeCase(route.instruction)}(program_id).resolve(&sim.world, ${pascalCase(route.instruction)}Free { ... })\` derives it from the IDL's seeds ` +
+      `the IDL constrains \`${gap.account}\` (PDA seeds or a \`has_one\` relation), and ` +
+      `\`types::${snakeCase(route.instruction)}(program_id).resolve(&sim.world, ${pascalCase(route.instruction)}Free { ... })\` derives it from the IDL ` +
       `given ${free}; author the tick-0 setup with it and read it back with \`resolved_accounts()?.${snakeCase(gap.account)}.pubkey\`, ` +
       `or declare \`[accounts.${gap.account}].pda\` seeds`
   };
@@ -234,7 +240,8 @@ interface AccountClassification {
 function classifyInstructionAccount(
   account: GenericInstructionAccount,
   adapter: Adapter,
-  signerSeen: boolean
+  signerSeen: boolean,
+  derivedByResolve: boolean
 ): AccountClassification {
   if (account.signer) {
     // The actor (created and funded by genesis) fills every seat it can sign;
@@ -289,6 +296,20 @@ function classifyInstructionAccount(
   }
 
   if (wellKnownPubkey(account.name) !== undefined) return { consumedSigner: false };
+
+  if (derivedByResolve) {
+    return {
+      consumedSigner: false,
+      gap: {
+        seam: `accounts.${account.name}`,
+        kind: "program_constrained_address",
+        account: account.name,
+        reason: `the generated executor derives \`${account.name}\` through \`resolve\` from the IDL, but nothing creates it at tick 0`,
+        file: FLOWS_FILE,
+        marker: GENESIS_MARKER
+      }
+    };
+  }
 
   return {
     consumedSigner: false,

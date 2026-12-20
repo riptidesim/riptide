@@ -53,6 +53,8 @@ function deriveRepoRootFromAdapterPath(adapterPath: string): string | null {
   return null;
 }
 import type { Adapter, AdapterLineage, AccountOwner } from "../schemas/adapter.js";
+import { GenericIdlSchema } from "../sim/idl.js";
+import { planInstructionResolution } from "../sim/resolve-plan.js";
 import { actorFillsSignerSeat } from "../sim/signer-seats.js";
 import { lintSemantics } from "./semantics.js";
 import { lintSemanticsBreadth } from "./semantics_breadth.js";
@@ -278,7 +280,7 @@ export async function lintAdapter(input: LintInput): Promise<LintReport> {
     };
   }
 
-  const coverage = lintAdapterAgainstJsonIdl(adapter, adapterName, idl, findings);
+  const coverage = lintAdapterAgainstJsonIdl(adapter, adapterName, idl, findings, resolveDerivedAccounts(raw));
 
   return {
     adapterPath,
@@ -291,11 +293,36 @@ export async function lintAdapter(input: LintInput): Promise<LintReport> {
   };
 }
 
+/**
+ * Per IDL instruction, the accounts the generated executor derives through
+ * `resolve` (PDA seeds, `has_one` relations, fixed addresses). Empty when the
+ * IDL does not parse as the sim reads it.
+ */
+function resolveDerivedAccounts(raw: string): Map<string, Set<string>> {
+  const derived = new Map<string, Set<string>>();
+  let idl;
+  try {
+    idl = GenericIdlSchema.parse(JSON.parse(raw));
+  } catch {
+    return derived;
+  }
+  for (const instruction of idl.instructions) {
+    const plan = planInstructionResolution(instruction, idl);
+    if (!plan) continue;
+    derived.set(
+      instruction.name,
+      new Set(instruction.accounts.map((account) => account.name).filter((name) => !plan.free.includes(name)))
+    );
+  }
+  return derived;
+}
+
 export function lintAdapterAgainstJsonIdl(
   adapter: Adapter,
   adapterName: string,
   idl: JsonIdl,
-  findings: LintFinding[]
+  findings: LintFinding[],
+  resolveDerived: ReadonlyMap<string, ReadonlySet<string>> = new Map()
 ): CoverageReport {
   const idlInstructionsByName = new Map(idl.instructions.map((ix) => [ix.name, ix]));
   const idlAccountsByName = new Map(idl.accounts.map((a) => [a.name, a]));
@@ -349,9 +376,13 @@ export function lintAdapterAgainstJsonIdl(
         firstSignerSeen = true;
       }
     }
+    const derived = resolveDerived.get(idlIx.name) ?? new Set<string>();
     const missingAccounts = uniqueSorted(
       idlIx.accounts
-        .filter((account) => !actorSeats.has(account) && !idlInstructionAccountIsSatisfied(adapter, account))
+        .filter(
+          (account) =>
+            !actorSeats.has(account) && !derived.has(account.name) && !idlInstructionAccountIsSatisfied(adapter, account)
+        )
         .map((account) => account.name)
     );
     if (missingAccounts.length > 0) {
