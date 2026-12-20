@@ -24,6 +24,8 @@ import {
   inspectReadinessWorkspace,
   type ReadinessAdapterInspection,
   type ReadinessInspection,
+  type ReadinessSimCrateInspection,
+  type ReadinessTimedFile,
 } from "./inspector.js";
 import { FAMILIES, FAMILY_CLASS, FLOOR_INVARIANTS } from "../sim/floor-invariants.js";
 
@@ -47,6 +49,12 @@ interface ReadinessFacts {
   simCratePaths: string[];
   riskSurfacePaths: string[];
   assessmentPaths: string[];
+  /** Outputs that exist but were made from inputs that have changed since. */
+  stale: {
+    simCrate?: { output: string; changed: string; adapter?: string };
+    riskSurface?: { output: string; changed: string };
+    assessment?: { output: string };
+  };
 }
 
 type CoreSemanticClass =
@@ -118,9 +126,39 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
   const invalidAdapters = inspection.riptide.adapters.filter(
     (adapter) => adapter.validationStatus !== "valid"
   );
-  const simCratePaths = uniqueSorted(inspection.riptide.guidedSimManifests.map((entry) => entry.relativePath));
-  const riskSurfacePaths = uniqueSorted(inspection.riptide.riskSurfaces.map((entry) => entry.relativePath));
-  const assessmentPaths = uniqueSorted(inspection.riptide.assessments.map((entry) => entry.relativePath));
+  // A stage counts only when its output was made from the current inputs.
+  const stale: ReadinessFacts["stale"] = {};
+  const crates = inspection.riptide.simCrates;
+  const currentCrates = crates.filter((crate) => simCrateChangedInput(crate) === undefined);
+  const staleCrate = crates.find((crate) => simCrateChangedInput(crate) !== undefined);
+  if (currentCrates.length === 0 && staleCrate) {
+    stale.simCrate = {
+      output: staleCrate.relativePath,
+      changed: simCrateChangedInput(staleCrate)!.relativePath,
+      ...(staleCrate.adapterRelativePath ? { adapter: staleCrate.adapterRelativePath } : {}),
+    };
+  }
+  const newestSource = currentCrates
+    .map((crate) => crate.newestSource)
+    .filter((file): file is ReadinessTimedFile => file !== undefined)
+    .sort((left, right) => right.mtimeMs - left.mtimeMs)[0];
+  const surfaces = currentCrates.length > 0 ? inspection.riptide.riskSurfaces : [];
+  const currentSurfaces = surfaces.filter((surface) => !newestSource || surface.mtimeMs >= newestSource.mtimeMs);
+  if (currentSurfaces.length === 0 && surfaces.length > 0 && newestSource) {
+    stale.riskSurface = { output: surfaces[0]!.relativePath, changed: newestSource.relativePath };
+  }
+  const currentSurfaceHashes = new Set(currentSurfaces.map((surface) => surface.sha256));
+  const assessments = currentSurfaces.length > 0 ? inspection.riptide.assessments : [];
+  const currentAssessments = assessments.filter(
+    (assessment) => assessment.surfaceSha256 !== undefined && currentSurfaceHashes.has(assessment.surfaceSha256)
+  );
+  if (currentAssessments.length === 0 && assessments.length > 0) {
+    stale.assessment = { output: assessments[0]!.relativePath };
+  }
+
+  const simCratePaths = uniqueSorted(currentCrates.map((entry) => entry.relativePath));
+  const riskSurfacePaths = uniqueSorted(currentSurfaces.map((entry) => entry.relativePath));
+  const assessmentPaths = uniqueSorted(currentAssessments.map((entry) => entry.relativePath));
 
   return {
     evidenceSnapshot: {
@@ -138,7 +176,16 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
     simCratePaths,
     riskSurfacePaths,
     assessmentPaths,
+    stale,
   };
+}
+
+/** The newest generator input (adapter, program, IDL) written after the crate was generated. */
+function simCrateChangedInput(crate: ReadinessSimCrateInspection): ReadinessTimedFile | undefined {
+  if (crate.generatedAtMs === undefined) return undefined;
+  return crate.generatorInputs
+    .filter((input) => input.mtimeMs > crate.generatedAtMs!)
+    .sort((left, right) => right.mtimeMs - left.mtimeMs)[0];
 }
 
 function buildEvidence(inspection: ReadinessInspection, facts: ReadinessFacts): ReadinessEvidence[] {
@@ -244,7 +291,15 @@ function buildReasons(
     });
   }
 
-  if (nextLevel === "L4" && facts.validAdapters.length > 0) {
+  if (nextLevel === "L4" && facts.stale.simCrate) {
+    const { output, changed } = facts.stale.simCrate;
+    partial.push({
+      code: "sim-crate-stale",
+      layer: "sim",
+      message: `${changed} changed after the sim crate was generated (${output}), so the crate no longer matches it.`,
+      evidence: [output, changed],
+    });
+  } else if (nextLevel === "L4" && facts.validAdapters.length > 0) {
     partial.push({
       code: "sim-crate-missing",
       layer: "sim",
@@ -252,7 +307,15 @@ function buildReasons(
       evidence: facts.validAdapters.map((adapter) => adapter.relativePath),
     });
   }
-  if (nextLevel === "L5") {
+  if (nextLevel === "L5" && facts.stale.riskSurface) {
+    const { output, changed } = facts.stale.riskSurface;
+    partial.push({
+      code: "risk-surface-stale",
+      layer: "surface",
+      message: `${changed} changed after ${output} was built, so the surface does not reflect the current sim.`,
+      evidence: [output, changed],
+    });
+  } else if (nextLevel === "L5") {
     partial.push({
       code: "risk-surface-missing",
       layer: "surface",
@@ -260,7 +323,14 @@ function buildReasons(
       evidence: facts.simCratePaths,
     });
   }
-  if (nextLevel === "L6") {
+  if (nextLevel === "L6" && facts.stale.assessment) {
+    partial.push({
+      code: "assessment-stale",
+      layer: "assessment",
+      message: `${facts.stale.assessment.output} was built from a risk surface no longer on disk (its surface_sha256 matches no current risk-surface.json).`,
+      evidence: [facts.stale.assessment.output, ...facts.riskSurfacePaths],
+    });
+  } else if (nextLevel === "L6") {
     partial.push({
       code: "assessment-missing",
       layer: "assessment",
@@ -298,8 +368,10 @@ function buildNextActions(facts: ReadinessFacts, reasons: ReadinessReason[]): Re
   const add = (layer: ReadinessNextAction["layer"], action: string) => {
     if (!actions.some((entry) => entry.action === action)) actions.push({ layer, action });
   };
-  const adapter = facts.validAdapters[0]?.relativePath ?? ".riptide/adapters/<protocol>.toml";
-  const simDir = facts.simCratePaths[0] ? path.posix.dirname(facts.simCratePaths[0]) : ".riptide/sim";
+  const adapter =
+    facts.stale.simCrate?.adapter ?? facts.validAdapters[0]?.relativePath ?? ".riptide/adapters/<protocol>.toml";
+  const simManifest = facts.simCratePaths[0] ?? facts.stale.simCrate?.output;
+  const simDir = simManifest ? path.posix.dirname(simManifest) : ".riptide/sim";
   const runDir = `${simDir}/artifacts/sweep`;
   const surfaceDir = facts.riskSurfacePaths[0] ? path.posix.dirname(facts.riskSurfacePaths[0]) : runDir;
 
@@ -319,15 +391,18 @@ function buildNextActions(facts: ReadinessFacts, reasons: ReadinessReason[]): Re
         add("adapter", `Fix the adapter error quoted in the blocker (${reason.evidence?.[0] ?? "the adapter"}), then rerun readiness.`);
         break;
       case "sim-crate-missing":
+      case "sim-crate-stale":
         add("sim", `Run \`riptide sim generate --adapter ${adapter} --json\` and resolve any setup gaps it reports.`);
         break;
       case "risk-surface-missing":
+      case "risk-surface-stale":
         add(
           "surface",
           `Run \`riptide sim run ${simDir} --out ${runDir} --json\`, then \`riptide sim surface ${runDir} --sim ${simDir} --json\`.`
         );
         break;
       case "assessment-missing":
+      case "assessment-stale":
         add("assessment", `Run \`riptide assess ${surfaceDir} --json --out .riptide/assessments/001\`.`);
         break;
       case "core-semantic-class-available":
@@ -369,7 +444,7 @@ function buildBoundaries(facts: ReadinessFacts): ReadinessBoundary[] {
     boundaries.push({
       scope: "pipeline",
       description:
-        "Readiness checks that each stage's output exists, not that it is current: after an adapter or program change, rerun `sim generate`, `sim run`, `sim surface` and `assess`.",
+        "A stage counts only when its output is current: the sim crate and risk surface by file modification time against their inputs, the assessment by the risk-surface hash it records. A copy or checkout that resets file times can mark a current output stale; rerunning that stage clears it.",
     });
   }
   if (facts.validAdapters.length > 0 && !facts.validAdapters.some((adapter) => adapter.semanticClassSupported)) {

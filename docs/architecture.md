@@ -214,7 +214,12 @@ simulation runs:
   (`Riptide.toml`), L5 a risk surface (`risk-surface.json`) and L6 an
   assessment (`assessment.json`); each output is found anywhere under
   `.riptide/`, and `nextActions[0]` is the command for the first missing
-  stage. Readiness checks that an output exists, not that it is current.
+  stage. A stage counts only when its output is current: a sim crate older
+  than its adapter, program `.so` or IDL (the adapter named in its
+  `setup-gaps.json`), a risk surface older than the sim crate's sources, or
+  an assessment whose `reproduction.hashes.surface_sha256` matches no
+  surface on disk is reported as `sim-crate-stale`, `risk-surface-stale` or
+  `assessment-stale`, and the level drops to the last current stage.
   The health check probes the documented
   toolchain surface (`node`, `npm`, `rustc`, `cargo`, `solana`,
   `cargo-build-sbf`) via `execFile` without spawning a shell, and walks

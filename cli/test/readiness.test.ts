@@ -320,6 +320,7 @@ function fakeInspection(rootPath: string, slug: string): ReadinessInspection {
       campaignInputs: [
         artifact("campaign-input", `.riptide/campaigns/${slug}.campaign.toml`, rootPath),
       ],
+      simCrates: [],
       riskSurfaces: [],
       assessments: [],
     },

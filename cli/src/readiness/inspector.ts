@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -197,10 +198,38 @@ export interface ReadinessRiptideInspection {
   replays: ReadinessArtifact[];
   runs: ReadinessArtifact[];
   campaignInputs: ReadinessArtifact[];
+  /** Sim crates `riptide sim generate` wrote under `.riptide/`, with what they were generated from. */
+  simCrates: ReadinessSimCrateInspection[];
   /** `risk-surface.json` files `riptide sim surface` wrote anywhere under `.riptide/`. */
-  riskSurfaces: ReadinessArtifact[];
+  riskSurfaces: ReadinessRiskSurfaceInspection[];
   /** `assessment.json` files `riptide assess` wrote anywhere under `.riptide/`. */
-  assessments: ReadinessArtifact[];
+  assessments: ReadinessAssessmentInspection[];
+}
+
+export interface ReadinessTimedFile {
+  relativePath: string;
+  mtimeMs: number;
+}
+
+export interface ReadinessSimCrateInspection extends ReadinessArtifact {
+  /** When `sim generate` last ran: the time of its always-rewritten `src/types.rs`. */
+  generatedAtMs?: number;
+  /** The adapter `setup-gaps.json` says the crate was generated from. */
+  adapterRelativePath?: string;
+  /** That adapter and the program and IDL it names: a change to any makes the crate stale. */
+  generatorInputs: ReadinessTimedFile[];
+  /** The newest file the sweep compiles (manifests and `src/**`, generated or authored). */
+  newestSource?: ReadinessTimedFile;
+}
+
+export interface ReadinessRiskSurfaceInspection extends ReadinessArtifact {
+  mtimeMs: number;
+  sha256: string;
+}
+
+export interface ReadinessAssessmentInspection extends ReadinessArtifact {
+  /** `reproduction.hashes.surface_sha256`: the bytes of the surface it was built from. */
+  surfaceSha256?: string;
 }
 
 export interface ReadinessInspection {
@@ -507,9 +536,10 @@ async function inspectRiptideWorkspace(
     inspectReplayArtifacts(rootPath, riptidePath),
     inspectRunDirectories(rootPath, path.join(riptidePath, "runs")),
     inspectCampaignInputs(rootPath, riptidePath),
-    inspectNamedArtifacts(rootPath, riptidePath, "risk-surface.json", "risk-surface"),
-    inspectNamedArtifacts(rootPath, riptidePath, "assessment.json", "assessment"),
+    inspectRiskSurfaces(rootPath, riptidePath),
+    inspectAssessments(rootPath, riptidePath),
   ]);
+  const simCrates = await inspectSimCrates(rootPath, guidedSimManifests);
 
   return {
     present: true,
@@ -526,6 +556,7 @@ async function inspectRiptideWorkspace(
     replays,
     runs,
     campaignInputs,
+    simCrates,
     riskSurfaces,
     assessments,
   };
@@ -545,6 +576,7 @@ function emptyRiptideInspection(): ReadinessRiptideInspection {
     replays: [],
     runs: [],
     campaignInputs: [],
+    simCrates: [],
     riskSurfaces: [],
     assessments: [],
   };
@@ -1202,6 +1234,108 @@ const DEFAULT_SKIP_DIRS = new Set([
   "reports",
   "target",
 ]);
+
+async function inspectSimCrates(
+  rootPath: string,
+  manifests: ReadinessArtifact[]
+): Promise<ReadinessSimCrateInspection[]> {
+  return Promise.all(
+    manifests.map(async (manifest) => {
+      const dir = path.dirname(manifest.path);
+      const generatedAtMs = (await safeStat(path.join(dir, "src", "types.rs")))?.mtimeMs;
+      const adapterPath = await readSetupGapsAdapter(path.join(dir, "setup-gaps.json"));
+      const sources = [
+        ...[manifest.path, path.join(dir, "Cargo.toml")].map((file) => ({ path: file })),
+        ...(await findFiles(path.join(dir, "src"), {
+          maxDepth: 6,
+          skipDirs: DEFAULT_SKIP_DIRS,
+          include: (_filePath, name) => name.endsWith(".rs"),
+        })),
+      ];
+      const newestSource = newest(await timedFiles(rootPath, sources.map((entry) => entry.path)));
+      return {
+        ...manifest,
+        ...(generatedAtMs !== undefined ? { generatedAtMs } : {}),
+        ...(adapterPath ? { adapterRelativePath: relativeToRoot(rootPath, adapterPath) } : {}),
+        generatorInputs: adapterPath ? await timedFiles(rootPath, await generatorInputPaths(rootPath, adapterPath)) : [],
+        ...(newestSource ? { newestSource } : {}),
+      };
+    })
+  );
+}
+
+async function readSetupGapsAdapter(setupGapsPath: string): Promise<string | undefined> {
+  try {
+    const parsed = JSON.parse(await readFile(setupGapsPath, "utf8")) as { adapter?: unknown };
+    return typeof parsed.adapter === "string" ? parsed.adapter : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The adapter plus the program `.so` and IDL it declares. */
+async function generatorInputPaths(rootPath: string, adapterPath: string): Promise<string[]> {
+  const paths = [adapterPath];
+  try {
+    const root = asRecord(TOML.parse(await readFile(adapterPath, "utf8"))) ?? {};
+    for (const key of ["program_so", "idl_path"]) {
+      const declared = readString(root[key]);
+      if (declared && shouldResolveDeclaredPath(declared, {})) {
+        paths.push(resolveDeclaredPath(rootPath, adapterPath, declared));
+      }
+    }
+  } catch {
+    // An adapter that no longer parses still counts by its own time.
+  }
+  return paths;
+}
+
+async function timedFiles(rootPath: string, filePaths: string[]): Promise<ReadinessTimedFile[]> {
+  const timed: ReadinessTimedFile[] = [];
+  for (const filePath of filePaths) {
+    const stats = await safeStat(filePath);
+    if (stats?.isFile()) timed.push({ relativePath: relativeToRoot(rootPath, filePath), mtimeMs: stats.mtimeMs });
+  }
+  return timed;
+}
+
+function newest(files: ReadinessTimedFile[]): ReadinessTimedFile | undefined {
+  return files.reduce<ReadinessTimedFile | undefined>(
+    (best, file) => (best === undefined || file.mtimeMs > best.mtimeMs ? file : best),
+    undefined
+  );
+}
+
+async function inspectRiskSurfaces(rootPath: string, riptidePath: string): Promise<ReadinessRiskSurfaceInspection[]> {
+  const surfaces: ReadinessRiskSurfaceInspection[] = [];
+  for (const found of await inspectNamedArtifacts(rootPath, riptidePath, "risk-surface.json", "risk-surface")) {
+    try {
+      const [bytes, stats] = await Promise.all([readFile(found.path), stat(found.path)]);
+      surfaces.push({ ...found, mtimeMs: stats.mtimeMs, sha256: createHash("sha256").update(bytes).digest("hex") });
+    } catch {
+      // Vanished between the walk and the read: not a surface.
+    }
+  }
+  return surfaces;
+}
+
+async function inspectAssessments(rootPath: string, riptidePath: string): Promise<ReadinessAssessmentInspection[]> {
+  const assessments: ReadinessAssessmentInspection[] = [];
+  for (const found of await inspectNamedArtifacts(rootPath, riptidePath, "assessment.json", "assessment")) {
+    let surfaceSha256: string | undefined;
+    try {
+      const parsed = JSON.parse(await readFile(found.path, "utf8")) as {
+        reproduction?: { hashes?: { surface_sha256?: unknown } };
+      };
+      const value = parsed.reproduction?.hashes?.surface_sha256;
+      if (typeof value === "string") surfaceSha256 = value;
+    } catch {
+      // Unreadable: kept, with no surface it can be matched to.
+    }
+    assessments.push({ ...found, ...(surfaceSha256 ? { surfaceSha256 } : {}) });
+  }
+  return assessments;
+}
 
 /** Every file called `basename` under `.riptide/`, wherever the agent pointed `--out`. */
 async function inspectNamedArtifacts(

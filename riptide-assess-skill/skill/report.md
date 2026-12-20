@@ -123,6 +123,11 @@ Engine cannot run without it; deliver it with the failed check and the missing
 piece named. Every output's `engine_version` must be the Engine running the
 gate (`validate_engine_version_mismatch`).
 
+Before delivering an Assessment, `riptide readiness . --json` must report
+`data.support.current` `L6` with no `sim-crate-stale`, `risk-surface-stale` or
+`assessment-stale` reason: a stale stage means the Assessment describes a sim or
+adapter that has since changed. Rerun the stage `data.nextActions[0]` names.
+
 Deliver an Out-of-Scope Note or a Blocker Report as its composed report,
 verbatim.
 
