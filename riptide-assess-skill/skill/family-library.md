@@ -12,7 +12,7 @@ invariant the code cannot support.
 How each entry maps onto the guided-sim contract:
 
 - **Known personas** → adapter `[personas]`. Each is an actor archetype with an
-  action vocabulary; codegen renders them into `flows.rs`. Seed the ones whose
+  action vocabulary; codegen renders them into `executor.rs` on every generate. Seed the ones whose
   actions the program actually exposes; edit `action_weights` to match.
 - **Floor Invariants** → required in every Assessment of the family, with
   `floor` provenance. `riptide sim generate` wires them into the sim from the

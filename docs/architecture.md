@@ -62,8 +62,11 @@ flowchart TB
    `liquid-staking.toml`, `stablecoin.toml`, `resource-grinder.toml`. The
    adapter is the wiring contract and the input to codegen.
 2. **Guided-sim crate** — the Rust crate `riptide sim generate` scaffolds
-   at `.riptide/sim/`. Generated `types.rs` (typed IDL builders) and
-   `accounts.rs` (address storage) are regenerated code; `flows.rs`,
+   at `.riptide/sim/`. Generated `types.rs` (typed IDL builders),
+   `accounts.rs` (address storage) and `executor.rs` (the persona roster and
+   the executor that turns each persona action into its mapped instruction)
+   are rewritten from the adapter on every generate, so an adapter change
+   always reaches the sim; `flows.rs`,
    `invariants.rs`, `violations.rs`, `types_ext.rs`, and `services/` are
    project-owned.
    This is where protocol behavior lives: dynamic `remaining_accounts`,
@@ -98,7 +101,8 @@ the adapter and its IDL and writes the crate:
     ├── main.rs
     ├── types.rs        — generated typed builders from the adapter IDL
     ├── accounts.rs     — generated address-storage fields
-    ├── flows.rs        — project-owned protocol behavior
+    ├── executor.rs     — generated personas and instruction executor
+    ├── flows.rs        — project-owned tick-0 setup and per-flow behavior
     ├── invariants.rs   — project-owned checks
     ├── violations.rs   — project-owned Firing Check violations
     └── services/       — project-owned local service models

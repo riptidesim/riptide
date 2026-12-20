@@ -37,6 +37,7 @@ use riptide_sim::{riptide_sim, World};
 use riptide_sim::solana_sdk::pubkey::Pubkey;
 
 mod accounts;
+mod executor;
 mod flows;
 mod invariants;
 mod services;

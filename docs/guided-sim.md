@@ -47,6 +47,7 @@ adapter. By default it lands at `.riptide/sim/`:
     ├── main.rs
     ├── types.rs
     ├── accounts.rs
+    ├── executor.rs
     ├── flows.rs
     ├── invariants.rs
     ├── violations.rs

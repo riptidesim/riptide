@@ -116,9 +116,13 @@ This scaffolds `.riptide/sim` with `Riptide.toml`, `src/flows.rs`,
 invariant, see [firing-check.md](./firing-check.md)), generated `types.rs` / `accounts.rs`, a `services/`
 directory and `setup-gaps.json`, which names every tick-0 seam the Engine
 refused to invent. Setup code carries `TODO(setup)` markers where pre-tick-0
-state must exist. Keep `types.rs` / `accounts.rs` regenerated-only; put
+state must exist. `types.rs`, `accounts.rs` and `executor.rs` (the persona
+roster and the executor for every mapped instruction) are rewritten from the
+adapter on every generate: change personas or mappings in the adapter and
+rerun `riptide sim generate`, never by editing them. Put the tick-0 setup,
 authored actions, dynamic account resolution and service models under
-`flows.rs`, `invariants.rs`, `violations.rs` and `services/`.
+`flows.rs`, `invariants.rs`, `violations.rs` and `services/`, which generate
+writes once and then preserves.
 
 ## d. Fill the setup seams
 

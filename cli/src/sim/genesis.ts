@@ -86,6 +86,8 @@ export interface GenesisPlan {
 }
 
 const FLOWS_FILE = "src/flows.rs";
+/** Generated from the adapter on every generate: fixed in the adapter, not here. */
+const EXECUTOR_FILE = "src/executor.rs";
 
 /** Every marker below is a literal string the generated `flows.rs` contains. */
 const GENESIS_MARKER = "pub fn init";
@@ -333,7 +335,7 @@ function classifyInstructionAccount(
         kind: "additional_signer",
         account: account.name,
         reason: `IDL account \`${account.name}\` is a signer seat the persona actor cannot fill: ${why}; register that keypair in tick-0 setup and sign this instruction with it in a hand-authored flow`,
-        file: FLOWS_FILE,
+        file: EXECUTOR_FILE,
         marker: "fn execute"
       }
     };
@@ -391,8 +393,8 @@ function classifyInstructionAccount(
       seam: `accounts.${account.name}`,
       kind: "unresolved_account",
       account: account.name,
-      reason: `IDL account \`${account.name}\` is not declared under \`[accounts]\`, is not the persona signer seat, and is not a well-known program or sysvar`,
-      file: FLOWS_FILE,
+      reason: `IDL account \`${account.name}\` is not declared under \`[accounts]\`, is not the persona signer seat, and is not a well-known program or sysvar; declare it under \`[accounts]\` in the adapter and rerun \`riptide sim generate\``,
+      file: EXECUTOR_FILE,
       marker: `TODO(account): \`${account.name}\``
     }
   };

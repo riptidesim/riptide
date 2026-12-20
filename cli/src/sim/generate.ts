@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { copyFile, cp, mkdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { loadAdapter, type AdapterLoadError } from "../adapter/resolve.js";
@@ -19,7 +19,7 @@ import {
 } from "./setup-gaps.js";
 import { renderBootstrapManifest } from "./render-manifest.js";
 import { renderInvariants, renderViolations, uncheckedInvariants } from "./render-invariants.js";
-import { renderFlows } from "./render-flows.js";
+import { renderExecutor, renderFlows } from "./render-flows.js";
 import {
   renderMain,
   renderOracleService,
@@ -58,6 +58,8 @@ export interface SimGenerateResult {
   floorInvariants: { family: Family; floors: WiredFloorInvariant[] };
   /** Declared or Floor Invariants the generated sim leaves out, and why. */
   uncheckedInvariants: Array<{ invariant: string; reason: string }>;
+  /** Problems that do not stop generation but change what the sim will do. */
+  warnings: string[];
 }
 
 export type SimGenerateErrorCode =
@@ -125,6 +127,7 @@ export async function generateSim(
   // `generateSim` — CLI, orchestrator, skill — sees the same routing copy.
   const writeSummary = options.writeSummary ?? ((text: string) => process.stderr.write(text));
   let setupGaps: SetupGapsReport | undefined;
+  const warnings: string[] = [];
   let setupGapsPath: string | undefined;
 
   await mkdir(servicesDir, { recursive: true });
@@ -159,6 +162,12 @@ export async function generateSim(
     const flowsPath = path.join(srcDir, "flows.rs");
     const flowsAuthored = existsSync(flowsPath) && !forceUserOwned;
     await writeIfFirst(flowsPath, renderFlows(resolved.adapter, idl, genesis), forceUserOwned);
+    await writeFile(path.join(srcDir, "executor.rs"), renderExecutor(resolved.adapter, idl), "utf8");
+    if (flowsAuthored && (await readFile(flowsPath, "utf8")).includes("struct GeneratedExecutor")) {
+      warnings.push(
+        "src/flows.rs predates src/executor.rs and still holds its own persona roster and executor, so adapter changes to personas and instruction mappings do not reach the sim. Move your init into a fresh flows.rs: rename the old one, rerun `riptide sim generate`, and copy init back."
+      );
+    }
     setupGaps = buildSetupGapsReport(genesis, {
       // Relative to the sim crate: a cloned repo still resolves it, and no home path is committed.
       adapterPath: path.relative(outDir, resolved.path).split(path.sep).join("/"),
@@ -197,7 +206,8 @@ export async function generateSim(
     setupGaps,
     setupGapsPath,
     floorInvariants: wireFloorInvariants(resolved.adapter),
-    uncheckedInvariants: uncheckedInvariants(resolved.adapter, idl)
+    uncheckedInvariants: uncheckedInvariants(resolved.adapter, idl),
+    warnings
   };
 }
 

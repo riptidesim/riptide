@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { GenericIdlSchema } from "../src/sim/idl.js";
 import { planInstructionResolution } from "../src/sim/resolve-plan.js";
 import { renderTypes } from "../src/sim/render-types.js";
-import { renderFlows } from "../src/sim/render-flows.js";
+import { renderExecutor, renderFlows } from "../src/sim/render-flows.js";
 import { planGenesis } from "../src/sim/genesis.js";
 import { validateAdapter } from "../src/schemas/adapter.js";
 
@@ -260,8 +260,8 @@ test("the generated executor resolves an instruction's derivable accounts from t
     },
     "amm.toml"
   );
-  const flows = renderFlows(adapter, IDL);
-  const exec = flows.slice(flows.indexOf("fn exec_swap("), flows.indexOf("fn exec_swap(") + 2000);
+  const executor = renderExecutor(adapter, IDL);
+  const exec = executor.slice(executor.indexOf("fn exec_swap("), executor.indexOf("fn exec_swap(") + 2000);
 
   assert.match(exec, /\.resolve\(world, crate::types::SwapFree \{/);
   assert.match(exec, /pool: self\.pool,/);
@@ -272,7 +272,7 @@ test("the generated executor resolves an instruction's derivable accounts from t
   assert.doesNotMatch(exec, /TODO\(account\): `(amm|pool_authority|mint_a|pool_account_a|trader_account_a)`/);
   assert.doesNotMatch(exec, /SwapInstructionAccounts/);
   // No per-agent lookup is left, so the `anyhow!` macro import would be unused.
-  assert.match(flows, /use riptide_sim::anyhow::\{bail, Result\};/);
+  assert.match(executor, /use riptide_sim::anyhow::\{bail, Result\};/);
 });
 
 function swapAdapter() {
@@ -299,8 +299,8 @@ function withSwapAccount(account: Record<string, unknown>) {
 }
 
 test("a second signer seat the IDL ties to nothing is the actor: the generated sim signs it", () => {
-  const flows = renderFlows(swapAdapter(), IDL);
-  const exec = flows.slice(flows.indexOf("fn exec_swap("), flows.indexOf("fn exec_swap(") + 2000);
+  const executor = renderExecutor(swapAdapter(), IDL);
+  const exec = executor.slice(executor.indexOf("fn exec_swap("), executor.indexOf("fn exec_swap(") + 2000);
   assert.match(exec, /payer: \*actor,/);
   assert.doesNotMatch(exec, /TODO\(account\): `payer`/);
   assert.ok(!planGenesis(swapAdapter(), IDL).gaps.some((gap) => gap.kind === "additional_signer"));

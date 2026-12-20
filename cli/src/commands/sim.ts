@@ -239,6 +239,9 @@ export async function runSimGenerate(
     for (const unchecked of result.uncheckedInvariants) {
       stderr(chalk.yellow(`  warning: ${unchecked.reason}\n`));
     }
+    for (const warning of result.warnings) {
+      stderr(chalk.yellow(`  warning: ${warning}\n`));
+    }
     return 0;
   } catch (err) {
     return reportCaughtFailure(
@@ -301,6 +304,7 @@ export interface SimGenerateResultJson {
     invariants: Array<{ id: string; wired: boolean; expr: string }>;
   };
   unchecked_invariants: Array<{ invariant: string; reason: string }>;
+  warnings: string[];
 }
 
 function generateResultJson(result: SimGenerateResult): SimGenerateResultJson {
@@ -316,7 +320,8 @@ function generateResultJson(result: SimGenerateResult): SimGenerateResultJson {
       family: result.floorInvariants.family,
       invariants: result.floorInvariants.floors
     },
-    unchecked_invariants: result.uncheckedInvariants
+    unchecked_invariants: result.uncheckedInvariants,
+    warnings: result.warnings
   };
 }
 
