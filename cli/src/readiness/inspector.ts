@@ -1243,7 +1243,9 @@ async function inspectSimCrates(
     manifests.map(async (manifest) => {
       const dir = path.dirname(manifest.path);
       const generatedAtMs = (await safeStat(path.join(dir, "src", "types.rs")))?.mtimeMs;
-      const adapterPath = await readSetupGapsAdapter(path.join(dir, "setup-gaps.json"));
+      const declaredAdapter = await readSetupGapsAdapter(path.join(dir, "setup-gaps.json"));
+      // Relative to the sim crate; crates generated before that wrote an absolute path.
+      const adapterPath = declaredAdapter ? path.resolve(dir, declaredAdapter) : undefined;
       const sources = [
         ...[manifest.path, path.join(dir, "Cargo.toml")].map((file) => ({ path: file })),
         ...(await findFiles(path.join(dir, "src"), {

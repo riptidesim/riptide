@@ -225,6 +225,9 @@ test("sim generate wires the init seam when tick-0 genesis is derivable", async 
   assert.equal(report.genesis, "derived");
   assert.deepEqual(report.gaps, []);
   assert.equal(report.flows_rs, "generated");
+  // Relative to the sim crate, so a cloned repo still finds it and no home path is committed.
+  assert.equal(report.adapter, path.relative(result.dir, derivableAdapter).split(path.sep).join("/"));
+  assert.ok(!path.isAbsolute(report.adapter));
   assert.equal(result.setupGapsPath, path.join(result.dir, "setup-gaps.json"));
   assert.deepEqual(
     JSON.parse(await readFile(result.setupGapsPath!, "utf8")) as SetupGapsReport,

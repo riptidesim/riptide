@@ -161,3 +161,16 @@ test("an assessment built from a different surface is stale", async () => {
   assert.match(reason!.message, /\.riptide\/assessments\/001\/assessment\.json was built from a risk surface no longer on disk/);
   assert.match(report.nextActions[0]!.action, /riptide assess/);
 });
+
+test("a sim crate names its adapter relative to itself, and readiness still sees an edit to it", async () => {
+  const root = await repoAtStage("assessment");
+  await put(
+    path.join(root, ".riptide", "sim", "setup-gaps.json"),
+    JSON.stringify({ schema_version: "setup-gaps.v1", adapter: "../adapters/pool.toml" }),
+    1
+  );
+  await utimes(path.join(root, ".riptide", "adapters", "pool.toml"), at(5), at(5));
+  const { report } = await inspectAndAnalyzeReadiness(root);
+  assert.equal(report.support.current, "L3");
+  assert.match(report.nextActions[0]!.action, /--adapter \.riptide\/adapters\/pool\.toml/);
+});

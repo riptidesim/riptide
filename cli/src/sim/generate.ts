@@ -159,7 +159,8 @@ export async function generateSim(
     const flowsAuthored = existsSync(flowsPath) && !forceUserOwned;
     await writeIfFirst(flowsPath, renderFlows(resolved.adapter, idl, genesis), forceUserOwned);
     setupGaps = buildSetupGapsReport(genesis, {
-      adapterPath: resolved.path,
+      // Relative to the sim crate: a cloned repo still resolves it, and no home path is committed.
+      adapterPath: path.relative(outDir, resolved.path).split(path.sep).join("/"),
       flowsAuthored
     });
     setupGapsPath = path.join(outDir, SETUP_GAPS_FILENAME);
