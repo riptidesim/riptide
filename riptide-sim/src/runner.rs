@@ -542,6 +542,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             .into_iter()
             .map(|check| check.invariant)
             .collect::<Vec<_>>();
+        let fired_in_flows = baseline.world().iteration_invariant_fires().to_vec();
         baseline.world().clear_invariant_fires();
         // Another invariant may already fail here; only recorded fires count.
         let _ = run_end(&mut baseline);
@@ -551,7 +552,8 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             .enumerate()
             .map(|(index, invariant)| {
                 let quiet = !fire_without_injection.contains(&invariant);
-                self.fire(seed, index, invariant, quiet)
+                let judged_in_flow = fired_in_flows.contains(&invariant);
+                self.fire(seed, index, invariant, quiet, judged_in_flow)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(FiringCheckReport {
@@ -600,6 +602,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         index: usize,
         invariant: String,
         quiet_without_injection: bool,
+        judged_in_flow: bool,
     ) -> Result<FiringCheckOutcome> {
         let mut simulation = self.reach_end(seed)?;
         let check = simulation
@@ -633,6 +636,16 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let end = run_end(&mut simulation);
         if fires(&mut simulation, &invariant) {
             return Ok(outcome(FiringResult::Fired, None));
+        }
+        if judged_in_flow {
+            return Ok(outcome(
+                FiringResult::DidNotFire,
+                Some(
+                    "a flow records this invariant's fire, but the injection lands after the flows: \
+                     record its baseline as a metric in the flow and judge it in the end-of-run check"
+                        .to_owned(),
+                ),
+            ));
         }
         // An end that fails without recording any fire checks its invariants
         // some other way than `run_expression_invariants`.
@@ -2008,6 +2021,53 @@ mod tests {
             .as_deref()
             .unwrap()
             .starts_with("the violation could not be applied: account "));
+    }
+
+    #[derive(Default)]
+    struct FlowJudgedSim {
+        world: World,
+    }
+
+    #[riptide_sim]
+    impl FlowJudgedSim {
+        #[init]
+        fn init(&mut self) {}
+
+        #[flow]
+        fn attack(&mut self) {
+            self.world.record_invariant_fire("attack_unprofitable");
+        }
+
+        #[end]
+        fn end(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        #[violations]
+        fn violations(&mut self) -> Vec<FiringCheck> {
+            vec![FiringCheck::new(
+                "attack_unprofitable",
+                crate::Violation::custom("credit the attacker", |_| Ok(())),
+            )]
+        }
+    }
+
+    #[test]
+    fn firing_check_names_an_invariant_judged_inside_a_flow() {
+        let report = SimulationRunner::<FlowJudgedSim>::new(RunnerConfig::default())
+            .firing_check()
+            .unwrap();
+        let outcome = &report.invariants[0];
+        assert_eq!(outcome.result, FiringResult::DidNotFire);
+        assert!(
+            outcome
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("judge it in the end-of-run check"),
+            "{:?}",
+            outcome.detail
+        );
     }
 
     #[test]
