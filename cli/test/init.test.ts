@@ -23,6 +23,8 @@ import { runInit } from "../src/commands/init.js";
 import { detectPrograms, renderAdapterStub, scaffold } from "../src/init/index.js";
 import { validateAdapter } from "../src/schemas/adapter.js";
 
+const REPO_ROOT = path.resolve(process.cwd(), "..");
+
 async function mkTempRepo(): Promise<string> {
   return mkdtemp(path.join(os.tmpdir(), "riptide-init-test-"));
 }
@@ -600,4 +602,24 @@ test("detectPrograms: an Anchor.toml with no program table falls back to the bui
   const detected = detectPrograms(cwd);
   assert.deepEqual(detected.map((entry) => entry.programName), ["widget-factory"]);
   assert.equal(detected[0]?.source, "artifacts");
+});
+
+test("init: accounts the IDL derives and a signer of any name do not block a mapping", async () => {
+  // A crowdfunding program whose instructions take PDA, associated-token and
+  // has_one accounts, signed by a `contributor` or `maker`.
+  const cwd = await mkTempRepo();
+  await writeAnchor(cwd, '[programs.localnet]\nfundraiser = "Eoiuq1dXvHxh6dLx3wh9gj8kSAUpga11krTrbfF5XYsC"\n');
+  const idl = JSON.parse(await readFile(path.join(REPO_ROOT, "fixtures", "idls", "fundraiser.json"), "utf8"));
+  await writeArtifacts(cwd, [{ soName: "fundraiser", idl }]);
+  assert.equal(await runInit({ force: false, dir: cwd }), 0);
+
+  const body = await readAdapter(cwd, "fundraiser");
+  const adapter = validateAdapterAt(cwd, "fundraiser", body);
+  assert.deepEqual(Object.keys(adapter.instructions).sort(), ["check_contributions", "contribute"]);
+  assert.equal(adapter.instructions.contribute?.amount, "amount");
+  // Only the account `resolve` cannot derive is declared.
+  assert.deepEqual(Object.keys(adapter.accounts), ["fundraiser"]);
+  const unsupported = adapter.lineage!.unsupported_fields.join("\n");
+  assert.match(unsupported, /`initialize` — account slot\(s\) `mint_to_raise`/);
+  assert.match(unsupported, /`refund` — account slot\(s\) `maker`/);
 });

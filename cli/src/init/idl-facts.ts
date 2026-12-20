@@ -11,6 +11,8 @@
 
 import { readFileSync } from "node:fs";
 
+import { derivedAccountsFromRawIdl, type DerivedAccounts } from "../sim/account-coverage.js";
+
 export interface IdlAccountSlot {
   name: string;
   signer: boolean;
@@ -48,6 +50,8 @@ export interface IdlFacts {
   accounts: IdlAccountFacts[];
   /** Struct field layouts by normalized type name, for size resolution. */
   typeFields: Map<string, IdlFieldFacts[]>;
+  /** Per instruction, the accounts the generated `resolve` derives. */
+  derivedAccounts: DerivedAccounts;
 }
 
 /** Anchor's default account discriminator width, used when the IDL omits one. */
@@ -114,7 +118,7 @@ export function collectIdlFacts(parsed: unknown): IdlFacts | undefined {
   }
 
   return accounts.length > 0 || instructions.length > 0
-    ? { instructions, accounts, typeFields }
+    ? { instructions, accounts, typeFields, derivedAccounts: derivedAccountsFromRawIdl(parsed) }
     : undefined;
 }
 

@@ -72,13 +72,14 @@ test("a later signer seat the IDL ties to nothing is the actor too", () => {
   );
 });
 
-test("a later signer seat tied to stored state needs a binding", () => {
+test("a signer seat the actor cannot fill is a setup gap, not a binding to add", () => {
+  // A declared account cannot sign, so no adapter edit satisfies `manager`;
+  // `sim generate` reports it as an additional_signer setup gap instead.
   const findings = accountFindings([
     { name: "depositor", signer: true },
     { name: "manager", signer: true, relations: ["pool"] } as { name: string; signer?: boolean },
   ]);
-  assert.equal(findings.length, 1);
-  assert.match(findings[0]!.message, /`manager`/);
+  assert.deepEqual(findings, []);
 });
 
 test("an account the IDL derives for the generated executor needs no binding", () => {

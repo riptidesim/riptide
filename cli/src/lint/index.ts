@@ -53,9 +53,7 @@ function deriveRepoRootFromAdapterPath(adapterPath: string): string | null {
   return null;
 }
 import type { Adapter, AdapterLineage, AccountOwner } from "../schemas/adapter.js";
-import { GenericIdlSchema } from "../sim/idl.js";
-import { planInstructionResolution } from "../sim/resolve-plan.js";
-import { actorFillsSignerSeat } from "../sim/signer-seats.js";
+import { accountCoveredWithoutBinding, derivedAccountsFromRawIdl } from "../sim/account-coverage.js";
 import { lintSemantics } from "./semantics.js";
 import { lintSemanticsBreadth } from "./semantics_breadth.js";
 
@@ -280,7 +278,7 @@ export async function lintAdapter(input: LintInput): Promise<LintReport> {
     };
   }
 
-  const coverage = lintAdapterAgainstJsonIdl(adapter, adapterName, idl, findings, resolveDerivedAccounts(raw));
+  const coverage = lintAdapterAgainstJsonIdl(adapter, adapterName, idl, findings, derivedAccountsFromRawIdl(JSON.parse(raw)));
 
   return {
     adapterPath,
@@ -291,30 +289,6 @@ export async function lintAdapter(input: LintInput): Promise<LintReport> {
     coverage,
     exitCode: exitCodeFrom(findings),
   };
-}
-
-/**
- * Per IDL instruction, the accounts the generated executor derives through
- * `resolve` (PDA seeds, `has_one` relations, fixed addresses). Empty when the
- * IDL does not parse as the sim reads it.
- */
-function resolveDerivedAccounts(raw: string): Map<string, Set<string>> {
-  const derived = new Map<string, Set<string>>();
-  let idl;
-  try {
-    idl = GenericIdlSchema.parse(JSON.parse(raw));
-  } catch {
-    return derived;
-  }
-  for (const instruction of idl.instructions) {
-    const plan = planInstructionResolution(instruction, idl);
-    if (!plan) continue;
-    derived.set(
-      instruction.name,
-      new Set(instruction.accounts.map((account) => account.name).filter((name) => !plan.free.includes(name)))
-    );
-  }
-  return derived;
 }
 
 export function lintAdapterAgainstJsonIdl(
@@ -366,23 +340,11 @@ export function lintAdapterAgainstJsonIdl(
       }
     }
 
-    // Signer seats the persona actor fills need no binding, whatever the IDL
-    // calls them; the generated sim decides the same way (signer-seats.ts).
-    let firstSignerSeen = false;
-    const actorSeats = new Set<IdlAccountSlot>();
-    for (const account of idlIx.accounts) {
-      if (actorFillsSignerSeat(account, { firstSignerSeen, declaredByAdapter: account.name in adapter.accounts })) {
-        actorSeats.add(account);
-        firstSignerSeen = true;
-      }
-    }
+    // The same coverage rule `riptide init` maps by (account-coverage.ts).
     const derived = resolveDerived.get(idlIx.name) ?? new Set<string>();
     const missingAccounts = uniqueSorted(
       idlIx.accounts
-        .filter(
-          (account) =>
-            !actorSeats.has(account) && !derived.has(account.name) && !idlInstructionAccountIsSatisfied(adapter, account)
-        )
+        .filter((account) => !(account.name in adapter.accounts) && !accountCoveredWithoutBinding(account, derived))
         .map((account) => account.name)
     );
     if (missingAccounts.length > 0) {
@@ -741,64 +703,6 @@ function isValidExternalOwner(owner: AccountOwner | undefined): boolean {
   if (hasProgramSo) return true;
   if (hasPubkey) return isBase58Pubkey32(pubkey);
   return false;
-}
-
-function idlInstructionAccountIsSatisfied(adapter: Adapter, account: IdlAccountSlot): boolean {
-  if (account.optional === true) return true;
-  if (account.name in adapter.accounts) return true;
-  if (account.address !== undefined && account.address.trim().length > 0) return true;
-  if (account.signer === true && isRecognizedGenericSigner(account.name)) return true;
-  return isWellKnownGenericAccountAlias(account.name);
-}
-
-function isRecognizedGenericSigner(value: string): boolean {
-  switch (normalizeIdlName(value)) {
-    case "admin":
-    case "adminauthority":
-    case "agent":
-    case "agentauthority":
-    case "authority":
-    case "managerauthority":
-    case "owner":
-    case "payer":
-    case "tokenauthority":
-    case "trader":
-    case "user":
-    case "userauthority":
-      return true;
-    default:
-      return false;
-  }
-}
-
-function isWellKnownGenericAccountAlias(value: string): boolean {
-  return [
-    "system",
-    "system_program",
-    "spl_token",
-    "token",
-    "token_program",
-    "spl_token_2022",
-    "token_2022",
-    "token_2022_program",
-    "associated_token",
-    "associated_token_program",
-    "ata",
-    "rent",
-    "rent_sysvar",
-    "sysvar_rent",
-    "clock",
-    "clock_sysvar",
-    "sysvar_clock",
-    "instructions_sysvar",
-    "sysvar_instructions",
-    "slot_hashes",
-    "slot_hashes_sysvar",
-    "sysvar_slot_hashes",
-    "stake_history",
-    "stake_history_sysvar",
-    "sysvar_stake_history",
-  ].includes(value);
 }
 
 function suggestAccountStub(accountName: string): string {

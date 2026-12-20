@@ -20,6 +20,7 @@ import {
   type IdlFacts,
   type IdlInstructionFacts
 } from "./idl-facts.js";
+import { accountCoveredWithoutBinding } from "../sim/account-coverage.js";
 import { DEFAULT_ACTOR_PERSONA } from "./personas-catalog.js";
 
 export interface DefaultedAccount {
@@ -55,54 +56,6 @@ export interface DefaultAdapterPlan {
   inferredAssumptions: string[];
   unsupportedFields: string[];
 }
-
-// Instruction account slots the generic runtime already satisfies without
-// an `[accounts]` binding. Mirrors the linter's
-// `isRecognizedGenericSigner` so a defaulted adapter and `riptide lint`
-// agree on what counts as resolved.
-const RECOGNIZED_GENERIC_SIGNERS = new Set([
-  "admin",
-  "adminauthority",
-  "agent",
-  "agentauthority",
-  "authority",
-  "managerauthority",
-  "owner",
-  "payer",
-  "tokenauthority",
-  "trader",
-  "user",
-  "userauthority"
-]);
-
-// Mirrors the linter's `isWellKnownGenericAccountAlias`.
-const WELL_KNOWN_ACCOUNT_ALIASES = new Set([
-  "system",
-  "system_program",
-  "spl_token",
-  "token",
-  "token_program",
-  "spl_token_2022",
-  "token_2022",
-  "token_2022_program",
-  "associated_token",
-  "associated_token_program",
-  "ata",
-  "rent",
-  "rent_sysvar",
-  "sysvar_rent",
-  "clock",
-  "clock_sysvar",
-  "sysvar_clock",
-  "instructions_sysvar",
-  "sysvar_instructions",
-  "slot_hashes",
-  "slot_hashes_sysvar",
-  "sysvar_slot_hashes",
-  "stake_history",
-  "stake_history_sysvar",
-  "sysvar_stake_history"
-]);
 
 // Field names that make an account per-actor rather than global. The
 // signal is a declared `pubkey` field, not the account's name, so a
@@ -153,7 +106,7 @@ export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | undefi
   }
   if (instructions.length > 0) {
     inferredAssumptions.push(
-      "Every mapped instruction resolves all of its IDL account slots against `[accounts]`, a declared address, a recognized signer seat, or a well-known program/sysvar; nothing else was mapped."
+      "Every mapped instruction resolves all of its IDL account slots against `[accounts]`, a declared address, a signer seat, a well-known program/sysvar, or the PDA seeds and `has_one` relations its generated `resolve` derives; nothing else was mapped."
     );
   }
   inferredAssumptions.push(
@@ -187,10 +140,18 @@ function planAccounts(facts: IdlFacts, unsupported: string[]): DefaultedAccount[
   const byNormalizedName = new Map(
     facts.accounts.map((account) => [normalizeIdlName(account.name), account])
   );
+  // A signer slot is a wallet, not a program-owned data account, even when its
+  // name matches an IDL account type (a `contributor` signer beside a
+  // `Contributor` record).
   const slotNames = new Set<string>();
+  const signerSlots = new Set<string>();
   for (const instruction of facts.instructions) {
-    for (const slot of instruction.accounts) slotNames.add(slot.name);
+    for (const slot of instruction.accounts) {
+      slotNames.add(slot.name);
+      if (slot.signer) signerSlots.add(slot.name);
+    }
   }
+  for (const name of signerSlots) slotNames.delete(name);
 
   const planned: DefaultedAccount[] = [];
   const rejected = new Set<string>();
@@ -248,8 +209,9 @@ function planInstructions(
   const mapped: DefaultedInstruction[] = [];
 
   for (const instruction of facts.instructions) {
+    const derived = facts.derivedAccounts.get(instruction.name) ?? new Set<string>();
     const unresolved = instruction.accounts
-      .filter((slot) => !slotIsSatisfied(slot, declared))
+      .filter((slot) => !declared.has(slot.name) && !accountCoveredWithoutBinding(slot, derived))
       .map((slot) => slot.name);
     if (unresolved.length > 0) {
       unsupported.push(
@@ -292,17 +254,6 @@ function amountBinding(instruction: IdlInstructionFacts): string | undefined | "
   if (instruction.args.length > 1) return "unsupported";
   const arg = instruction.args[0]!;
   return isRuntimeAmountType(arg.type) ? arg.name : "unsupported";
-}
-
-function slotIsSatisfied(
-  slot: { name: string; signer: boolean; optional: boolean; address?: string },
-  declared: Map<string, DefaultedAccount>
-): boolean {
-  if (slot.optional) return true;
-  if (declared.has(slot.name)) return true;
-  if (slot.address !== undefined) return true;
-  if (slot.signer && RECOGNIZED_GENERIC_SIGNERS.has(normalizeIdlName(slot.name))) return true;
-  return WELL_KNOWN_ACCOUNT_ALIASES.has(slot.name);
 }
 
 function titleize(name: string): string {
