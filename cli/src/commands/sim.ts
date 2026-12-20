@@ -166,6 +166,7 @@ export function createSimCommand(deps: SimCommandDeps = {}): Command {
       (value: string, previous: string[]) => [...previous, value],
       [] as string[]
     )
+    .option("--flows <n>", "Flow calls in the replayed iteration: the run's --flows (default 1)")
     .option("--json", "Emit the result as a command envelope", false)
     .action(async (simPath: string, options: SimDebugOptions) => {
       process.exitCode = await runSimDebug(simPath, options, deps);
@@ -446,6 +447,8 @@ export interface SimDebugOptions extends JsonOption {
   seed: string;
   /** `name=value` per swept axis: the coordinate the seed ran at. */
   at?: string[];
+  /** Flow calls in the replayed iteration; the run's `--flows`. */
+  flows?: string;
 }
 
 export interface ForkOptions extends JsonOption {
@@ -699,7 +702,7 @@ async function runCargoSim(
   // even when no iteration completed: an errored iteration is a broken sim,
   // not a point on the surface.
   const errored =
-    command === "sim run" && run.code === 0 && !firingCheck ? erroredIterations(run.log, simPath) : [];
+    command === "sim run" && run.code === 0 && !firingCheck ? erroredIterations(run.log, simPath, options.flows) : [];
   const iterationCount = (run.log.match(/^riptide sim iteration=\d+ /gm) ?? []).length;
   const firstErrored = errored[0];
   const noneCompleted = firstErrored !== undefined && errored.length === iterationCount;
@@ -770,7 +773,7 @@ async function runCargoSim(
       {
         code: "sim_run_failed",
         message: `iteration failed at seed ${failingSeed}: ${runnerError(run.log) ?? `sim exited with code ${run.code}`}`,
-        next: `replay the failing seed with \`riptide sim debug ${simPath} --seed ${failingSeed}${atFlags} --json\`, then repair the flow or invariant its log names`
+        next: `replay the failing seed with \`riptide sim debug ${simPath} --seed ${failingSeed}${atFlags}${flowsFlag(options.flows)} --json\`, then repair the flow or invariant its log names`
       },
       run.code,
       data
@@ -987,7 +990,7 @@ interface ErroredIteration {
 }
 
 /** Each iteration the runner reported as errored, with the command that replays it. */
-function erroredIterations(log: string, simPath: string): ErroredIteration[] {
+function erroredIterations(log: string, simPath: string, flows: string | undefined): ErroredIteration[] {
   const failure = /^riptide sim failure iteration=(\d+) seed=([0-9a-fA-F]+)((?: at \S+=\S+)*)\n(?:riptide sim iteration_error (.*)$)?/gm;
   return [...log.matchAll(failure)].map((match) => {
     const coordinate = parseFailureCoordinate(match[3] ?? "");
@@ -997,9 +1000,14 @@ function erroredIterations(log: string, simPath: string): ErroredIteration[] {
       seed: match[2]!,
       coordinate: coordinate.length > 0 ? Object.fromEntries(coordinate) : null,
       error: match[4] ?? null,
-      replay: `riptide sim debug ${simPath} --seed ${match[2]}${at} --json`
+      replay: `riptide sim debug ${simPath} --seed ${match[2]}${at}${flowsFlag(flows)} --json`
     };
   });
+}
+
+/** ` --flows N` for a replay of an iteration that ran more than the default one flow. */
+function flowsFlag(flows: string | undefined): string {
+  return flows !== undefined && Number(flows) > 1 ? ` --flows ${flows}` : "";
 }
 
 /** `[name, value]` pairs from a runner failure line's ` at name=value` suffix. */

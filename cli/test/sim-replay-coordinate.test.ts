@@ -233,3 +233,28 @@ test("sim debug returns each tick's transactions, so a Causal Trace can cite tic
     { phase: "end", tick: null, flow: null, transactions: [{ label: "snapshot", ok: true, error: null }] }
   ]);
 });
+
+test("every replay the Engine prints runs as many flows as the run did", async () => {
+  const errored = await sweepCrate(erroringSweepMain([1]));
+  const run = await drive(errored, (io) => runSimRun(".riptide/sim", { flows: "20", json: true }, io));
+  const [iteration] = run.envelope.data!.errored_iterations as Array<{ replay: string }>;
+  assert.equal(iteration!.replay, "riptide sim debug .riptide/sim --seed ab1 --at donation_multiple=10 --flows 20 --json");
+
+  const failing = await sweepCrate(SWEEP_FAILING_MAIN);
+  const failed = await drive(failing, (io) => runSimRun(".riptide/sim", { flows: "20", json: true }, io));
+  assert.match(failed.envelope.error!.next, /--seed ab13 --at donation_multiple=10 --flows 20 --json/);
+
+  const single = await drive(errored, (io) => runSimRun(".riptide/sim", { flows: "1", json: true }, io));
+  const [one] = single.envelope.data!.errored_iterations as Array<{ replay: string }>;
+  assert.doesNotMatch(one!.replay, /--flows/);
+});
+
+test("sim debug --flows replays that many flows of the iteration", async () => {
+  const cwd = await sweepCrate(ECHO_ARGS_MAIN);
+  const { envelope } = await drive(cwd, (io) =>
+    runSimDebug(".riptide/sim", { seed: "ab", at: ["donation_multiple=10"], flows: "20", json: true }, io)
+  );
+  assert.equal(envelope.ok, true, JSON.stringify(envelope.error));
+  const echoed = (envelope.data!.log as string[]).find((line) => line.startsWith("runner-args "));
+  assert.match(echoed!, /--flows 20/);
+});

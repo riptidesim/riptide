@@ -186,6 +186,8 @@ interface GuidedSimRunDocument {
   status: string;
   base_seed: string;
   retained_failing_seed: string | null;
+  /** Absent in run documents written before the runner recorded it. */
+  flows_per_iteration?: number;
   iterations: GuidedSimIteration[];
 }
 
@@ -573,6 +575,9 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     warnings: [],
     claim_boundary: CARTOGRAPHY_CLAIM_BOUNDARY,
     guided_sim_flows: exercisedFlows(input.runDoc),
+    ...(input.runDoc.flows_per_iteration !== undefined
+      ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
+      : {}),
     execution_honesty: input.executionHonesty
   };
 }

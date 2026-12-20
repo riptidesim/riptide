@@ -53,12 +53,23 @@ export function pinnedEngineCommand(engineVersion: string, args: string): string
 export function breachReplayCommand(
   engineVersion: string,
   seed: string,
-  coordinate: Record<string, number> = {}
+  coordinate: Record<string, number> = {},
+  flowsPerIteration?: number
 ): string {
+  return pinnedEngineCommand(engineVersion, debugArgs(seed, coordinate, flowsPerIteration));
+}
+
+/**
+ * `sim debug` replaying one iteration: its seed, its sweep coordinate, and its
+ * flow count when above the runner's default of one, so the replay runs every
+ * flow the iteration ran.
+ */
+export function debugArgs(seed: string, coordinate: Record<string, number> = {}, flowsPerIteration?: number): string {
   const at = Object.entries(coordinate)
     .map(([axis, value]) => ` --at ${axis}=${value}`)
     .join("");
-  return pinnedEngineCommand(engineVersion, `sim debug .riptide/sim --seed ${seed}${at}`);
+  const flows = flowsPerIteration !== undefined && flowsPerIteration > 1 ? ` --flows ${flowsPerIteration}` : "";
+  return `sim debug .riptide/sim --seed ${seed}${at}${flows}`;
 }
 
 /** A Causal Trace cites ticks as `T<n>` (`**T4**`, `T3–T7`). */
@@ -186,7 +197,7 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
 
   const model = await checkEngineOutput(at, problems);
   const digest = model?.assessment_digest ?? null;
-  const context = await checkContext(at, problems);
+  const context = await checkContext(at, problems, model?.reproduction.flows_per_iteration);
   if (context !== null) {
     checkEngineVersion(context.engine_version, ASSESSMENT_CONTEXT_FILE, at, problems);
     if (model !== null) {
@@ -323,7 +334,8 @@ function checkRerunCommands(
 
 export async function checkContext(
   { dir, label, rerun }: CheckTarget,
-  problems: CommandError[]
+  problems: CommandError[],
+  flowsPerIteration?: number
 ): Promise<AssessmentContext | null> {
   const raw = await readOptional(path.join(dir, ASSESSMENT_CONTEXT_FILE));
   if (raw === null) {
@@ -358,7 +370,7 @@ export async function checkContext(
   const { instructions, actors } = context.coverage;
   checkGapsCover(instructions.not_exercised, actors.not_exercised, context.gaps, rerun, problems);
   checkInvariants(context, rerun, problems);
-  checkBreaches(context, rerun, problems);
+  checkBreaches(context, rerun, problems, flowsPerIteration);
   return context;
 }
 
@@ -453,7 +465,12 @@ function checkBreachCoordinates(
   }
 }
 
-function checkBreaches(context: AssessmentContext, rerun: string, problems: CommandError[]): void {
+function checkBreaches(
+  context: AssessmentContext,
+  rerun: string,
+  problems: CommandError[],
+  flowsPerIteration?: number
+): void {
   const { invariants, breaches, engine_version } = context;
   const breached = new Set(breaches.map((breach) => breach.invariant_id));
   for (const inv of invariants) {
@@ -484,7 +501,7 @@ function checkBreaches(context: AssessmentContext, rerun: string, problems: Comm
       });
     }
 
-    const replay = breachReplayCommand(engine_version, breach.seed, breach.coordinate);
+    const replay = breachReplayCommand(engine_version, breach.seed, breach.coordinate, flowsPerIteration);
     if (!breach.replay_command?.trim()) {
       problems.push({
         code: "validate_breach_replay_missing",
@@ -499,10 +516,7 @@ function checkBreaches(context: AssessmentContext, rerun: string, problems: Comm
       });
     }
 
-    const at = Object.entries(breach.coordinate ?? {})
-      .map(([axis, value]) => ` --at ${axis}=${value}`)
-      .join("");
-    const debug = `riptide sim debug .riptide/sim --seed ${breach.seed}${at} --json`;
+    const debug = `riptide ${debugArgs(breach.seed, breach.coordinate, flowsPerIteration)} --json`;
     if (!breach.causal_trace?.trim()) {
       problems.push({
         code: "validate_breach_causal_trace_missing",
@@ -574,7 +588,9 @@ async function checkReport(
     }
   }
 
-  if (context !== null && context.breaches.length > 0) checkBreachesSection(raw, context, rerun, problems);
+  if (context !== null && context.breaches.length > 0) {
+    checkBreachesSection(raw, context, rerun, problems, model?.reproduction.flows_per_iteration);
+  }
 
   const listed = sectionBody(raw, "Invariants");
   for (const inv of context?.invariants ?? []) {
@@ -593,7 +609,8 @@ function checkBreachesSection(
   markdown: string,
   context: AssessmentContext,
   rerun: string,
-  problems: CommandError[]
+  problems: CommandError[],
+  flowsPerIteration?: number
 ): void {
   const headings = reportHeadings(markdown);
   const at = headings.indexOf("Breaches");
@@ -614,7 +631,7 @@ function checkBreachesSection(
   }
   const listed = sectionBody(markdown, "Breaches");
   for (const breach of context.breaches) {
-    const replay = breachReplayCommand(context.engine_version, breach.seed, breach.coordinate);
+    const replay = breachReplayCommand(context.engine_version, breach.seed, breach.coordinate, flowsPerIteration);
     if (!listed.includes(replay)) {
       problems.push({
         code: "validate_report_breach_unlisted",

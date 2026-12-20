@@ -20,12 +20,15 @@ Assessment Context and, verbatim, under `## Breaches` in `assessment.md`
 - The replay log for the Breach's seed:
 
   ```bash
-  riptide sim debug .riptide/sim --seed <hex> [--at <axis>=<value> ...] --json
+  riptide sim debug .riptide/sim --seed <hex> [--at <axis>=<value> ...] [--flows <n>] --json
   ```
 
   In a sweep, pass one `--at` per swept axis with the iteration's
   `parameters`; `sim debug` refuses a swept sim without them
-  (`sim_debug_coordinate_required`). `data.status` is `breached` when the
+  (`sim_debug_coordinate_required`). Pass the run's `--flows` too (the
+  `flows_per_iteration` in `guided-sim-run.json`) when it is above 1: without
+  it the replay stops after the first flow, before most Breaches happen. The
+  replay commands `sim run` prints already carry it. `data.status` is `breached` when the
   replay fired an invariant, and `data.invariant_fires` and `data.metrics`
   hold what it recorded: confirm the Breach's invariant is among the fires
   before tracing it. `data.ticks` groups the transactions by the tick they ran
@@ -42,7 +45,7 @@ Assessment Context and, verbatim, under `## Breaches` in `assessment.md`
   `engine_version`:
 
   ```bash
-  npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex> [--at <axis>=<value> ...]
+  npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex> [--at <axis>=<value> ...] [--flows <n>]
   ```
 - The run's `guided-sim-run.json` (flow table, labelled transaction outcomes,
   retained failing seed, failure reason) and the review output for the run.

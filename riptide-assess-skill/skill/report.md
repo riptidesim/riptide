@@ -263,8 +263,11 @@ shape is versioned by `schema_version`; every string is non-empty:
 - `replay_command` is exactly
   `npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>`
   followed by ` --at <axis>=<value>` for each `coordinate` entry in the order
-  written, with this file's `engine_version`, so the replay runs the pinned
-  Engine rather than whatever is installed.
+  written and, when the run's `flows_per_iteration` is above 1,
+  ` --flows <flows_per_iteration>`, with this file's `engine_version`, so the
+  replay runs the pinned Engine, at the iteration's coordinate, for as many
+  flows as the iteration ran. `riptide validate` names the exact command when
+  it differs.
 - `causal_trace` is the Causal Trace, written from the replay log and citing
   ticks as `**T<n>**` and the transactions of exercised instructions (see
   [causal-trace.md](./causal-trace.md)).

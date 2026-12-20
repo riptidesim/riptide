@@ -59,6 +59,11 @@ export interface CampaignSummaryJson {
    */
   guided_sim_flows?: string[];
   /**
+   * Additive, optional: flow calls per guided-sim iteration, so a Breach's
+   * replay runs the same number of flows as the iteration it replays.
+   */
+  guided_sim_flows_per_iteration?: number;
+  /**
    * Additive, optional: the execution-honesty gate report for a guided-sim
    * sweep (positive control / lifecycle-executed / determinism). Set only by the
    * guided-sim → cartography producer; absent for real `riptide campaign run`

@@ -89,7 +89,7 @@ function problemOf(envelope: Envelope, code: string): { code: string; message: s
 }
 
 /** A Workspace with surfaced guided-sim evidence and Engine Output rendered into `.riptide/assessment`. */
-async function renderedWorkspace(input: object = PINNED_INPUT): Promise<string> {
+async function renderedWorkspace(input: object = PINNED_INPUT, run: object = {}): Promise<string> {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "riptide-validate-"));
   const simDir = path.join(cwd, ".riptide", "sim");
   const runDir = path.join(simDir, "artifacts", "smoke");
@@ -136,7 +136,8 @@ async function renderedWorkspace(input: object = PINNED_INPUT): Promise<string> 
       status: "passed",
       base_seed: "52".repeat(32),
       retained_failing_seed: null,
-      iterations
+      iterations,
+      ...run
     }),
     "utf8"
   );
@@ -155,8 +156,8 @@ async function renderedWorkspace(input: object = PINNED_INPUT): Promise<string> 
 }
 
 /** A complete Assessment: Engine Output, the example Assessment Context, and the composed report. */
-async function validWorkspace(input?: object): Promise<string> {
-  const cwd = await renderedWorkspace(input);
+async function validWorkspace(input?: object, run?: object): Promise<string> {
+  const cwd = await renderedWorkspace(input, run);
   await writeFile(assessmentFile(cwd, "assessment-context.json"), await readFile(EXAMPLE_CONTEXT, "utf8"));
   await writeFile(assessmentFile(cwd, "assessment.md"), await composeReport(cwd));
   return cwd;
@@ -169,7 +170,8 @@ function assessmentFile(cwd: string, name: string): string {
 /** Compose assessment.md the way the Skill's Report stage does: Context sections, then the Engine's render. */
 async function composeReport(
   cwd: string,
-  sections = ["Scope Declaration", "Coverage", "Gaps", "Invariants", "Breaches", "Engine Output"]
+  sections = ["Scope Declaration", "Coverage", "Gaps", "Invariants", "Breaches", "Engine Output"],
+  replay = EXAMPLE_REPLAY
 ): Promise<string> {
   const engineMarkdown = await readFile(assessmentFile(cwd, "assessment.md"), "utf8");
   const { assessment_digest } = JSON.parse(
@@ -183,7 +185,7 @@ async function composeReport(
       "- debt_below_collateral (floor): fired, held\n" +
       "- debt_below_max_borrow (floor): did-not-fire, Gap\n" +
       "- utilization_bound (agent-authored): fired, breached",
-    Breaches: `### utilization_bound\n\nReplay: \`${EXAMPLE_REPLAY}\`\n\n**T4** the first \`borrow\` pushes utilization past the bound.`,
+    Breaches: `### utilization_bound\n\nReplay: \`${replay}\`\n\n**T4** the first \`borrow\` pushes utilization past the bound.`,
     "Engine Output": `Assessment digest: \`${assessment_digest}\`\n\n${engineMarkdown}`
   };
   return sections.map((section) => `## ${section}\n\n${bodies[section]}\n`).join("\n");
@@ -536,6 +538,22 @@ test("validate --json: the replay command pins the Breach's coordinate", async (
   await editContext(cwd, (context) => (context.breaches[0].coordinate.collateral_price_drop_bps = 0));
   const { next } = problemOf(await assertRejected(cwd, "validate_breach_replay_unpinned"), "validate_breach_replay_unpinned");
   assert.ok(next.includes("--at collateral_price_drop_bps=0"), next);
+});
+
+test("validate --json: the replay command runs as many flows as the run did", async () => {
+  const cwd = await validWorkspace(undefined, { flows_per_iteration: 20 });
+  const { next } = problemOf(await assertRejected(cwd, "validate_breach_replay_unpinned"), "validate_breach_replay_unpinned");
+  assert.ok(next.includes(`${EXAMPLE_REPLAY} --flows 20`), next);
+
+  const replayed = await renderedWorkspace(PINNED_INPUT, { flows_per_iteration: 20 });
+  const report = await composeReport(replayed, undefined, `${EXAMPLE_REPLAY} --flows 20`);
+  await writeFile(assessmentFile(replayed, "assessment-context.json"), await readFile(EXAMPLE_CONTEXT, "utf8"));
+  await editContext(replayed, (context) => (context.breaches[0].replay_command = `${EXAMPLE_REPLAY} --flows 20`));
+  await writeFile(assessmentFile(replayed, "assessment.md"), report);
+  const passed = await validate(replayed);
+  assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
+
+  assert.equal((await validate(await validWorkspace(undefined, { flows_per_iteration: 1 }))).exitCode, 0);
 });
 
 test("validate --json: a breached invariant needs a Breach, and a Breach needs a breached invariant", async () => {

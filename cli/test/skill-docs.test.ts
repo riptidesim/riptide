@@ -509,7 +509,9 @@ test("the Report stage records every Breach with its pinned replay command and a
     cursor = index;
   }
 
-  assert.match(trace, /riptide sim debug \.riptide\/sim --seed <hex> \[--at <axis>=<value> \.\.\.\] --json/);
+  assert.match(trace, /riptide sim debug \.riptide\/sim --seed <hex> \[--at <axis>=<value> \.\.\.\] \[--flows <n>\] --json/);
+  assert.match(trace, /flows_per_iteration/, "causal-trace.md does not say a replay runs the run's flow count");
+  assert.match(report, /--flows <flows_per_iteration>/, "report.md does not put the flow count in replay_command");
   assert.match(trace, /sim_debug_coordinate_required/, "causal-trace.md does not say a sweep replay needs its coordinate");
   assert.match(trace, /`\*\*T<n>\*\*`/);
   assert.doesNotMatch(trace, /not synthesized/, "the gate rejects a Breach without a Causal Trace");

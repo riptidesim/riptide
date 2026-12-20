@@ -542,6 +542,8 @@ export interface AssessmentReproduction {
   commands: string[];
   artifacts: AssessmentArtifactRef[];
   hashes: AssessmentReproductionHashes;
+  /** Flow calls per guided-sim iteration; every Breach replay runs this many. */
+  flows_per_iteration?: number;
 }
 
 export interface AssessmentArtifactRef {
@@ -1238,7 +1240,8 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
     campaign,
     surface,
     surfaceSha256,
-    inputs.reproductionCommands
+    inputs.reproductionCommands,
+    summary.guided_sim_flows_per_iteration
   );
 
   // NOTE: this literal must NOT gain a `shape` or `correctness` key — the
@@ -2599,10 +2602,12 @@ function resolveReproduction(
   campaign: AssessmentCampaignReference,
   surface: RiskSurfaceDocument,
   surfaceSha256: string,
-  commandOverride: string[] | undefined
+  commandOverride: string[] | undefined,
+  flowsPerIteration: number | undefined
 ): AssessmentReproduction {
   const commands = commandOverride ?? [`riptide assess ${shellQuote(campaignRootLabel)}`];
   return {
+    ...(flowsPerIteration !== undefined ? { flows_per_iteration: flowsPerIteration } : {}),
     campaign_root: campaignRootLabel,
     commands,
     artifacts: [
