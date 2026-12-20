@@ -780,16 +780,23 @@ function renderSharedAccountBlock(step: GenesisAccountStep): string {
   return `    // [accounts.${step.name}] kind = "${step.kind}", space = ${step.space}
     let genesis_${step.ident} = ${renderAddressExpr(step, false)};
     sim.accounts.${step.ident}.insert(${rustStr(step.name)}, genesis_${step.ident});
-    genesis_allocate(&mut sim.world, genesis_${step.ident}, ${renderOwnerExpr(step)}, ${step.space}usize)?;
-`;
+${renderAllocate(step, "    ")}`;
+}
+
+/**
+ * Allocates the account at its declared space. A zero-space account (a PDA
+ * signer such as a pool authority) holds no data, so only its address exists.
+ */
+function renderAllocate(step: GenesisAccountStep, indent: string): string {
+  if (step.space === 0) return `${indent}// space = 0: an address only (a signer PDA), nothing to allocate\n`;
+  return `${indent}genesis_allocate(&mut sim.world, genesis_${step.ident}, ${renderOwnerExpr(step)}, ${step.space}usize)?;\n`;
 }
 
 function renderAgentAccountBlock(step: GenesisAccountStep): string {
   return `        // [accounts.${step.name}] kind = "${step.kind}", space = ${step.space}
         let genesis_${step.ident} = ${renderAddressExpr(step, true)};
         sim.accounts.${step.ident}.insert_agent(idx, genesis_${step.ident});
-        genesis_allocate(&mut sim.world, genesis_${step.ident}, ${renderOwnerExpr(step)}, ${step.space}usize)?;
-`;
+${renderAllocate(step, "        ")}`;
 }
 
 /**

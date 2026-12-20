@@ -1745,7 +1745,7 @@ function validateGeneric(adapter: Adapter, path: string): void {
   requireNonEmptyBlock(path, "[observations]", adapter.observations, "generic adapters must declare at least one observation");
   requireNonEmptyBlock(path, "[personas]", adapter.personas, "generic adapters must declare at least one persona");
   for (const [accountName, account] of Object.entries(adapter.accounts)) {
-    if (typeof account.space !== "number" || !Number.isInteger(account.space) || account.space <= 0) {
+    if (typeof account.space !== "number" || !Number.isInteger(account.space) || account.space < 0) {
       throw new Error(
         `${path}: \`[accounts].${accountName}.space\`: account space could not be resolved; set \`space = <bytes>\` or \`space = "auto"\` with a readable \`idl_path\``
       );

@@ -1137,3 +1137,9 @@ test("a multi-problem message names the adapter path once", () => {
     (error: Error) => error.message.split("two.toml").length === 2
   );
 });
+
+test("validateAdapter accepts space = 0 for an account that holds no data, such as a PDA signer", () => {
+  const adapter = minimalDecoderAdapter("spl_token_account") as Record<string, any>;
+  adapter.accounts.pool_authority = { kind: "shared", space: 0 };
+  assert.equal(validateAdapter(adapter, "zero.toml").accounts.pool_authority!.space, 0);
+});

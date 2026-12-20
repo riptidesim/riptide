@@ -68,6 +68,9 @@ crate.
 - Do not omit setup-heavy accounts just because generated setup fills their
   bytes later. Declare bindings for accounts like `price_update_v2`,
   `receipt_mint`, reserve vault/token accounts and per-agent token accounts.
+- An account that holds no data, such as a PDA that only signs (a pool
+  authority), declares `space = 0`: genesis records its address and
+  allocates nothing. Never pad it with a placeholder size.
 - `[[scheduled_actions]].accounts` must name declared `[accounts.*]` entries.
 - Top-level `[[invariants]]` may reference only keys declared in
   `[observations]`. Remove snapshot metrics such as `active_agents`,

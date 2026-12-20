@@ -727,3 +727,22 @@ test("a program-derived account's resolve route is the IDL instruction deriving 
   assert.deepEqual(route?.free, ["admin"]);
   assert.equal(resolveRouteFor("pool", idl), undefined);
 });
+
+test("genesis records a zero-space account's address without allocating it", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-genesis-zero-space-"));
+  const fixtureDir = path.dirname(derivableAdapter);
+  const adapter = (await readFile(derivableAdapter, "utf8"))
+    .replace(/(\[accounts\.treasury\][^[]*?)space = 16/, "$1space = 0")
+    .replace(/program_so = "([^"]+)"/, (_, rel: string) => `program_so = ${JSON.stringify(path.join(fixtureDir, rel))}`)
+    .replace(/idl_path = "([^"]+)"/, (_, rel: string) => `idl_path = ${JSON.stringify(path.join(fixtureDir, rel))}`);
+  assert.match(adapter, /space = 0/);
+  const adapterPath = path.join(root, "zero-space.toml");
+  await writeFile(adapterPath, adapter, "utf8");
+
+  const result = await generateQuiet(root, adapterPath);
+  const flowsRs = await readFile(path.join(result.dir, "src", "flows.rs"), "utf8");
+  assert.equal(result.setupGaps!.genesis, "derived");
+  assert.match(flowsRs, /sim\.accounts\.treasury\.insert\("treasury", genesis_treasury\)/);
+  assert.doesNotMatch(flowsRs, /genesis_allocate\(&mut sim\.world, genesis_treasury/);
+  assert.match(flowsRs, /genesis_allocate\(&mut sim\.world, genesis_ledger, program_id, 40usize\)\?/);
+});
