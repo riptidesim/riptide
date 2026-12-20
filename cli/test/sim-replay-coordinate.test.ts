@@ -115,6 +115,63 @@ test("sim debug reports the replayed iteration's parameters, metrics and invaria
   assert.deepEqual(envelope.data!.invariant_fires, ["victim_rounding_loss_below_10_bps"]);
 });
 
+/** A sweep whose iterations error (not invariant fires): the runner keeps going and exits 0. */
+function erroringSweepMain(failing: number[]): string {
+  const body = [0, 1].flatMap((iteration) => {
+    const seed = `ab${iteration}`;
+    const value = iteration === 0 ? 0 : 10;
+    const lines = [`    eprintln!("riptide sim iteration=${iteration} seed=${seed}");`];
+    if (failing.includes(iteration)) {
+      lines.push(
+        `    eprintln!("riptide sim failure iteration=${iteration} seed=${seed} at donation_multiple=${value}");`,
+        `    eprintln!("riptide sim iteration_error init failed: airdrop exceeds admin balance");`
+      );
+    }
+    return lines;
+  });
+  return ["fn main() {", ...body, "}", ""].join("\n");
+}
+
+test("sim run on a sweep where no iteration completed is a failure naming the first error", async () => {
+  const cwd = await sweepCrate(erroringSweepMain([0, 1]));
+  const { exitCode, envelope } = await drive(cwd, (io) => runSimRun(".riptide/sim", { json: true }, io));
+  assert.equal(envelope.ok, false);
+  assert.equal(exitCode, 1);
+  assert.equal(envelope.error?.code, "sim_run_no_iteration_completed");
+  assert.match(envelope.error!.message, /all 2 iterations errored.*airdrop exceeds admin balance/);
+  assert.match(envelope.error!.next, /riptide sim debug \.riptide\/sim --seed ab0 --at donation_multiple=0 --json/);
+});
+
+test("sim run without --json exits 1 when no sweep iteration completed, and shows the replay", async () => {
+  const cwd = await sweepCrate(erroringSweepMain([0, 1]));
+  let stderr = "";
+  const exitCode = await runSimRun(".riptide/sim", {}, {
+    cwd,
+    stdoutWrite: () => {},
+    stderrWrite: (chunk) => {
+      stderr += chunk;
+    }
+  });
+  assert.equal(exitCode, 1);
+  assert.match(stderr, /all 2 iterations errored/);
+  assert.match(stderr, /replay: riptide sim debug \.riptide\/sim --seed ab0 --at donation_multiple=0 --json/);
+});
+
+test("sim run on a sweep lists the iterations that errored", async () => {
+  const cwd = await sweepCrate(erroringSweepMain([1]));
+  const { envelope } = await drive(cwd, (io) => runSimRun(".riptide/sim", { json: true }, io));
+  assert.equal(envelope.ok, true, JSON.stringify(envelope.error));
+  assert.deepEqual(envelope.data!.errored_iterations, [
+    {
+      iteration: 1,
+      seed: "ab1",
+      coordinate: { donation_multiple: 10 },
+      error: "init failed: airdrop exceeds admin balance",
+      replay: "riptide sim debug .riptide/sim --seed ab1 --at donation_multiple=10 --json"
+    }
+  ]);
+});
+
 test("sim debug --at rejects an axis the sweep does not declare", async () => {
   const cwd = await sweepCrate(ECHO_ARGS_MAIN);
   const { envelope } = await drive(cwd, (io) =>

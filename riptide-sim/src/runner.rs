@@ -245,6 +245,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                     iteration,
                     seed_to_hex(&seed)
                 );
+                eprintln!("riptide sim iteration_error {}", error.replace('\n', " "));
                 if artifact.retained_failing_seed.is_none() {
                     artifact.retained_failing_seed = Some(seed_to_hex(&seed));
                 }

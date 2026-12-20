@@ -643,7 +643,8 @@ async function runCargoSim(
     await writeGuidedSimRerunScript(simPath, options, io.cwd);
   }
 
-  const cargo = (cargoArgs: string[]) => spawnCargo(cargoArgs, cwd, io, json);
+  const cargo = (cargoArgs: string[], human: "show" | "show-and-record" = "show") =>
+    spawnCargo(cargoArgs, cwd, io, json ? "capture" : human);
   let build: CargoOutcome;
   let run: CargoOutcome;
   try {
@@ -660,7 +661,7 @@ async function runCargoSim(
         { crate: cwd, diagnostics: headLines(build.log, DIAGNOSTIC_LINES) }
       );
     }
-    run = await cargo(args);
+    run = await cargo(args, "show-and-record");
   } catch (err) {
     const message = `failed to start cargo: ${errMessage(err)}`;
     if (json) {
@@ -684,7 +685,24 @@ async function runCargoSim(
   const gateWarnings =
     run.code === 0 && sweep && outDir ? await failedRunGates(cwd, outDir, sweep.name) : [];
 
+  // A sweep keeps going past an iteration that errors, so the runner exits 0
+  // even when no iteration completed: an errored iteration is a broken sim,
+  // not a point on the surface.
+  const errored =
+    command === "sim run" && run.code === 0 && !firingCheck ? erroredIterations(run.log, simPath) : [];
+  const iterationCount = (run.log.match(/^riptide sim iteration=\d+ /gm) ?? []).length;
+  const firstErrored = errored[0];
+  const noneCompleted = firstErrored !== undefined && errored.length === iterationCount;
+
   if (!json) {
+    if (firstErrored) {
+      const headline = noneCompleted
+        ? chalk.red(`riptide sim: all ${iterationCount} iterations errored, so the run has no evidence\n`)
+        : chalk.yellow(`  warning: ${errored.length} of ${iterationCount} iterations errored\n`);
+      stderr(headline);
+      stderr(dim(`  first: ${firstErrored.error ?? "the runner gave no message"}\n  replay: ${firstErrored.replay}\n`));
+      if (noneCompleted) return 1;
+    }
     if (gateWarnings.length > 0) {
       stderr(
         chalk.yellow(
@@ -748,11 +766,23 @@ async function runCargoSim(
     );
   }
 
+  if (noneCompleted) {
+    return fail(
+      {
+        code: "sim_run_no_iteration_completed",
+        message: `all ${iterationCount} iterations errored, so the run has no evidence; the first: ${firstErrored.error ?? "the runner gave no message"}`,
+        next: `replay it with \`${firstErrored.replay}\`, repair the init or flow its log names, then rerun \`riptide sim run ${simPath} --json\``
+      },
+      1,
+      { crate: cwd, out: outDir, errored_iterations: errored }
+    );
+  }
   stdout(
     renderEnvelope(
       successEnvelope("sim run", {
         crate: cwd,
         out: outDir,
+        errored_iterations: errored,
         sweep: sweep
           ? { axes: sweepAxes(sweep), seeds_per_value: sweep.seedsPerValue }
           : null,
@@ -898,6 +928,30 @@ function replaySignals(log: string): {
   };
 }
 
+interface ErroredIteration {
+  iteration: number;
+  seed: string;
+  coordinate: Record<string, number> | null;
+  error: string | null;
+  replay: string;
+}
+
+/** Each iteration the runner reported as errored, with the command that replays it. */
+function erroredIterations(log: string, simPath: string): ErroredIteration[] {
+  const failure = /^riptide sim failure iteration=(\d+) seed=([0-9a-fA-F]+)((?: at \S+=\S+)*)\n(?:riptide sim iteration_error (.*)$)?/gm;
+  return [...log.matchAll(failure)].map((match) => {
+    const coordinate = parseFailureCoordinate(match[3] ?? "");
+    const at = coordinate.map(([name, value]) => ` --at ${name}=${value}`).join("");
+    return {
+      iteration: Number(match[1]),
+      seed: match[2]!,
+      coordinate: coordinate.length > 0 ? Object.fromEntries(coordinate) : null,
+      error: match[4] ?? null,
+      replay: `riptide sim debug ${simPath} --seed ${match[2]}${at} --json`
+    };
+  });
+}
+
 /** `[name, value]` pairs from a runner failure line's ` at name=value` suffix. */
 function parseFailureCoordinate(suffix: string): Array<[string, number]> {
   return [...suffix.matchAll(/ at (\S+?)=(\S+)/g)].map((match) => [match[1]!, Number(match[2])]);
@@ -907,20 +961,29 @@ function spawnCargo(
   args: string[],
   cwd: string,
   io: ResolvedCommandIO,
-  capture: boolean
+  output: "capture" | "show" | "show-and-record"
 ): Promise<CargoOutcome> {
   return new Promise((resolve, reject) => {
     let log = "";
     const record = (chunk: string) => {
       log += chunk;
     };
+    const handle = (show: (chunk: string) => void) =>
+      output === "capture"
+        ? record
+        : output === "show"
+          ? show
+          : (chunk: string) => {
+              record(chunk);
+              show(chunk);
+            };
     const child = spawn("cargo", args, {
       cwd,
-      stdio: capture || io.injected ? ["ignore", "pipe", "pipe"] : "inherit",
+      stdio: output === "show" && !io.injected ? "inherit" : ["ignore", "pipe", "pipe"],
       env: { ...process.env }
     });
-    child.stdout?.setEncoding("utf8").on("data", capture ? record : io.stdout);
-    child.stderr?.setEncoding("utf8").on("data", capture ? record : io.stderr);
+    child.stdout?.setEncoding("utf8").on("data", handle(io.stdout));
+    child.stderr?.setEncoding("utf8").on("data", handle(io.stderr));
     child.once("error", reject);
     child.once("close", (closeCode) => resolve({ code: closeCode ?? 1, log }));
   });
