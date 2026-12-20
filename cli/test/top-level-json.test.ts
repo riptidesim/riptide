@@ -325,6 +325,21 @@ test("review --json: every known failure path carries a stable code and a next a
   await writeFile(path.join(campaign, "campaign-summary.json"), "{}", "utf8");
   await writeFile(path.join(campaign, "retention-manifest.json"), JSON.stringify({ entries: [] }), "utf8");
   assertFailure(await review(cwd, "campaign"), "review", "review_no_retained_cases", 2);
+
+  // A surfaced guided-sim sweep retains no cases by design: its review passes
+  // and names where the Breaches are.
+  const surfaced = path.join(cwd, "surfaced");
+  await mkdir(surfaced);
+  await writeFile(
+    path.join(surfaced, "campaign-summary.json"),
+    JSON.stringify({ campaign: { adapter: "guided-sim" }, execution_honesty: { status: "pass" } }),
+    "utf8"
+  );
+  await writeFile(path.join(surfaced, "retention-manifest.json"), JSON.stringify({ entries: [] }), "utf8");
+  const data = assertSuccess(await review(cwd, "surfaced"), "review");
+  assert.deepEqual(data.retained_cases, []);
+  assert.deepEqual(data.execution_honesty, { status: "pass" });
+  assert.match(String(data.next), /invariant_fires.*sim debug .*--flows <flows_per_iteration>/);
 });
 
 // ---------------------------------------------------------------------------

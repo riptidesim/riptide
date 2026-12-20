@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 
 import { Command } from "commander";
 
+import { GUIDED_SIM_ADAPTER } from "../assess/model.js";
 import { canonicalRetainedCaseDigestPayload } from "../campaign/aggregation.js";
 import {
   pickColorizer,
@@ -851,7 +852,10 @@ async function runCampaignReview(
   );
   const entries = retentionEntries(manifest);
   const selected = entries.filter((entry) => entry.status === "selected");
-  if (selected.length === 0) {
+  // A surfaced guided-sim sweep retains no cases: its evidence is the run's
+  // iterations, and a Breach replays by seed with `sim debug`.
+  const guidedSim = objectValue(summary.campaign)?.adapter === GUIDED_SIM_ADAPTER;
+  if (selected.length === 0 && !guidedSim) {
     throw new ReviewValidationError(
       `campaign has no retained cases\n  path: ${campaignRoot}\n  next: rerun the campaign with at least one retention label that selects evidence`,
       "review_no_retained_cases"
@@ -897,7 +901,16 @@ async function runCampaignReview(
           totals: objectValue(summary.totals) ?? {},
           retained_cases: selected,
           validation: validationResults,
-          warnings: Array.isArray(manifest.warnings) ? manifest.warnings : []
+          warnings: Array.isArray(manifest.warnings) ? manifest.warnings : [],
+          ...(guidedSim
+            ? {
+                execution_honesty: summary.execution_honesty ?? null,
+                next:
+                  "a guided-sim surface retains no cases: its Breaches are the iterations of the run's guided-sim-run.json " +
+                  "with a non-empty invariant_fires; replay each with " +
+                  "`riptide sim debug .riptide/sim --seed <seed> --at <axis>=<value> --flows <flows_per_iteration> --json`"
+              }
+            : {})
         })
       )
     );
