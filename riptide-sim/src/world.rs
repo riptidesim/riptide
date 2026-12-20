@@ -82,7 +82,7 @@ impl World {
         let mut svm = LiteSVM::new()
             .with_builtins()
             .with_sysvars()
-            .with_lamports(20_000_000_000);
+            .with_lamports(AIRDROP_SUPPLY_LAMPORTS);
         svm.airdrop(&admin.pubkey(), 10_000_000_000)
             .expect("admin airdrop succeeds in LiteSVM");
         let mut signers = BTreeMap::new();
@@ -204,7 +204,21 @@ impl World {
         self.svm
             .airdrop(pubkey, lamports)
             .map(|_| ())
-            .map_err(|error| anyhow!("airdrop to {pubkey} failed: {error:?}"))
+            .map_err(|failed| {
+                let reason = failed
+                    .meta
+                    .logs
+                    .iter()
+                    .filter(|log| !log.starts_with("Program "))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let reason = if reason.is_empty() {
+                    failed.err.to_string()
+                } else {
+                    reason.join("; ")
+                };
+                anyhow!("airdrop of {lamports} lamports to {pubkey} failed: {reason}")
+            })
     }
 
     pub fn load_program_from_so(&mut self, so_path: impl AsRef<Path>) -> Result<Pubkey> {
@@ -827,6 +841,10 @@ fn account_state_hash(pubkey: &Pubkey, account: &Account) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Lamports the world can airdrop in all: a billion SOL, so a stress test can
+/// fund whales in SOL-denominated protocols.
+const AIRDROP_SUPPLY_LAMPORTS: u64 = 1_000_000_000 * 1_000_000_000;
+
 fn deterministic_admin_keypair() -> Keypair {
     Keypair::new_from_array([0xAD; 32])
 }
@@ -842,6 +860,27 @@ mod tests {
     use super::*;
     use borsh::{BorshDeserialize, BorshSerialize};
     use solana_system_interface::instruction::transfer;
+
+    #[test]
+    fn airdrop_funds_a_whale() {
+        let mut world = World::default();
+        let whale = Pubkey::new_unique();
+        let million_sol = 1_000_000 * 1_000_000_000;
+        world.airdrop(&whale, million_sol).unwrap();
+        world.airdrop(&Pubkey::new_unique(), million_sol).unwrap();
+        assert_eq!(world.svm().get_balance(&whale), Some(million_sol));
+    }
+
+    #[test]
+    fn airdrop_failure_names_the_reason_not_the_metadata() {
+        let mut world = World::default();
+        let error = world
+            .airdrop(&Pubkey::new_unique(), u64::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("insufficient lamports"), "{error}");
+        assert!(!error.contains("FailedTransactionMetadata"), "{error}");
+    }
 
     #[test]
     fn process_transaction_records_success() {
