@@ -172,7 +172,15 @@ or `.riptide/personas/` in user repos.
 and lists them under `data.floor_invariants` with whether each is `wired`
 (see [family-library.md](./family-library.md)). Keep every one. To fit one to
 the program's units, declare a `[[semantics.invariants]]` entry with its ID as
-`name`; never delete or rename it. Mark each invariant's provenance: `floor`
+`name`; never delete or rename it.
+
+Each role field is read at the offset and width the account's decoder block or
+the IDL gives it (Anchor 1.x `types` included); declare it at the type the
+program stores (`u16` for a basis-point fee). A field neither places, such as
+one after a `String` or `Vec`, is not guessed: every invariant that reads it is
+left out of the sim and listed with the reason under
+`data.unchecked_invariants`. Declare its offset in the account's decoder block
+and generate again until that list is empty. Mark each invariant's provenance: `floor`
 for the family's Floor Invariants, `agent` for anything added on top.
 
 Declare the sweep and the evidence-honesty blocks in `.riptide/sim/Riptide.toml`.

@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 
 import { AccountLayouts } from "../src/sim/account-layout.js";
 import { GenericIdlSchema } from "../src/sim/idl.js";
-import { renderInvariants } from "../src/sim/render-invariants.js";
-import type { Adapter } from "../src/schemas/adapter.js";
+import { renderInvariants, uncheckedInvariants } from "../src/sim/render-invariants.js";
+import { LAYOUT_FIELD_TYPES, SemanticFieldTypeSchema, type Adapter } from "../src/schemas/adapter.js";
 
 /** Anchor 1.x: accounts carry a discriminator, their fields live under `types`. */
 const ANCHOR_1 = GenericIdlSchema.parse({
@@ -76,6 +76,11 @@ function ammAdapter(fields: Record<string, string>): Adapter {
   } as unknown as Adapter;
 }
 
+test("the stored type sets the read width, whatever type the role declares", () => {
+  const rendered = renderInvariants(ammAdapter({ fee: "u64" }), ANCHOR_1);
+  assert.match(rendered, /sim\.world\.read_uint\(&addr, 72, 2\)/);
+});
+
 test("generated invariants read a u16 field at its Anchor 1.x offset with a 2-byte read", () => {
   const rendered = renderInvariants(ammAdapter({ fee: "u16" }), ANCHOR_1);
   assert.match(rendered, /sim\.world\.read_uint\(&addr, 72, 2\)/);
@@ -96,4 +101,33 @@ test("an invariant that reads a role field the adapter never declares is not che
   const rendered = renderInvariants(adapter, ANCHOR_1);
   assert.doesNotMatch(rendered, /descriptor\.invariant\("fee_bounded"/);
   assert.match(rendered, /fee_config\.fee_rate \(no such role field in \[semantics\.roles\]\)/);
+});
+
+test("sim generate's unchecked list names each invariant it leaves out and why", () => {
+  assert.deepEqual(uncheckedInvariants(ammAdapter({ fee: "u16" }), ANCHOR_1), []);
+  const unchecked = uncheckedInvariants(ammAdapter({ fee_rate: "u16" }), ANCHOR_1);
+  assert.equal(unchecked.length, 1);
+  assert.equal(unchecked[0]!.invariant, "fee_bounded");
+  assert.match(unchecked[0]!.reason, /it reads amm\.fee_rate, which neither the adapter's decoder nor the IDL/);
+});
+
+test("role fields and decoder layouts accept every integer width the readers support", () => {
+  for (const type of ["u8", "u16", "u32", "i8", "i16", "i32"]) {
+    assert.equal(SemanticFieldTypeSchema.parse(type), type);
+    assert.ok((LAYOUT_FIELD_TYPES as readonly string[]).includes(type), type);
+  }
+});
+
+test("a field an SPL decoder preset does not provide names the fields it does", () => {
+  const adapter = {
+    accounts: { vault: { kind: "shared", decoder: "spl_token_account" } },
+    semantics: {
+      class: "amm.v1",
+      roles: { reserve: { source: "account.vault", fields: { balance: "u64" } } },
+      derived: {},
+      invariants: [{ name: "reserve_positive", expr: "reserve.balance > 0", severity: "error" }]
+    }
+  } as unknown as Adapter;
+  const [unchecked] = uncheckedInvariants(adapter, ANCHOR_1);
+  assert.match(unchecked!.reason, /the spl_token_account decoder provides only amount; use one of those field names/);
 });

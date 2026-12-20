@@ -126,7 +126,9 @@ every one of them: each writes one envelope to stdout, and on failure its
 - `riptide sim generate --adapter <adapter.toml> --json` — scaffold the sim
   crate with the family's Floor Invariants wired in, listed under
   `data.floor_invariants`. Unresolved tick-0 seams come back as
-  `sim_setup_gaps`.
+  `sim_setup_gaps`. `data.unchecked_invariants` lists each invariant the sim
+  leaves out because a field it reads has no known offset; fix the adapter
+  until it is empty.
 - `riptide sim refresh --adapter <adapter.toml> --dir .riptide/sim --json` —
   regenerate builders after IDL changes without touching authored flows.
 - `riptide sim lint <sim-dir> --json` — validate the sim manifest.

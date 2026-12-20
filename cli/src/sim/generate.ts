@@ -17,7 +17,7 @@ import {
   type SetupGapsReport
 } from "./setup-gaps.js";
 import { renderBootstrapManifest } from "./render-manifest.js";
-import { renderInvariants, renderViolations } from "./render-invariants.js";
+import { renderInvariants, renderViolations, uncheckedInvariants } from "./render-invariants.js";
 import { renderFlows } from "./render-flows.js";
 import {
   renderMain,
@@ -55,6 +55,8 @@ export interface SimGenerateResult {
   setupGapsPath?: string;
   /** The adapter's family and how each of its Floor Invariants is wired into the sim. */
   floorInvariants: { family: Family; floors: WiredFloorInvariant[] };
+  /** Declared or Floor Invariants the generated sim leaves out, and why. */
+  uncheckedInvariants: Array<{ invariant: string; reason: string }>;
 }
 
 export type SimGenerateErrorCode =
@@ -192,7 +194,8 @@ export async function generateSim(
     idlPath,
     setupGaps,
     setupGapsPath,
-    floorInvariants: wireFloorInvariants(resolved.adapter)
+    floorInvariants: wireFloorInvariants(resolved.adapter),
+    uncheckedInvariants: uncheckedInvariants(resolved.adapter, idl)
   };
 }
 

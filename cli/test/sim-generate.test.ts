@@ -103,6 +103,7 @@ test("sim generate scaffolds a Firing Check violation for each invariant", async
     "constant_product_positive"
   ]);
   assert.match(violationsRs, /riptide sim run --firing-check/);
+  assert.deepEqual(result.uncheckedInvariants, [], "every invariant of the AMM fixture reads placed fields");
 
   await writeFile(path.join(result.dir, "src", "violations.rs"), "// authored\n", "utf8");
   await generateQuiet(root, adapter);

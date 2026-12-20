@@ -253,8 +253,13 @@ export const ACCOUNT_DECODER_PRESETS = [
 ] as const;
 export const LAYOUT_FIELD_TYPES = [
   "u8",
+  "u16",
+  "u32",
   "u64",
   "u128",
+  "i8",
+  "i16",
+  "i32",
   "i64",
   "i128",
   "bool",
@@ -373,7 +378,7 @@ export const ScheduledActionSchema = z.object({
 });
 export type ScheduledAction = z.infer<typeof ScheduledActionSchema>;
 
-export const SemanticFieldTypeSchema = z.enum(["u64", "u128", "i64", "i128", "bool", "pubkey"]);
+export const SemanticFieldTypeSchema = z.enum(LAYOUT_FIELD_TYPES);
 export type SemanticFieldType = z.infer<typeof SemanticFieldTypeSchema>;
 
 export const SemanticRoleSchema = z.object({
@@ -1536,8 +1541,15 @@ function accountDecoderPresetFields(name: string): Record<string, LayoutField> |
 function layoutFieldTypeSize(type: string): number | undefined {
   switch (type) {
     case "u8":
+    case "i8":
     case "bool":
       return 1;
+    case "u16":
+    case "i16":
+      return 2;
+    case "u32":
+    case "i32":
+      return 4;
     case "u64":
     case "i64":
       return 8;

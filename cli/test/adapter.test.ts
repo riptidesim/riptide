@@ -939,7 +939,7 @@ test("validateAdapter rejects invalid decoder field types", () => {
       validateAdapter(
         minimalDecoderAdapter({
           kind: "layout",
-          fields: { amount: { type: "u32", offset: 64 } },
+          fields: { amount: { type: "u24", offset: 64 } },
         }),
         "decoder.toml"
       ),

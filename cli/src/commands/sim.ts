@@ -236,6 +236,9 @@ export async function runSimGenerate(
     stderr(dim(`  idl ${result.idlPath}\n`));
     stderr(dim(`  manifest ${result.manifestPath}\n`));
     stderr(dim(`  bootstrap ${result.bootstrapManifestPath}\n`));
+    for (const unchecked of result.uncheckedInvariants) {
+      stderr(chalk.yellow(`  warning: ${unchecked.reason}\n`));
+    }
     return 0;
   } catch (err) {
     return reportCaughtFailure(
@@ -297,6 +300,7 @@ export interface SimGenerateResultJson {
     family: Family;
     invariants: Array<{ id: string; wired: boolean; expr: string }>;
   };
+  unchecked_invariants: Array<{ invariant: string; reason: string }>;
 }
 
 function generateResultJson(result: SimGenerateResult): SimGenerateResultJson {
@@ -311,7 +315,8 @@ function generateResultJson(result: SimGenerateResult): SimGenerateResultJson {
     floor_invariants: {
       family: result.floorInvariants.family,
       invariants: result.floorInvariants.floors
-    }
+    },
+    unchecked_invariants: result.uncheckedInvariants
   };
 }
 

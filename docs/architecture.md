@@ -391,7 +391,12 @@ text output without it is a debugging aid for contributors.
   the adapter does not already declare (an adapter invariant with a Floor
   Invariant's ID adapts it), and `violations.rs` declares a Firing Check for
   every one; an unwired Floor Invariant's check cannot be applied, so it
-  reports `did-not-fire` until the adapter declares its class. A genesis with
+  reports `did-not-fire` until the adapter declares its class.
+  `data.unchecked_invariants` lists each declared or wired Floor Invariant
+  the sim leaves out, with the reason: a role field it reads that neither the
+  account's decoder nor the IDL layout (`cli/src/sim/account-layout.ts`)
+  places, or a field the roles do not declare. The generated code never
+  reads a field at a guessed offset. A genesis with
   unresolved tick-0 seams in a freshly generated `src/flows.rs` is
   `sim_setup_gaps` (exit 2, with the same `data`); seams in a preserved
   `flows.rs` are not a failure. Failures: `sim_adapter_not_found`,

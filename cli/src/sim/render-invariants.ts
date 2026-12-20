@@ -18,6 +18,10 @@ const SPL_MINT_FIELDS: Record<string, { offset: number; type: string }> = {
   supply: { offset: 36, type: "u64" },
   decimals: { offset: 44, type: "u8" },
 };
+const PRESET_FIELDS: Record<string, Record<string, { offset: number; type: string }>> = {
+  spl_token_account: SPL_TOKEN_ACCOUNT_FIELDS,
+  spl_mint: SPL_MINT_FIELDS,
+};
 
 /** Widest integer the evaluator holds; a wider field (a pubkey) is read by its first 16 bytes. */
 const MAX_READ_WIDTH = 16;
@@ -26,8 +30,10 @@ interface ResolvedField {
   contextKey: string;
   account: string;
   isAgent: boolean;
-  /** Where the field sits and how to read it; undefined when no decoder or IDL layout places it. */
+  /** Where the field sits and how to read it; undefined when it is not read. */
   layout?: { offset: number; width: number; signed: boolean };
+  /** Why the field is not read, when it is not. */
+  problem?: string;
 }
 
 /**
@@ -57,8 +63,8 @@ export function renderInvariants(adapter: Adapter, idl: GenericIdl): string {
   const roleReads = fields.map(renderFieldRead).join("\n");
   const derivedReads = Object.entries(semantics.derived)
     .map(([name, expr]) => {
-      const unplaced = unplacedFields(expr, semantics.derived, fieldMap);
-      if (unplaced.length > 0) return `    // ${unplacedReason(name, unplaced)}`;
+      const problems = readProblems(expr, semantics.derived, fieldMap);
+      if (problems.length > 0) return `    // ${uncheckedReason(name, problems)}`;
       return `    let value = eval_expr(${rustStr(expr)}, &ctx)?;\n    ctx.insert(${rustStr(
         name
       )}.to_string(), value);`;
@@ -69,8 +75,8 @@ export function renderInvariants(adapter: Adapter, idl: GenericIdl): string {
     : "SemanticsDescriptor::new()";
   const invariantDecls = invariants
     .map((inv) => {
-      const unplaced = unplacedFields(inv.expr, semantics.derived, fieldMap);
-      if (unplaced.length > 0) return `    // ${unplacedReason(inv.name, unplaced)}`;
+      const problems = readProblems(inv.expr, semantics.derived, fieldMap);
+      if (problems.length > 0) return `    // ${uncheckedReason(inv.name, problems)}`;
       return `    descriptor.invariant(${rustStr(inv.name)}, ${rustStr(inv.expr)}, ${severity(
         inv.severity
       )})?;`;
@@ -137,17 +143,17 @@ export function renderViolations(adapter: Adapter, idl: GenericIdl): string {
   let readsSim = false;
   const checks = invariants
     .map((inv) => {
-      const unplaced = inv.wired ? unplacedFields(inv.expr, semantics?.derived ?? {}, fields) : [];
+      const problems = inv.wired ? readProblems(inv.expr, semantics?.derived ?? {}, fields) : [];
       const field =
-        inv.wired && unplaced.length === 0
+        inv.wired && problems.length === 0
           ? readFields(inv.expr, semantics?.derived ?? {})
               .map((key) => fields.get(key))
               .find((candidate) => candidate?.layout !== undefined)
           : undefined;
       const violation = field?.layout
         ? `Violation::zero_field(${fieldAddress(field)}, ${field.layout.offset}, ${field.layout.width})`
-        : unplaced.length > 0
-          ? unappliedViolation("invariant not checked", rustEscape(unplacedReason(inv.name, unplaced)))
+        : problems.length > 0
+          ? unappliedViolation("invariant not checked", rustEscape(uncheckedReason(inv.name, problems)))
           : inv.wired
           ? unappliedViolation("no violation declared", "author the violation this invariant exists to catch")
           : unappliedViolation(
@@ -271,54 +277,81 @@ function resolveRoleFields(
     const definition = adapter.accounts[account];
     const isAgent = definition?.kind === "agent";
     for (const fieldName of Object.keys(role.fields)) {
+      const field = { contextKey: `${roleName}.${fieldName}`, account, isAgent };
+      const name = `${account}.${fieldName}`;
       const placed = resolveFieldLayout(definition, fieldName, account, layouts);
-      const size = placed ? scalarSize(placed.type) : undefined;
-      resolved.push({
-        contextKey: `${roleName}.${fieldName}`,
-        account,
-        isAgent,
-        ...(placed && size !== undefined
-          ? {
-              layout: {
-                offset: placed.offset,
-                width: Math.min(size, MAX_READ_WIDTH),
-                signed: /^i\d+$/.test(placed.type)
-              }
-            }
-          : {})
-      });
+      const preset = typeof definition?.decoder === "string" ? PRESET_FIELDS[definition.decoder] : undefined;
+      if (!placed && preset) {
+        resolved.push({
+          ...field,
+          problem: `it reads ${name}, but the ${String(definition?.decoder)} decoder provides only ${Object.keys(preset).join(", ")}; use one of those field names`
+        });
+        continue;
+      }
+      if (!placed) {
+        resolved.push({
+          ...field,
+          problem:
+            `it reads ${name}, which neither the adapter's decoder nor the IDL account layout places ` +
+            "(a field missing from the IDL, or one after a variable-length field); " +
+            "declare its offset in the account's decoder block or fix the role field name"
+        });
+        continue;
+      }
+      const stored = placed.type === "publicKey" ? "pubkey" : placed.type;
+      const size = scalarSize(stored);
+      if (size === undefined) {
+        resolved.push({
+          ...field,
+          problem: `it reads ${name}, a ${stored} rather than a number; declare a scalar field inside it in the account's decoder block`
+        });
+      } else {
+        resolved.push({
+          ...field,
+          layout: { offset: placed.offset, width: Math.min(size, MAX_READ_WIDTH), signed: /^i\d+$/.test(stored) }
+        });
+      }
     }
   }
   return resolved;
 }
 
 /**
- * The role fields `expr` reads (through derived values) that no decoder or IDL
- * layout places. An invariant or derived value that reads one is not checked:
- * reading guessed bytes would judge the protocol on noise.
+ * Why an invariant or derived value reading `expr` (through derived values)
+ * cannot be checked: one entry per role field it reads that is not read.
+ * Empty when it can. Reading guessed bytes would judge the protocol on noise.
  */
-function unplacedFields(
-  expr: string,
-  derived: Record<string, string>,
-  fields: Map<string, ResolvedField>
-): ResolvedField[] {
-  return readFields(expr, derived)
+function readProblems(expr: string, derived: Record<string, string>, fields: Map<string, ResolvedField>): string[] {
+  const problems = readFields(expr, derived)
     .filter((key) => key.includes("."))
-    .map((key) => fields.get(key) ?? { contextKey: key, account: "", isAgent: false })
-    .filter((field) => field.layout === undefined);
+    .map((key) => {
+      const field = fields.get(key);
+      if (!field) return `it reads ${key} (no such role field in [semantics.roles])`;
+      return field.layout ? undefined : field.problem;
+    })
+    .filter((problem): problem is string => problem !== undefined);
+  return [...new Set(problems)];
 }
 
-function unplacedReason(name: string, unplaced: ResolvedField[]): string {
-  const names = unplaced.map((field) =>
-    field.account
-      ? `${field.account}.${field.contextKey.split(".").slice(1).join(".")}`
-      : `${field.contextKey} (no such role field in [semantics.roles])`
-  );
-  return (
-    `${name} is not checked: it reads ${names.join(", ")}, which neither the adapter's decoder ` +
-    "nor the IDL account layout places (a field missing from the IDL, or one after a variable-length field); " +
-    "declare its offset in the account's decoder block or fix the role field name"
-  );
+function uncheckedReason(name: string, problems: string[]): string {
+  return `${name} is not checked: ${problems.join("; ")}`;
+}
+
+/**
+ * The declared invariants and wired Floor Invariants the generated sim leaves
+ * out, each with the reason: `sim generate` reports them so the agent fixes the
+ * adapter instead of reading a passing check that never ran.
+ */
+export function uncheckedInvariants(adapter: Adapter, idl: GenericIdl): Array<{ invariant: string; reason: string }> {
+  const semantics = adapter.semantics;
+  if (!semantics) return [];
+  const fields = new Map(resolveRoleFields(semantics, adapter, idl).map((field) => [field.contextKey, field]));
+  return checkedInvariants(adapter)
+    .filter((inv) => inv.wired)
+    .flatMap((inv) => {
+      const problems = readProblems(inv.expr, semantics.derived, fields);
+      return problems.length > 0 ? [{ invariant: inv.name, reason: uncheckedReason(inv.name, problems) }] : [];
+    });
 }
 
 function resolveFieldLayout(
@@ -328,20 +361,13 @@ function resolveFieldLayout(
   layouts: AccountLayouts
 ): { offset: number; type: string } | undefined {
   // 1. Explicit adapter decoder (layout block or spl preset).
-  if (definition?.decoder) {
-    const decoder = definition.decoder;
-    if (typeof decoder === "string") {
-      if (decoder === "spl_token_account") {
-        const preset = SPL_TOKEN_ACCOUNT_FIELDS[field];
-        if (preset) return preset;
-      } else if (decoder === "spl_mint") {
-        const preset = SPL_MINT_FIELDS[field];
-        if (preset) return preset;
-      }
-    } else {
-      const entry = decoder.fields[field];
-      if (entry) return { offset: entry.offset, type: entry.type };
-    }
+  const decoder = definition?.decoder;
+  if (typeof decoder === "string") {
+    const preset = PRESET_FIELDS[decoder]?.[field];
+    if (preset) return preset;
+  } else if (decoder) {
+    const entry = decoder.fields[field];
+    if (entry) return { offset: entry.offset, type: entry.type };
   }
   // 2. The IDL account's layout, either IDL shape.
   return layouts.field(account, field);
@@ -350,7 +376,7 @@ function resolveFieldLayout(
 function renderFieldRead(field: ResolvedField): string {
   const layout = field.layout;
   if (!layout) {
-    return `    // ${field.contextKey}: not read, no decoder or IDL layout places ${field.account}'s field`;
+    return `    // ${field.contextKey} is not read: ${field.problem}`;
   }
   const value = layout.signed
     ? `Value::I128(sim.world.read_int(&addr, ${layout.offset}, ${layout.width}).unwrap_or(0))`
