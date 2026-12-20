@@ -133,6 +133,8 @@ export async function generateSim(
   await mkdir(servicesDir, { recursive: true });
   await writeFile(path.join(srcDir, "types.rs"), renderTypes(idl), "utf8");
   await writeFile(path.join(srcDir, "accounts.rs"), renderAccounts(resolved.adapter), "utf8");
+  // Derived from the adapter and IDL like the builders, so refresh rewrites it too.
+  await writeFile(path.join(srcDir, "executor.rs"), renderExecutor(resolved.adapter, idl), "utf8");
 
   if (!options.regenTypesOnly) {
     const runtimeSource = resolveRuntimeSource();
@@ -162,7 +164,6 @@ export async function generateSim(
     const flowsPath = path.join(srcDir, "flows.rs");
     const flowsAuthored = existsSync(flowsPath) && !forceUserOwned;
     await writeIfFirst(flowsPath, renderFlows(resolved.adapter, idl, genesis), forceUserOwned);
-    await writeFile(path.join(srcDir, "executor.rs"), renderExecutor(resolved.adapter, idl), "utf8");
     if (flowsAuthored && (await readFile(flowsPath, "utf8")).includes("struct GeneratedExecutor")) {
       warnings.push(
         "src/flows.rs predates src/executor.rs and still holds its own persona roster and executor, so adapter changes to personas and instruction mappings do not reach the sim. Move your init into a fresh flows.rs: rename the old one, rerun `riptide sim generate`, and copy init back."
