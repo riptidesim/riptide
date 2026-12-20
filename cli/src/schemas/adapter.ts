@@ -657,34 +657,57 @@ function validateAdapterIdentifiers(adapter: Adapter, path: string): void {
 export function validateAdapter(raw: unknown, path: string): Adapter {
   const parsed = AdapterSchema.safeParse(raw);
   if (!parsed.success) {
-    const first = parsed.error.issues[0];
-    const key = first.path.join(".");
-    throw new Error(`${path}: \`${key || "(root)"}\`: ${first.message}`);
+    throw adapterProblems(
+      path,
+      parsed.error.issues.map((issue) => `${path}: \`${issue.path.join(".") || "(root)"}\`: ${issue.message}`)
+    );
   }
   const adapter = parsed.data;
 
+  // Inference rewrites the adapter the checks below read, so its failure stops here.
   normalizeGenericInference(adapter, path);
   const normalized = adapter as Adapter;
 
-  validateAdapterIdentifiers(normalized, path);
-  validateLineage(normalized, path);
-  validateSemantics(normalized, path);
-  validateErrors(normalized, path);
-  validateAccountBindings(normalized, path);
-  validateAccountOwners(normalized, path);
-  validateAccountDecoders(normalized, path);
-
-  const runtime = validateRuntimeSelection(normalized, path);
-  if (runtime === "lending") {
-    validateLending(normalized, path);
-  } else {
-    validateGeneric(normalized, path);
+  // The structural checks are independent of each other: report them all in
+  // one pass. The runtime checks read declarations the structural ones vet (a
+  // state mapping reads decoder fields), so they run only once those pass:
+  // otherwise one mistake would be reported again as its consequences.
+  const problems: string[] = [];
+  const check = (validate: () => void): void => {
+    try {
+      validate();
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error));
+    }
+  };
+  check(() => validateAdapterIdentifiers(normalized, path));
+  check(() => validateLineage(normalized, path));
+  check(() => validateSemantics(normalized, path));
+  check(() => validateErrors(normalized, path));
+  check(() => validateAccountBindings(normalized, path));
+  check(() => validateAccountOwners(normalized, path));
+  check(() => validateAccountDecoders(normalized, path));
+  if (problems.length === 0) {
+    const runtime = validateRuntimeSelection(normalized, path);
+    if (runtime === "lending") {
+      validateLending(normalized, path);
+    } else {
+      validateGeneric(normalized, path);
+    }
+    validateOracles(normalized, path, runtime);
+    validateScheduledActions(normalized, path, runtime);
   }
-
-  validateOracles(normalized, path, runtime);
-  validateScheduledActions(normalized, path, runtime);
+  if (problems.length > 0) throw adapterProblems(path, problems);
 
   return normalized;
+}
+
+/** One error carrying every problem; a single problem keeps its own message. */
+function adapterProblems(path: string, problems: string[]): Error {
+  if (problems.length === 1) return new Error(problems[0]);
+  const prefix = `${path}: `;
+  const lines = problems.map((problem) => `  - ${problem.startsWith(prefix) ? problem.slice(prefix.length) : problem}`);
+  return new Error(`${problems.length} problems in ${path}:\n${lines.join("\n")}`);
 }
 
 function validateRuntimeSelection(adapter: Adapter, path: string): Protocol {
@@ -1087,6 +1110,18 @@ function validateSemantics(adapter: Adapter, path: string): void {
   for (const [roleName, role] of Object.entries(semantics.roles)) {
     checkSemanticName(path, `[semantics.roles].${roleName}`, roleName);
     validateSemanticSource(path, `[semantics.roles].${roleName}.source`, role.source);
+    const sourceAccount = role.source.startsWith("account.") ? role.source.slice("account.".length).split(".")[0]! : undefined;
+    if (
+      sourceAccount !== undefined &&
+      inferAdapterRuntime(adapter) === "generic" &&
+      !(sourceAccount in adapter.accounts)
+    ) {
+      const closest = closestName(sourceAccount, Object.keys(adapter.accounts));
+      throw new Error(
+        `${path}: \`[semantics.roles].${roleName}.source\`: account \`${escapeDiagnostic(sourceAccount)}\` is not declared in [accounts]` +
+          (closest ? `; did you mean \`${closest}\`?` : `; declare it there or source the role from one of ${JSON.stringify(Object.keys(adapter.accounts))}`)
+      );
+    }
     if (Object.keys(role.fields).length === 0) {
       throw new Error(
         `${path}: \`[semantics.roles].${roleName}.fields\`: semantic role must declare at least one typed field`
@@ -1856,4 +1891,28 @@ function validateTriggerCondition(
       `${path}: \`[personas].${personaName}.triggers[${index}].if\`: unsupported generic trigger operator \`${parts[1]}\`; expected one of ["<", ">", "=="]`
     );
   }
+}
+
+/** The candidate within a few edits of `name`, for a did-you-mean hint. */
+function closestName(name: string, candidates: string[]): string | undefined {
+  let best: { candidate: string; distance: number } | undefined;
+  for (const candidate of candidates) {
+    const distance = editDistance(name, candidate);
+    if (distance <= Math.max(2, Math.floor(name.length / 4)) && (!best || distance < best.distance)) {
+      best = { candidate, distance };
+    }
+  }
+  return best?.candidate;
+}
+
+function editDistance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j++) {
+      current[j] = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    previous = current;
+  }
+  return previous[b.length]!;
 }

@@ -15,7 +15,10 @@ Start from the failing command's `--json` error: `error.code` says what broke
 (`sim_build_failed`, `sim_lint_failed`, `sim_setup_gaps`, ...) and
 `error.next` names the repair. A build failure carries the compiler output in
 `data.diagnostics`; a failing iteration carries its seed in
-`data.failing_seed`.
+`data.failing_seed`. `sim_adapter_invalid` lists every adapter problem it
+found as `N problems in <adapter>:`, one per line: fix them all before
+rerunning. Program-specific checks (state mappings, oracles) run once those
+are clean, so a rerun can surface more.
 
 Do not stop at "lint PASS" if `riptide sim run` cannot execute the generated
 crate against the adapter. Lint passing is a gate, not the goal.

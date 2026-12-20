@@ -1071,3 +1071,69 @@ test("validateLineage caps lineage text at UTF-8 byte length (not JS char length
   const adapter = validateAdapter(accepted, "utf8-parity-accept.toml");
   assert.equal(adapter.lineage?.inferred_assumptions.length, 1);
 });
+
+test("validateAdapter reports every independent problem in one pass", () => {
+  const adapter = minimalDecoderAdapter({
+    kind: "layout",
+    fields: { amount: { type: "u64", offset: 400 } },
+  }) as Record<string, unknown>;
+  adapter.errors = [
+    { code: 6000, label: "too_small", interpretation: "deposit below the minimum" },
+    { code: 6000, label: "too_large", interpretation: "deposit above the maximum" },
+  ];
+  assert.throws(
+    () => validateAdapter(adapter, "two.toml"),
+    (error: Error) => {
+      assert.match(error.message, /^2 problems in two\.toml:/);
+      assert.match(error.message, /duplicate program error code `6000`/);
+      assert.match(error.message, /decoder\.fields\.amount/);
+      return true;
+    }
+  );
+});
+
+test("validateAdapter reports every schema issue, not only the first", () => {
+  const adapter = minimalDecoderAdapter("spl_token_account") as Record<string, unknown>;
+  adapter.accounts = { vault: { kind: "sharded", space: 165 } };
+  adapter.personas = { passive: { action_rate_multiplier: "fast", action_weights: { noop: 0 }, triggers: [] } };
+  assert.throws(
+    () => validateAdapter(adapter, "schema.toml"),
+    (error: Error) => {
+      assert.match(error.message, /^2 problems in schema\.toml:/);
+      assert.match(error.message, /accounts\.vault\.kind/);
+      assert.match(error.message, /personas\.passive\.action_rate_multiplier/);
+      return true;
+    }
+  );
+});
+
+test("validateAdapter keeps the single-problem message unchanged", () => {
+  assert.throws(
+    () => validateAdapter(minimalDecoderAdapter("orca_pool"), "decoder.toml"),
+    /^Error: decoder\.toml: `/
+  );
+});
+
+test("validateAdapter rejects a semantic role sourced from an undeclared account and suggests the closest", () => {
+  const adapter = minimalGenericAdapterWithLendingSemantics() as any;
+  adapter.semantics.roles.reserve.source = "account.reserv";
+  assert.throws(
+    () => validateAdapter(adapter, "roles.toml"),
+    /`\[semantics\.roles\]\.reserve\.source`: account `reserv` is not declared in \[accounts\]; did you mean `reserve`\?/
+  );
+});
+
+test("a multi-problem message names the adapter path once", () => {
+  const adapter = minimalDecoderAdapter({ kind: "layout", fields: { amount: { type: "u64", offset: 400 } } }) as Record<
+    string,
+    unknown
+  >;
+  adapter.errors = [
+    { code: 6000, label: "too_small", interpretation: "deposit below the minimum" },
+    { code: 6000, label: "too_large", interpretation: "deposit above the maximum" },
+  ];
+  assert.throws(
+    () => validateAdapter(adapter, "two.toml"),
+    (error: Error) => error.message.split("two.toml").length === 2
+  );
+});
