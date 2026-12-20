@@ -799,3 +799,20 @@ test("a flows.rs from before executor.rs is kept, with a warning that adapter ch
   assert.equal(again.warnings.length, 1);
   assert.match(again.warnings[0]!, /flows\.rs predates src\/executor\.rs/);
 });
+
+test("a flows.rs that seeds personas the old way is kept, with a warning naming the new call", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-executor-seed-"));
+  const first = await generateQuiet(root, derivableAdapter);
+  const flowsPath = path.join(first.dir, "src", "flows.rs");
+  assert.match(await readFile(flowsPath, "utf8"), /sim\.runtime = build_runtime\(&sim\.world\);/);
+  assert.match(
+    await readFile(path.join(first.dir, "src", "executor.rs"), "utf8"),
+    /pub fn build_runtime\(world: &World\) -> AgentRuntime \{\n    AgentRuntime::for_iteration\(world\.seed\(\)\)/
+  );
+
+  await writeFile(flowsPath, "pub fn init() { let _ = build_runtime(); }\n", "utf8");
+  const again = await generateQuiet(root, derivableAdapter);
+
+  assert.equal(again.warnings.length, 1);
+  assert.match(again.warnings[0]!, /change it to `build_runtime\(&sim\.world\)`/);
+});

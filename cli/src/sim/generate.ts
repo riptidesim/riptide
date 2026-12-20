@@ -164,9 +164,14 @@ export async function generateSim(
     const flowsPath = path.join(srcDir, "flows.rs");
     const flowsAuthored = existsSync(flowsPath) && !forceUserOwned;
     await writeIfFirst(flowsPath, renderFlows(resolved.adapter, idl, genesis), forceUserOwned);
-    if (flowsAuthored && (await readFile(flowsPath, "utf8")).includes("struct GeneratedExecutor")) {
+    const authoredFlows = flowsAuthored ? await readFile(flowsPath, "utf8") : "";
+    if (authoredFlows.includes("struct GeneratedExecutor")) {
       warnings.push(
         "src/flows.rs predates src/executor.rs and still holds its own persona roster and executor, so adapter changes to personas and instruction mappings do not reach the sim. Move your init into a fresh flows.rs: rename the old one, rerun `riptide sim generate`, and copy init back."
+      );
+    } else if (authoredFlows.includes("build_runtime()")) {
+      warnings.push(
+        "src/flows.rs calls `build_runtime()`, which now takes the world so each iteration seed draws its own persona choices: change it to `build_runtime(&sim.world)`."
       );
     }
     setupGaps = buildSetupGapsReport(genesis, {

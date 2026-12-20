@@ -439,10 +439,7 @@ function assembleExecutor(input: ExecutorModel): string {
     ? "use riptide_sim::kernel::types::{ArgLiteral, Policy, PositionSizing, PositionSizingStrategy};"
     : "use riptide_sim::kernel::types::{Policy, PositionSizing, PositionSizingStrategy};";
 
-  const body = `/// Seed for the deterministic persona decision RNG.
-const RUNTIME_SEED: u64 = 42;
-
-fn meta(pubkey: Pubkey, is_signer: bool, is_writable: bool) -> AccountMeta {
+  const body = `fn meta(pubkey: Pubkey, is_signer: bool, is_writable: bool) -> AccountMeta {
     AccountMeta {
         pubkey,
         is_signer,
@@ -457,9 +454,10 @@ ${agentPushes}
     agents
 }
 
-/// The deterministic persona decision runtime.
-pub fn build_runtime() -> AgentRuntime {
-    AgentRuntime::new(RUNTIME_SEED)
+/// The persona decision runtime, seeded from the iteration's seed: each seed
+/// draws its own persona choices, and a replay of the seed draws the same.
+pub fn build_runtime(world: &World) -> AgentRuntime {
+    AgentRuntime::for_iteration(world.seed())
 }
 
 /// The action space personas choose among: one \`Custom\` per mapped
@@ -696,7 +694,7 @@ function renderGuidedInitSkeleton(
 /// and \`guided_flow\` is a clean no-op.
 pub fn init(sim: &mut Simulation) -> Result<()> {
     sim.agents = build_agents();
-    sim.runtime = build_runtime();
+    sim.runtime = build_runtime(&sim.world);
 
     // TODO(setup): create one on-chain actor (the signer) per persona agent and
     // its per-agent accounts, e.g.:
@@ -830,7 +828,7 @@ ${usesActor ? "        let actor = sim.actors[idx];\n" : ""}${perAgentBlocks}   
 /// you want to test.
 pub fn init(sim: &mut Simulation) -> Result<()> {
     sim.agents = build_agents();
-    sim.runtime = build_runtime();
+    sim.runtime = build_runtime(&sim.world);
 
     let program_id = sim.world.program_id();
 ${usesAdmin ? "    let admin = sim.world.admin_pubkey();\n" : ""}

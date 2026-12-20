@@ -186,6 +186,11 @@ impl World {
         self.rng = RiptideRng::from_seed(seed);
     }
 
+    /// The seed this iteration runs from.
+    pub fn seed(&self) -> [u8; 32] {
+        self.rng.seed()
+    }
+
     pub fn register_keypair(&mut self, keypair: Keypair) -> Pubkey {
         let pubkey = keypair.pubkey();
         self.signers.insert(pubkey, keypair);

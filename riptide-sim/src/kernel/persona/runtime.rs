@@ -5,7 +5,7 @@ use rand::{rngs::StdRng, SeedableRng};
 use crate::kernel::types::ObservationValue;
 
 use super::{
-    policy::{choose_best, score_actions, Decision, RuntimeAction},
+    policy::{choose, score_actions, Decision, RuntimeAction},
     state::Agent,
     triggers::{evaluate_trigger, FiredTrigger},
 };
@@ -85,6 +85,16 @@ impl AgentRuntime {
         }
     }
 
+    /// The persona runtime of one iteration, seeded from the iteration's seed:
+    /// every seed draws its own persona choices, and replaying the seed draws
+    /// the same ones.
+    pub fn for_iteration(seed: [u8; 32]) -> Self {
+        Self {
+            rng: StdRng::from_seed(seed),
+            cooldowns: HashMap::new(),
+        }
+    }
+
     pub fn evaluate_triggers(
         &mut self,
         agent: &mut Agent,
@@ -130,7 +140,7 @@ impl AgentRuntime {
             &fired,
             &mut self.rng,
         );
-        choose_best(&scores, fired)
+        choose(&scores, fired, &mut self.rng)
     }
 }
 
@@ -175,25 +185,69 @@ mod tests {
     }
 
     #[test]
-    fn different_policies_choose_different_actions() {
-        let mut runtime_a = AgentRuntime::new(42);
-        let mut runtime_b = AgentRuntime::new(42);
-        let mut agent_a = Agent::new("a", policy("cautious", 0.9, 0.1), 1_000.0);
-        let mut agent_b = Agent::new("b", policy("aggressive", 0.1, 0.9), 1_000.0);
-        let observation = AgentObservation::new(1, 100.0, 0.4, 0.0, 0.0, 10_000.0);
+    fn different_policies_favour_different_actions() {
+        let deposits = |weights: (f64, f64)| {
+            let mut runtime = AgentRuntime::new(42);
+            let mut agent = Agent::new("a", policy("persona", weights.0, weights.1), 1_000.0);
+            let observation = AgentObservation::new(1, 100.0, 0.4, 0.0, 0.0, 10_000.0);
+            (0..500)
+                .filter(|_| {
+                    runtime
+                        .decide(
+                            &mut agent,
+                            &observation,
+                            crate::kernel::persona::policy::LENDING_RUNTIME_ACTIONS,
+                        )
+                        .chosen
+                        == super::super::policy::RuntimeAction::Deposit
+                })
+                .count()
+        };
 
-        let decision_a = runtime_a.decide(
-            &mut agent_a,
-            &observation,
-            crate::kernel::persona::policy::LENDING_RUNTIME_ACTIONS,
-        );
-        let decision_b = runtime_b.decide(
-            &mut agent_b,
-            &observation,
-            crate::kernel::persona::policy::LENDING_RUNTIME_ACTIONS,
-        );
+        assert!(deposits((0.9, 0.1)) > 3 * deposits((0.1, 0.9)));
+    }
 
-        assert_ne!(decision_a.chosen, decision_b.chosen);
+    #[test]
+    fn each_iteration_seed_draws_its_own_choices() {
+        let decisions = |seed: u8| {
+            let mut runtime = AgentRuntime::for_iteration([seed; 32]);
+            let mut agent = Agent::new("a", policy("persona", 0.5, 0.5), 1_000.0);
+            let observation = AgentObservation::new(1, 100.0, 0.4, 0.0, 0.0, 10_000.0);
+            (0..50)
+                .map(|_| {
+                    runtime
+                        .decide(
+                            &mut agent,
+                            &observation,
+                            crate::kernel::persona::policy::LENDING_RUNTIME_ACTIONS,
+                        )
+                        .chosen
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(decisions(1), decisions(1));
+        assert_ne!(decisions(1), decisions(2));
+    }
+
+    #[test]
+    fn the_same_seed_makes_the_same_decisions() {
+        let decisions = || {
+            let mut runtime = AgentRuntime::new(9);
+            let mut agent = Agent::new("a", policy("persona", 0.5, 0.5), 1_000.0);
+            let observation = AgentObservation::new(1, 100.0, 0.4, 0.0, 0.0, 10_000.0);
+            (0..50)
+                .map(|_| {
+                    runtime
+                        .decide(
+                            &mut agent,
+                            &observation,
+                            crate::kernel::persona::policy::LENDING_RUNTIME_ACTIONS,
+                        )
+                        .chosen
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(decisions(), decisions());
     }
 
     #[test]

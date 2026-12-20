@@ -343,7 +343,8 @@ ${instructionLines}
 
 ${actionBlocks}${actionBlocks.length > 0 ? "\n\n" : ""}${observationsSection}
 
-# One program-agnostic actor spread evenly across the mapped actions.
+# One program-agnostic actor spread evenly across the mapped actions: each
+# flow it draws one action in proportion to action_weights.
 # Behavioral archetypes need protocol meaning; the \`/riptide-assess\` Skill owns them.
 ${personaBlocks}${personaBlocks.length > 0 ? "\n\n" : ""}[lineage]
 idl_source = ${tomlString(idlRelPath)}

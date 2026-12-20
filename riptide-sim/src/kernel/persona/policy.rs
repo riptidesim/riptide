@@ -42,6 +42,8 @@ pub struct ActionScore {
     pub action: RuntimeAction,
     pub score: f64,
     pub amount: f64,
+    /// A fired trigger's response named this action this step.
+    pub triggered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +125,7 @@ pub fn score_actions(
                 score *= policy.action_rate_multiplier.max(0.0);
             }
             score += trigger_modifier;
+            let triggered = trigger_modifier > 0.0;
 
             match action {
                 RuntimeAction::Deposit if amount > agent.cash_balance => score = 0.0,
@@ -159,34 +162,60 @@ pub fn score_actions(
                 action,
                 score,
                 amount,
+                triggered: triggered && score > 0.0,
             }
         })
         .collect()
 }
 
-pub fn choose_best(scores: &[ActionScore], fired_triggers: Vec<FiredTrigger>) -> Decision {
-    let normalized_score = |score: f64| if score.is_finite() { score } else { 0.0 };
-    let best = scores
-        .iter()
-        .max_by(|left, right| {
-            normalized_score(left.score).total_cmp(&normalized_score(right.score))
-        })
-        .cloned()
-        .unwrap_or(ActionScore {
-            action: RuntimeAction::NoOp,
-            score: 0.0,
-            amount: 0.0,
-        });
-    let best_score = normalized_score(best.score);
-
-    Decision {
-        chosen: if best_score <= 0.0 {
-            RuntimeAction::NoOp
+/// One persona decision. A fired trigger is a reaction, so the best-scoring
+/// action its response names wins outright. Otherwise the persona samples one
+/// action in proportion to its score: `action_weights` are relative
+/// frequencies over the actions available this step, and an action gated to
+/// zero is never drawn. Deterministic for a given `rng` state.
+pub fn choose(
+    scores: &[ActionScore],
+    fired_triggers: Vec<FiredTrigger>,
+    rng: &mut StdRng,
+) -> Decision {
+    let weight = |score: &ActionScore| {
+        if score.score.is_finite() && score.score > 0.0 {
+            score.score
         } else {
-            best.action
+            0.0
+        }
+    };
+    let reaction = scores
+        .iter()
+        .filter(|score| score.triggered && weight(score) > 0.0)
+        .max_by(|left, right| weight(left).total_cmp(&weight(right)));
+    let chosen = reaction.or_else(|| {
+        let total: f64 = scores.iter().map(weight).sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let mut draw = rng.random_range(0.0..total);
+        scores
+            .iter()
+            .filter(|score| weight(score) > 0.0)
+            .find(|score| {
+                draw -= weight(score);
+                draw < 0.0
+            })
+            .or_else(|| scores.iter().rfind(|score| weight(score) > 0.0))
+    });
+
+    match chosen {
+        Some(score) => Decision {
+            chosen: score.action.clone(),
+            amount: score.amount,
+            fired_triggers,
         },
-        amount: best.amount,
-        fired_triggers,
+        None => Decision {
+            chosen: RuntimeAction::NoOp,
+            amount: 0.0,
+            fired_triggers,
+        },
     }
 }
 
@@ -223,25 +252,56 @@ mod tests {
         }
     }
 
-    #[test]
-    fn choose_best_handles_nan_scores() {
-        let decision = choose_best(
-            &[
-                ActionScore {
-                    action: RuntimeAction::Deposit,
-                    score: f64::NAN,
-                    amount: 100.0,
-                },
-                ActionScore {
-                    action: RuntimeAction::Repay,
-                    score: 0.5,
-                    amount: 100.0,
-                },
-            ],
-            Vec::new(),
-        );
+    fn score(action: RuntimeAction, score: f64) -> ActionScore {
+        ActionScore {
+            action,
+            score,
+            amount: 100.0,
+            triggered: false,
+        }
+    }
 
-        assert_eq!(decision.chosen, RuntimeAction::Repay);
+    #[test]
+    fn choose_never_draws_a_nan_or_zero_score() {
+        let mut rng = rand::SeedableRng::seed_from_u64(3);
+        for _ in 0..200 {
+            let decision = choose(
+                &[
+                    score(RuntimeAction::Deposit, f64::NAN),
+                    score(RuntimeAction::Withdraw, 0.0),
+                    score(RuntimeAction::Repay, 0.5),
+                ],
+                Vec::new(),
+                &mut rng,
+            );
+            assert_eq!(decision.chosen, RuntimeAction::Repay);
+        }
+    }
+
+    #[test]
+    fn choose_samples_actions_in_proportion_to_their_weights() {
+        let mut rng = rand::SeedableRng::seed_from_u64(7);
+        let scores = [
+            score(RuntimeAction::Custom("contribute".into()), 3.0),
+            score(RuntimeAction::Custom("refund".into()), 1.0),
+        ];
+        let refunds = (0..4_000)
+            .filter(|_| {
+                choose(&scores, Vec::new(), &mut rng).chosen
+                    == RuntimeAction::Custom("refund".into())
+            })
+            .count();
+        assert!(
+            (900..1_100).contains(&refunds),
+            "refund drawn {refunds} of 4000"
+        );
+    }
+
+    #[test]
+    fn choose_with_nothing_drawable_is_a_no_op() {
+        let mut rng = rand::SeedableRng::seed_from_u64(1);
+        let decision = choose(&[score(RuntimeAction::Deposit, 0.0)], Vec::new(), &mut rng);
+        assert_eq!(decision.chosen, RuntimeAction::NoOp);
     }
 
     #[test]
@@ -312,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn choose_best_prefers_trigger_matching_action() {
+    fn choose_takes_the_trigger_response_outright() {
         let policy = sample_policy();
         let mut agent = Agent::new("agent", policy.clone(), 1_000.0);
         agent.open_position(500.0, 200.0, 1.0);
@@ -326,18 +386,17 @@ mod tests {
         }];
         let mut rng = rand::SeedableRng::seed_from_u64(11);
 
-        let decision = choose_best(
-            &score_actions(
+        for _ in 0..100 {
+            let scores = score_actions(
                 &policy,
                 LENDING_RUNTIME_ACTIONS,
                 &agent,
                 &observation,
                 &fired_triggers,
                 &mut rng,
-            ),
-            fired_triggers,
-        );
-
-        assert_eq!(decision.chosen, RuntimeAction::Repay);
+            );
+            let decision = choose(&scores, fired_triggers.clone(), &mut rng);
+            assert_eq!(decision.chosen, RuntimeAction::Repay);
+        }
     }
 }

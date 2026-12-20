@@ -195,7 +195,12 @@ evolve during a run, declare the programs/accounts/snapshots generically in
 `Riptide.toml` and model the mutation in project-owned services.
 
 Generic personas stay inline in the
-adapter; the sweep and flows in the crate drive them. Do not write fixture `manifest.json`, `policies.json`,
+adapter; the sweep and flows in the crate drive them. Each flow, every persona
+draws one action at random in proportion to its `action_weights`, from the
+seed, so `contribute = 3, refund = 1` contributes about three times in four.
+Weight every action you want the persona to take at some point: an action at
+weight 0 is never drawn. A fired trigger's response is taken outright. Read
+`data.ticks` from `sim debug` to check the mix you get. Do not write fixture `manifest.json`, `policies.json`,
 or `.riptide/personas/` in user repos.
 
 `riptide sim generate` wires the family's Floor Invariants into
