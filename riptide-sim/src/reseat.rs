@@ -17,7 +17,7 @@ use crate::kernel::persona::{Agent, AgentObservation, AgentRuntime, Decision, Ru
 use crate::kernel::semantics::{
     evaluate, evaluate_expression_invariants, parse, Context, SemanticsDescriptor, Severity, Value,
 };
-use crate::kernel::types::ObservationValue;
+use crate::kernel::types::{ObservationValue, TriggerCondition};
 use crate::world::{TxOutcome, World};
 
 /// Parse and evaluate a single expression source against `context`. Used by
@@ -226,6 +226,13 @@ pub fn step_personas(
     for idx in runtime.acting_order(agents.len()) {
         let agent = &mut agents[idx];
         let observation = observe(world, agent);
+        if let Some(key) = missing_trigger_observation(agent, &observation) {
+            bail!(
+                "persona `{}` has a trigger on observation `{key}`, but observe() did not provide it: \
+                 add `.observe(\"{key}\", ObservationValue::..)` to the ObservationBuilder in flows.rs `observe`",
+                agent.policy.persona_id
+            );
+        }
         let decision = runtime.decide(agent, &observation, &action_space);
         if !matches!(decision.chosen, RuntimeAction::NoOp) {
             let ambient = world.act_as(Some(agent.policy.persona_id.clone()));
@@ -244,11 +251,30 @@ pub fn step_personas(
     Ok(decisions.into_iter().flatten().collect())
 }
 
+/// The first observation key one of `agent`'s triggers compares that
+/// `observation` does not carry: a trigger on it could never fire.
+fn missing_trigger_observation(agent: &Agent, observation: &AgentObservation) -> Option<String> {
+    agent
+        .policy
+        .triggers
+        .iter()
+        .find_map(|trigger| match &trigger.condition {
+            TriggerCondition::ObservationCompare { key, .. }
+                if !observation.custom_observations.contains_key(key) =>
+            {
+                Some(key.clone())
+            }
+            _ => None,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::kernel::semantics::Severity;
-    use crate::kernel::types::{Policy, PositionSizing, PositionSizingStrategy};
+    use crate::kernel::types::{
+        ComparisonOp, Policy, PositionSizing, PositionSizingStrategy, Trigger, TriggerValue,
+    };
 
     fn policy(action: &str) -> Policy {
         Policy {
@@ -398,6 +424,60 @@ mod tests {
 
         assert!(firsts.iter().any(|actor| actor == "test"));
         assert!(firsts.iter().any(|actor| actor == "second"));
+    }
+
+    fn compare_trigger(key: &str) -> Trigger {
+        Trigger {
+            condition: TriggerCondition::ObservationCompare {
+                key: key.into(),
+                op: ComparisonOp::Lt,
+                value: TriggerValue::UInt(50),
+            },
+            response: "open_swap".into(),
+            severity: 1,
+            cooldown_ticks: 0,
+            weight_boost: Some(5.0),
+        }
+    }
+
+    #[test]
+    fn a_trigger_on_an_observation_observe_never_provides_fails_the_step_by_name() {
+        let mut idle = policy("open_swap");
+        idle.action_weights.insert("no_op".into(), 1_000.0);
+        idle.triggers = vec![compare_trigger("vault_a")];
+        let step = |provide: bool| {
+            let mut world = World::new(Pubkey::new_unique());
+            let mut agents = vec![Agent::new("a", idle.clone(), 1_000.0)];
+            let decisions = step_personas(
+                &mut world,
+                &mut AgentRuntime::new(7),
+                &mut agents,
+                &[Pubkey::new_unique()],
+                |_world, _agent| {
+                    let builder = ObservationBuilder::new(1);
+                    if provide {
+                        builder
+                            .observe("vault_a", ObservationValue::UInt(10))
+                            .build()
+                    } else {
+                        builder.build()
+                    }
+                },
+                &mut CountingExecutor {
+                    space: vec![RuntimeAction::Custom("open_swap".into())],
+                    executed: Vec::new(),
+                },
+            );
+            decisions.map(|decisions| decisions[0].chosen.clone())
+        };
+
+        let err = step(false).unwrap_err().to_string();
+        assert!(err.contains("trigger on observation `vault_a`"), "{err}");
+        assert_eq!(
+            step(true).unwrap(),
+            RuntimeAction::Custom("open_swap".into()),
+            "a fired trigger's response wins over the heavy no_op weight"
+        );
     }
 
     #[test]

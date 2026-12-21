@@ -205,7 +205,12 @@ weight 0 is never drawn. Doing nothing is drawn the same way under the key
 `no_op`: `refund_offer = 1, no_op = 3` refunds in about one flow in four.
 Without a `no_op` weight a persona acts nearly every flow, so give one to any
 persona that should act only now and then (a maker that rarely cancels, a
-whale that rarely moves). A fired trigger's response is taken outright.
+whale that rarely moves). A trigger, `triggers = [{ if = "vault_a > 0", then =
+"take_offer", weight_boost = 2 }]`, compares an observation with a constant
+(`<`, `>` or `==`) each flow; while it holds, its response is taken outright.
+`observe` in `flows.rs` must provide every key a trigger compares, read from
+the world (the comment above it shows how to pass it addresses from
+`sim.accounts`); a missing key fails the flow and names it.
 The order personas act in within a flow is drawn from the seed too, so
 whoever reaches a contested offer or position first changes from seed to seed.
 A persona action whose account is already gone (an offer taken, a position

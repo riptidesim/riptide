@@ -229,9 +229,12 @@ function renderInstruction(ix: GenericInstruction, ctx: RenderContext): string {
   const accountFields = ix.accounts
     .map((account) => `    pub ${rustIdent(account.name)}: AccountMeta,`)
     .join("\n");
-  const metas = ix.accounts
-    .map((account) => `        metas.push(self.${rustIdent(account.name)}.clone());`)
-    .join("\n");
+  const metas =
+    ix.accounts.length === 0
+      ? "Vec::new()"
+      : `vec![\n${ix.accounts
+          .map((account) => `            self.${rustIdent(account.name)}.clone(),`)
+          .join("\n")}\n        ]`;
   const discriminator = ix.discriminator.join(", ");
 
   return `#[derive(Debug, Clone, BorshSerialize)]
@@ -246,8 +249,7 @@ ${accountFields || ""}
 
 impl ${accountsStruct} {
     pub fn to_metas(&self, remaining: &[AccountMeta]) -> Vec<AccountMeta> {
-        let mut metas = Vec::new();
-${metas}
+        let mut metas = ${metas};
         metas.extend_from_slice(remaining);
         metas
     }

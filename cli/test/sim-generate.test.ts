@@ -848,3 +848,27 @@ test("a no_op weight is accepted and reaches the persona: it sets how often the 
   const executor = await readFile(path.join(result.dir, "src", "executor.rs"), "utf8");
   assert.match(executor, /\("no_op"\.to_string\(\), 3f64\)/);
 });
+
+test("an adapter trigger reaches its persona as an ObservationCompare trigger", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-trigger-"));
+  const fixture = path.join(root, "fixture");
+  await cp(path.dirname(derivableAdapter), fixture, { recursive: true });
+  const adapter = path.join(fixture, path.basename(derivableAdapter));
+  const source = await readFile(adapter, "utf8");
+  const triggered = source.replace(
+    "action_weights = { contribute = 1.0, withdraw = 0.2 }",
+    'action_weights = { contribute = 1.0, withdraw = 0.2 }\ntriggers = [{ if = "treasury.total < 500", then = "withdraw", weight_boost = 5.0 }]'
+  );
+  assert.notEqual(triggered, source);
+  await writeFile(adapter, triggered);
+
+  const result = await generateQuiet(root, adapter);
+  const executor = await readFile(path.join(result.dir, "src", "executor.rs"), "utf8");
+  assert.match(
+    executor,
+    /condition: TriggerCondition::ObservationCompare \{\n\s+key: "treasury\.total"\.to_string\(\),\n\s+op: ComparisonOp::Lt,\n\s+value: TriggerValue::UInt\(500\),\n\s+\},\n\s+response: "withdraw"\.to_string\(\),/
+  );
+  assert.match(executor, /weight_boost: Some\(5f64\),/);
+  assert.match(executor, /use riptide_sim::kernel::types::\{ComparisonOp, Policy, PositionSizing, PositionSizingStrategy, Trigger, TriggerCondition, TriggerValue\};/);
+  assert.doesNotMatch(executor, /TODO\(triggers\)/);
+});

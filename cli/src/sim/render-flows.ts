@@ -435,9 +435,18 @@ function assembleExecutor(input: ExecutorModel): string {
   const usesArgLiteral =
     input.usesPersonaArgs ||
     input.personas.some((p) => Object.keys(p.def.persona_args ?? {}).length > 0);
-  const kernelTypesImport = usesArgLiteral
-    ? "use riptide_sim::kernel::types::{ArgLiteral, Policy, PositionSizing, PositionSizingStrategy};"
-    : "use riptide_sim::kernel::types::{Policy, PositionSizing, PositionSizingStrategy};";
+  const usesTriggers = input.personas.some((p) => (p.def.triggers ?? []).length > 0);
+  const kernelTypes = [
+    usesArgLiteral ? "ArgLiteral" : null,
+    usesTriggers ? "ComparisonOp" : null,
+    "Policy",
+    "PositionSizing",
+    "PositionSizingStrategy",
+    usesTriggers ? "Trigger" : null,
+    usesTriggers ? "TriggerCondition" : null,
+    usesTriggers ? "TriggerValue" : null
+  ].filter((name): name is string => name !== null);
+  const kernelTypesImport = `use riptide_sim::kernel::types::{${kernelTypes.join(", ")}};`;
 
   const body = `fn meta(pubkey: Pubkey, is_signer: bool, is_writable: bool) -> AccountMeta {
     AccountMeta {
@@ -449,9 +458,9 @@ function assembleExecutor(input: ExecutorModel): string {
 
 /// One [\`Agent\`] per declared persona, sized by its \`[personas.<name>].amount\`.
 pub fn build_agents() -> Vec<Agent> {
-    let mut agents: Vec<Agent> = Vec::new();
+    vec![
 ${agentPushes}
-    agents
+    ]
 }
 
 /// The persona decision runtime, seeded from the iteration's seed: each seed
@@ -594,8 +603,20 @@ use riptide_sim::solana_sdk::signature::Keypair;
 
   const body = `${genesisHelpers}${initBody}
 
-/// What each persona sees before it decides. Add the observations a persona
-/// trigger compares against.
+/// What each persona sees before it decides. Every observation an adapter
+/// trigger compares (\`if = "vault_a < 50"\`) must be here, read from the world.
+/// Pass the addresses it reads from \`guided_flow\`, which can see \`sim.accounts\`:
+///
+///     fn observe(world: &mut World, _agent: &Agent, vault: Pubkey) -> AgentObservation {
+///         ObservationBuilder::new(1)
+///             .observe("vault_a", ObservationValue::UInt(token_amount(world, &vault)))
+///             .build()
+///     }
+///
+///     let vault = sim.accounts.vault.get("vault");
+///     drive_personas(sim, move |world, agent| observe(world, agent, vault))
+///
+/// A trigger whose observation is missing fails the flow, naming the key.
 fn observe(world: &mut World, agent: &Agent) -> AgentObservation {
     minimal_observation(world, agent)
 }
@@ -645,29 +666,58 @@ function renderAgentPush(persona: { name: string; def: PersonaDefinition }): str
           .map(([key, value]) => `(${rustStr(key)}.to_string(), ${argLiteralValue(value)})`)
           .join(", ")}])`;
   const triggers = def.triggers ?? [];
-  const triggersComment =
-    triggers.length > 0
-      ? `\n        // TODO(triggers): ${triggers.length} declared persona trigger(s) are not\n        // auto-translated; author TriggerCondition entries here if needed.`
-      : "";
-  return `    // persona: ${persona.name}${triggersComment}
-    agents.push(Agent::new(
-        ${rustStr(persona.name)},
-        Policy {
-            persona_id: ${rustStr(persona.name)}.to_string(),
-            persona_label: ${rustStr(label)}.to_string(),
-            action_rate_multiplier: ${rustFloat(def.action_rate_multiplier)},
-            risk_tolerance: 0.5,
-            action_weights: ${weightsExpr},
-            triggers: Vec::new(),
-            position_sizing: PositionSizing {
-                strategy: PositionSizingStrategy::Fixed,
-                params: BTreeMap::from([("amount".to_string(), ${rustFloat(def.amount)})]),
+  const triggersExpr =
+    triggers.length === 0
+      ? "Vec::new()"
+      : `vec![\n${triggers.map(renderTrigger).join("\n")}\n                ]`;
+  return `        // persona: ${persona.name}
+        Agent::new(
+            ${rustStr(persona.name)},
+            Policy {
+                persona_id: ${rustStr(persona.name)}.to_string(),
+                persona_label: ${rustStr(label)}.to_string(),
+                action_rate_multiplier: ${rustFloat(def.action_rate_multiplier)},
+                risk_tolerance: 0.5,
+                action_weights: ${weightsExpr},
+                triggers: ${triggersExpr},
+                position_sizing: PositionSizing {
+                    strategy: PositionSizingStrategy::Fixed,
+                    params: BTreeMap::from([("amount".to_string(), ${rustFloat(def.amount)})]),
+                },
+                max_exposure: 1.0,
+                persona_args: ${personaArgsExpr},
             },
-            max_exposure: 1.0,
-            persona_args: ${personaArgsExpr},
-        },
-        ${rustFloat(def.amount)},
-    ));`;
+            ${rustFloat(def.amount)},
+        ),`;
+}
+
+const TRIGGER_OPS: Record<string, string> = { "<": "Lt", ">": "Gt", "==": "Eq" };
+
+/**
+ * One adapter trigger, `if = "<observation> <op> <constant>"`, as the runtime
+ * `ObservationCompare` trigger that boosts `then` by `weight_boost` while it
+ * holds. The adapter validator has already checked the condition's shape.
+ */
+function renderTrigger(trigger: { if: string; then: string; weight_boost: number }): string {
+  const [key, op, constant] = trigger.if.trim().split(/\s+/) as [string, string, string];
+  return `                    Trigger {
+                        condition: TriggerCondition::ObservationCompare {
+                            key: ${rustStr(key)}.to_string(),
+                            op: ComparisonOp::${TRIGGER_OPS[op]},
+                            value: ${triggerValue(constant)},
+                        },
+                        response: ${rustStr(trigger.then)}.to_string(),
+                        severity: 1,
+                        cooldown_ticks: 0,
+                        weight_boost: Some(${rustFloat(trigger.weight_boost)}),
+                    },`;
+}
+
+function triggerValue(constant: string): string {
+  if (constant === "true" || constant === "false") return `TriggerValue::Bool(${constant})`;
+  if (/^-\d+$/.test(constant)) return `TriggerValue::Int(${constant})`;
+  if (/^\d+$/.test(constant)) return `TriggerValue::UInt(${constant})`;
+  return `TriggerValue::String(${rustStr(constant)}.to_string())`;
 }
 
 function argLiteralValue(value: ArgLiteral): string {
