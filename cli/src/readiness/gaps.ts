@@ -23,7 +23,9 @@ import {
 import {
   inspectReadinessWorkspace,
   type ReadinessAdapterInspection,
+  type ReadinessAssessmentInspection,
   type ReadinessInspection,
+  type ReadinessRiskSurfaceInspection,
   type ReadinessSimCrateInspection,
   type ReadinessTimedFile,
 } from "./inspector.js";
@@ -54,6 +56,10 @@ interface ReadinessFacts {
   unrunCratePaths: string[];
   riskSurfacePaths: string[];
   assessmentPaths: string[];
+  /** The least advanced sim crate, whose next step is the workspace's, and its current surface. */
+  focus: { crate: string; surface?: string } | null;
+  /** Where the next Assessment goes. */
+  nextAssessmentDir: string;
   /** Outputs that exist but were made from inputs that have changed since. */
   stale: {
     simCrate?: { output: string; changed: string; adapter?: string };
@@ -131,58 +137,41 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
   const invalidAdapters = inspection.riptide.adapters.filter(
     (adapter) => adapter.validationStatus !== "valid"
   );
-  // A stage counts only when its output was made from the current inputs.
+  // Each sim crate has its own stage, and only its own outputs count toward
+  // it: the workspace is as far along as its least advanced crate.
+  const crates = [...inspection.riptide.simCrates].sort((left, right) =>
+    compareCodePoints(left.relativePath, right.relativePath)
+  );
+  const allAssessments = inspection.riptide.assessments;
+  const stages = crates.map((crate) => crateStage(crate, inspection.riptide.riskSurfaces, allAssessments));
+  const currentStages = stages.filter((stage) => stage.rank > 0);
+  const focus = [...stages].sort((left, right) => left.rank - right.rank)[0];
+  const minRank = focus?.rank ?? -1;
+
   const stale: ReadinessFacts["stale"] = {};
-  const crates = inspection.riptide.simCrates;
-  const currentCrates = crates.filter((crate) => simCrateChangedInput(crate) === undefined);
-  const staleCrate = crates.find((crate) => simCrateChangedInput(crate) !== undefined);
-  if (currentCrates.length === 0 && staleCrate) {
+  if (focus?.rank === 0 && focus.changed) {
     stale.simCrate = {
-      output: staleCrate.relativePath,
-      changed: simCrateChangedInput(staleCrate)!.relativePath,
-      ...(staleCrate.adapterRelativePath ? { adapter: staleCrate.adapterRelativePath } : {}),
+      output: focus.crate.relativePath,
+      changed: focus.changed.relativePath,
+      ...(focus.crate.adapterRelativePath ? { adapter: focus.crate.adapterRelativePath } : {}),
     };
   }
-  const newestSource = currentCrates
-    .map((crate) => crate.newestSource)
-    .filter((file): file is ReadinessTimedFile => file !== undefined)
-    .sort((left, right) => right.mtimeMs - left.mtimeMs)[0];
-  const surfaces = currentCrates.length > 0 ? inspection.riptide.riskSurfaces : [];
-  const crateDir = (crate: { relativePath: string }) => path.posix.dirname(crate.relativePath);
-  // A surface whose summary names its crate is current when that crate is and
-  // the surface is newer than its sources; one from before summaries named the
-  // crate is judged against every crate's sources.
-  const currentSurfaces = surfaces.filter((surface) => {
-    if (surface.simCrateDir === undefined) return !newestSource || surface.mtimeMs >= newestSource.mtimeMs;
-    const crate = currentCrates.find((entry) => crateDir(entry) === surface.simCrateDir);
-    return crate !== undefined && (!crate.newestSource || surface.mtimeMs >= crate.newestSource.mtimeMs);
-  });
-  const unrunCrates = currentCrates.filter(
-    (crate) =>
-      !currentSurfaces.some((surface) => surface.simCrateDir === undefined || surface.simCrateDir === crateDir(crate))
-  );
-  if (currentSurfaces.length === 0 && surfaces.length > 0 && newestSource) {
-    stale.riskSurface = { output: surfaces[0]!.relativePath, changed: newestSource.relativePath };
+  if (focus?.rank === 1 && focus.staleSurface && focus.crate.newestSource) {
+    stale.riskSurface = { output: focus.staleSurface, changed: focus.crate.newestSource.relativePath };
   }
-  const assessments = currentSurfaces.length > 0 ? inspection.riptide.assessments : [];
-  // An Assessment is current when it was built from a current surface and,
-  // when it recorded one, the summary beside it: the summary carries what the
-  // sweep sent and what the program refused, which the surface does not.
-  const currentAssessments = assessments.filter((assessment) =>
-    currentSurfaces.some(
-      (surface) =>
-        assessment.surfaceSha256 === surface.sha256 &&
-        (assessment.summarySha256 === undefined || assessment.summarySha256 === surface.summarySha256)
-    )
-  );
-  if (currentAssessments.length === 0 && assessments.length > 0) {
-    stale.assessment = { output: assessments[0]!.relativePath };
+  if (focus?.rank === 2) {
+    // An Assessment current for no crate was built from a surface since rebuilt or removed.
+    const orphan = allAssessments.find(
+      (assessment) => !stages.some((stage) => stage.assessments.includes(assessment.relativePath))
+    );
+    if (orphan) stale.assessment = { output: orphan.relativePath };
   }
 
-  const simCratePaths = uniqueSorted(currentCrates.map((entry) => entry.relativePath));
-  const unrunCratePaths = currentSurfaces.length > 0 ? uniqueSorted(unrunCrates.map((entry) => entry.relativePath)) : [];
-  const riskSurfacePaths = uniqueSorted(currentSurfaces.map((entry) => entry.relativePath));
-  const assessmentPaths = uniqueSorted(currentAssessments.map((entry) => entry.relativePath));
+  const simCratePaths = uniqueSorted(currentStages.map((stage) => stage.crate.relativePath));
+  const unrunCratePaths =
+    minRank === 1 ? uniqueSorted(stages.filter((stage) => stage.rank === 1).map((stage) => stage.crate.relativePath)) : [];
+  const riskSurfacePaths = uniqueSorted(currentStages.flatMap((stage) => stage.surfaces.map((surface) => surface.relativePath)));
+  const assessmentPaths = uniqueSorted(stages.flatMap((stage) => stage.assessments));
 
   return {
     evidenceSnapshot: {
@@ -190,9 +179,9 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
       local_repo: inspection.repo.exists && inspection.repo.isDirectory,
       build_or_program_artifacts: buildArtifactPaths.length > 0,
       riptide_workspace: inspection.riptide.present && validAdapters.length > 0,
-      sim_crate: simCratePaths.length > 0,
-      risk_surface: riskSurfacePaths.length > 0 && unrunCratePaths.length === 0,
-      assessment: assessmentPaths.length > 0,
+      sim_crate: minRank >= 1,
+      risk_surface: minRank >= 2,
+      assessment: minRank >= 3,
     },
     buildArtifactPaths,
     buildCommand: inspection.build.anchorToml ? "anchor build" : "cargo build-sbf",
@@ -203,7 +192,71 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
     riskSurfacePaths,
     assessmentPaths,
     stale,
+    focus: focus
+      ? {
+          crate: focus.crate.relativePath,
+          ...(focus.surfaces[0] ? { surface: focus.surfaces[0].relativePath } : {}),
+        }
+      : null,
+    nextAssessmentDir: nextAssessmentDir(allAssessments.map((assessment) => assessment.relativePath)),
   };
+}
+
+interface CrateStage {
+  crate: ReadinessSimCrateInspection;
+  /** 0 stale, 1 generated with no current surface, 2 a current surface with no current Assessment, 3 assessed. */
+  rank: 0 | 1 | 2 | 3;
+  /** The generator input that changed after the crate was generated. */
+  changed?: ReadinessTimedFile;
+  /** Current surfaces built from this crate's sweep. */
+  surfaces: ReadinessRiskSurfaceInspection[];
+  /** A surface of this crate older than its sources. */
+  staleSurface?: string;
+  /** Assessments built from one of `surfaces` and the summary beside it. */
+  assessments: string[];
+}
+
+/**
+ * How far one crate has gone. A surface is this crate's when its summary names
+ * the crate, or names none (from before summaries did); it is current when it
+ * is newer than the crate's sources. An Assessment is current when it was
+ * built from a current surface and, when it recorded one, the summary beside
+ * it: the summary carries what the sweep sent and what the program refused,
+ * which the surface does not.
+ */
+function crateStage(
+  crate: ReadinessSimCrateInspection,
+  allSurfaces: ReadinessRiskSurfaceInspection[],
+  allAssessments: ReadinessAssessmentInspection[]
+): CrateStage {
+  const changed = simCrateChangedInput(crate);
+  if (changed) return { crate, rank: 0, changed, surfaces: [], assessments: [] };
+  const dir = path.posix.dirname(crate.relativePath);
+  const own = allSurfaces.filter((surface) => surface.simCrateDir === undefined || surface.simCrateDir === dir);
+  const surfaces = own.filter((surface) => !crate.newestSource || surface.mtimeMs >= crate.newestSource.mtimeMs);
+  if (surfaces.length === 0) {
+    return { crate, rank: 1, surfaces, ...(own[0] ? { staleSurface: own[0].relativePath } : {}), assessments: [] };
+  }
+  const assessments = allAssessments
+    .filter((assessment) =>
+      surfaces.some(
+        (surface) =>
+          assessment.surfaceSha256 === surface.sha256 &&
+          (assessment.summarySha256 === undefined || assessment.summarySha256 === surface.summarySha256)
+      )
+    )
+    .map((assessment) => assessment.relativePath);
+  return { crate, rank: assessments.length > 0 ? 3 : 2, surfaces, assessments };
+}
+
+/** The next `.riptide/assessments/NNN` after the highest one present: assess refuses to render beside a later one. */
+function nextAssessmentDir(assessmentPaths: string[]): string {
+  const numbers = assessmentPaths
+    .map((file) => /^\.riptide\/assessments\/(\d+)\/assessment\.json$/.exec(file)?.[1])
+    .filter((digits): digits is string => digits !== undefined)
+    .map((digits) => Number.parseInt(digits, 10));
+  const next = numbers.length > 0 ? Math.max(...numbers) + 1 : 1;
+  return `.riptide/assessments/${String(next).padStart(3, "0")}`;
 }
 
 /** The newest generator input (adapter, program, IDL) written after the crate was generated. */
@@ -411,10 +464,12 @@ function buildNextActions(facts: ReadinessFacts, reasons: ReadinessReason[]): Re
   };
   const adapter =
     facts.stale.simCrate?.adapter ?? facts.validAdapters[0]?.relativePath ?? ".riptide/adapters/<protocol>.toml";
-  const simManifest = facts.unrunCratePaths[0] ?? facts.simCratePaths[0] ?? facts.stale.simCrate?.output;
-  const simDir = simManifest ? path.posix.dirname(simManifest) : ".riptide/sim";
+  const simDir = facts.focus ? path.posix.dirname(facts.focus.crate) : ".riptide/sim";
+  // Each crate's sweep and surface live in its own run directory, so two
+  // crates' surfaces never overwrite each other.
   const runDir = `${simDir}/artifacts/sweep`;
-  const surfaceDir = facts.riskSurfacePaths[0] ? path.posix.dirname(facts.riskSurfacePaths[0]) : runDir;
+  const surfaceDir = facts.focus?.surface ? path.posix.dirname(facts.focus.surface) : runDir;
+  const generateDir = simDir === ".riptide/sim" ? "" : ` --dir ${simDir}`;
 
   for (const reason of reasons) {
     switch (reason.code) {
@@ -439,18 +494,18 @@ function buildNextActions(facts: ReadinessFacts, reasons: ReadinessReason[]): Re
         break;
       case "sim-crate-missing":
       case "sim-crate-stale":
-        add("sim", `Run \`riptide sim generate --adapter ${adapter} --json\` and resolve any setup gaps it reports.`);
+        add("sim", `Run \`riptide sim generate --adapter ${adapter}${generateDir} --json\` and resolve any setup gaps it reports.`);
         break;
       case "risk-surface-missing":
       case "risk-surface-stale":
         add(
           "surface",
-          `Run \`riptide sim run ${simDir} --out ${runDir} --json\`, then \`riptide sim surface ${runDir} --sim ${simDir} --json\`.`
+          `Run \`riptide sim run ${simDir} --out ${runDir} --json\`, then \`riptide sim surface ${runDir} --sim ${simDir} --out ${runDir} --json\`.`
         );
         break;
       case "assessment-missing":
       case "assessment-stale":
-        add("assessment", `Run \`riptide assess ${surfaceDir} --json --out .riptide/assessments/001\`.`);
+        add("assessment", `Run \`riptide assess ${surfaceDir} --json --out ${facts.nextAssessmentDir}\`.`);
         break;
       case "core-semantic-class-available":
         add("semantics", semanticMappingAction(facts.validAdapters));

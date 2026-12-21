@@ -230,9 +230,14 @@ simulation runs:
   `campaign-summary.json` beside that surface, is reported as
   `sim-crate-stale`, `risk-surface-stale` or `assessment-stale`, and the
   level drops to the last current stage. A surface's summary names the
-  sim crate whose sweep built it (`guided_sim_crate`), so with several
-  crates each needs a surface of its own, and one never swept is reported
-  as `risk-surface-missing`.
+  sim crate whose sweep built it (`guided_sim_crate`). Each crate has its
+  own stage, counting only its own surfaces and the Assessments built from
+  them, and the workspace level is that of its least advanced crate: with
+  several crates, each needs a current crate, a surface of its own and an
+  Assessment of that surface. The next actions name that crate: its
+  `--dir` when regenerating, a sweep and surface both written to
+  `<crate>/artifacts/sweep` so two crates' surfaces never overwrite each
+  other, and the next free `.riptide/assessments/NNN`.
   The health check probes the documented
   toolchain surface (`node`, `npm`, `rustc`, `cargo`, `solana`,
   `cargo-build-sbf`) via `execFile` without spawning a shell, and walks

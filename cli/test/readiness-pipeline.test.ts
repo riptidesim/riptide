@@ -201,10 +201,45 @@ test("a surface counts only for the sim crate whose sweep built it", async () =>
   assert.match(reason!.message, /No current risk surface was built from \.riptide\/lending\/Riptide\.toml/);
   assert.match(report.nextActions[0]!.action, /riptide sim run \.riptide\/lending /);
 
-  // Once the lending crate has its own sweep, both count.
-  await put(path.join(root, ".riptide", "runs", "lending", "risk-surface.json"), JSON.stringify({ surface_digest: "len" }), 2);
+  // Once the lending crate has its own sweep, both have surfaces; only one has an Assessment.
+  const lendingSurface = JSON.stringify({ surface_digest: "len" });
+  await put(path.join(root, ".riptide", "runs", "lending", "risk-surface.json"), lendingSurface, 2);
   await put(path.join(root, ".riptide", "runs", "lending", "campaign-summary.json"), JSON.stringify({ guided_sim_crate: "../../lending" }), 2);
+  const surfaced = (await inspectAndAnalyzeReadiness(root)).report;
+  assert.equal(surfaced.support.current, "L5", "the lending surface has no Assessment yet");
+  assert.match(surfaced.nextActions[0]!.action, /riptide assess \.riptide\/runs\/lending --json --out \.riptide\/assessments\/002/);
+
+  await put(
+    path.join(root, ".riptide", "assessments", "002", "assessment.json"),
+    JSON.stringify({ reproduction: { hashes: { surface_sha256: createHash("sha256").update(lendingSurface).digest("hex") } } }),
+    3
+  );
   assert.equal((await inspectAndAnalyzeReadiness(root)).report.support.current, "L6");
+});
+
+test("a stale crate holds the workspace back even when another crate is assessed", async () => {
+  const root = await repoAtStage("assessment");
+  // A second crate generated from an adapter that changed afterwards.
+  await putCrate(root, "lending", 1);
+  const lendingAdapter = path.join(root, ".riptide", "adapters", "lending.toml");
+  await put(path.join(root, ".riptide", "lending", "setup-gaps.json"), JSON.stringify({ schema_version: "setup-gaps.v1", adapter: lendingAdapter }), 1);
+  await put(lendingAdapter, await readFile(path.join(root, ".riptide", "adapters", "pool.toml")), 4);
+
+  const { report } = await inspectAndAnalyzeReadiness(root);
+  assert.equal(report.support.current, "L3", JSON.stringify(report.support.partialReasons));
+  const reason = report.support.partialReasons.find((r) => r.code === "sim-crate-stale");
+  assert.match(reason!.message, /lending\.toml changed after the sim crate was generated \(\.riptide\/lending\/Riptide\.toml\)/);
+  assert.match(report.nextActions[0]!.action, /riptide sim generate --adapter \.riptide\/adapters\/lending\.toml --dir \.riptide\/lending --json/);
+});
+
+test("each crate's suggested sweep writes its surface into its own run directory", async () => {
+  const root = await repoAtStage("sim");
+  await putCrate(root, "lending", 1);
+  const { report } = await inspectAndAnalyzeReadiness(root);
+  assert.match(
+    report.nextActions[0]!.action,
+    /riptide sim surface \.riptide\/lending\/artifacts\/sweep --sim \.riptide\/lending --out \.riptide\/lending\/artifacts\/sweep --json/
+  );
 });
 
 test("an assessment whose surface still matches but whose summary changed is stale", async () => {
