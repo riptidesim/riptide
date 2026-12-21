@@ -206,7 +206,10 @@ function hasNonEmptyRuntimePath(value: string | undefined): boolean {
 // literals). Mirrors `engine/src/adapter/schema.rs::ArgLiteral`.
 export const ArgLiteralSchema = z.union([
   z.boolean(),
-  z.number().int(),
+  z.number().refine(Number.isSafeInteger, {
+    message:
+      "integer is beyond 9007199254740991, so reading the TOML already rounded it; write the exact value as a decimal string, such as \"18446744073709551615\""
+  }),
   z.string()
 ]);
 export type ArgLiteral = z.infer<typeof ArgLiteralSchema>;

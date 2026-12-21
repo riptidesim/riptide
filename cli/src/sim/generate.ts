@@ -19,7 +19,7 @@ import {
 } from "./setup-gaps.js";
 import { renderBootstrapManifest } from "./render-manifest.js";
 import { renderInvariants, renderSemantics, renderViolations, uncheckedInvariants } from "./render-invariants.js";
-import { renderExecutor, renderFlows, renderFlowsStub } from "./render-flows.js";
+import { argLiteralProblems, renderExecutor, renderFlows, renderFlowsStub } from "./render-flows.js";
 import {
   renderMain,
   renderOracleService,
@@ -112,6 +112,14 @@ export async function generateSim(
       err instanceof Error ? err.message : String(err),
       "sim_idl_invalid",
       `rebuild the program's IDL (anchor build) or point idl_path in ${resolved.path} at a readable Anchor IDL, then rerun`
+    );
+  }
+  const argProblems = argLiteralProblems(resolved.adapter, idl);
+  if (argProblems.length > 0) {
+    throw new SimGenerateError(
+      `${resolved.path}: ${argProblems.join("; ")}`,
+      "sim_adapter_invalid",
+      `change each value in ${resolved.path} to one its IDL type holds, then rerun`
     );
   }
   const outDir = path.resolve(cwd, options.dir ?? ".riptide/sim");

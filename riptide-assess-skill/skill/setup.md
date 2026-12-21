@@ -92,6 +92,9 @@ crate.
   persona_args = { swap_a = true }
   ```
 
+  Write an integer above 9007199254740991 as a decimal string
+  (`max_amount_in = "18446744073709551615"`): TOML numbers that large are
+  rounded when read, so the adapter refuses them.
   `[lineage].unsupported_fields` lists every such instruction `init` left
   unmapped; map it this way rather than leaving it out of the persona model.
 - Do not omit setup-heavy accounts just because generated setup fills their

@@ -285,7 +285,11 @@ function argLiteralExpr(value: ArgLiteral, ty: string): { expr: string; usesPers
       const key = value.slice("@persona.".length);
       return { expr: personaArgExpr(key, ty), usesPersonaArgs: true };
     }
-    // A bare string literal is a base58 pubkey.
+    // A decimal string for an integer argument is its exact value; any other
+    // bare string literal is a base58 pubkey.
+    if (isNumericRustType(ty) && DECIMAL.test(value)) {
+      return { expr: `${BigInt(value)}_${ty}`, usesPersonaArgs: false };
+    }
     return { expr: pubkeyExpr(value), usesPersonaArgs: false };
   }
   // Typed literals (`0_u64`, `1_u8`), not casts: clippy rejects a cast literal.
@@ -296,7 +300,7 @@ function argLiteralExpr(value: ArgLiteral, ty: string): { expr: string; usesPers
   }
   // number
   if (ty === "bool") return { expr: value !== 0 ? "true" : "false", usesPersonaArgs: false };
-  if (isNumericRustType(ty)) return { expr: `${value}_${ty}`, usesPersonaArgs: false };
+  if (isNumericRustType(ty)) return { expr: `${BigInt(value)}_${ty}`, usesPersonaArgs: false };
   return { expr: `(${value} as ${ty})`, usesPersonaArgs: false };
 }
 
@@ -1019,6 +1023,37 @@ const NUMERIC_RUST_TYPES = new Set([
 
 function isNumericRustType(ty: string): boolean {
   return NUMERIC_RUST_TYPES.has(ty);
+}
+
+const DECIMAL = /^-?[0-9]+$/;
+
+/**
+ * Every `[instructions].<name>.args` integer that does not fit its IDL type, as
+ * one sentence each. Rust would refuse the literal with an error about the
+ * generated crate, or, below 2^64 after TOML rounding, take a different number.
+ */
+export function argLiteralProblems(adapter: Adapter, idl: GenericIdl): string[] {
+  const problems: string[] = [];
+  for (const [ixName, mapping] of Object.entries(adapter.instructions)) {
+    const instruction = findIdlInstruction(idl, ixName);
+    if (!instruction) continue;
+    for (const arg of instruction.args) {
+      if (!Object.prototype.hasOwnProperty.call(mapping.args ?? {}, arg.name)) continue;
+      const value = mapping.args[arg.name];
+      const ty = argRustType(arg.type);
+      if (!isNumericRustType(ty)) continue;
+      const exact = typeof value === "number" ? BigInt(value) : typeof value === "string" && DECIMAL.test(value) ? BigInt(value) : null;
+      if (exact === null) continue;
+      const bits = BigInt(Number(ty.slice(1)));
+      const [min, max] = ty.startsWith("u") ? [0n, (1n << bits) - 1n] : [-(1n << (bits - 1n)), (1n << (bits - 1n)) - 1n];
+      if (exact < min || exact > max) {
+        problems.push(
+          `[instructions].${ixName}.args.${arg.name} = ${exact} does not fit the IDL type ${ty} (${min} to ${max})`
+        );
+      }
+    }
+  }
+  return problems;
 }
 
 function argRustType(typeRef: GenericTypeRef): string {
