@@ -248,6 +248,17 @@ and lists them under `data.floor_invariants` with whether each is `wired`
 the program's units, declare a `[[semantics.invariants]]` entry with its ID as
 `name`; never delete or rename it.
 
+An invariant is judged once, after the iteration's flows, unless it says
+`check = "every_step"`: then it is also judged after each flow step and the
+services after it. Use that for a property that must hold throughout, such as
+solvency, which a flow can break and a later one repair before the end. A
+breach is recorded with its step and the run goes on, so the iteration's
+`invariant_steps` shows the breach and any recovery; the iteration still
+fails. An account that does not exist yet at a step makes the invariants
+reading it `unavailable` there, not zero. `[semantics] floors = "every_step"`
+does the same for the family's Floor Invariants; an invariant's own `check`
+wins.
+
 Each role field is read at the offset and width the account's decoder block or
 the IDL gives it (Anchor 1.x `types` included); declare it at the type the
 program stores (`u16` for a basis-point fee). A field neither places, such as

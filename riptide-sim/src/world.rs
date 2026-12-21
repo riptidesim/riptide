@@ -81,6 +81,10 @@ pub struct World {
     /// Per-iteration error-severity invariant fires a flow records. A
     /// non-empty list marks the iteration as a surface `fail`. Empty by default.
     iteration_invariant_fires: Vec<String>,
+    /// Per-iteration changes in what the checks after each flow step found,
+    /// one entry each time an invariant's outcome differs from its last one
+    /// (an invariant starts out holding). Empty when no step is checked.
+    iteration_invariant_steps: Vec<InvariantStep>,
     /// Per-iteration persona actions skipped before sending, by the
     /// instruction they would have sent: an account they read was gone.
     iteration_skips: BTreeMap<String, u64>,
@@ -88,6 +92,24 @@ pub struct World {
     loaded_programs: BTreeMap<String, LoadedProgram>,
     /// Every account snapshot file read or fetched, by path: the state it started from.
     loaded_snapshots: BTreeMap<String, LoadedSnapshot>,
+}
+
+/// What a check after one flow step found for one invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOutcome {
+    Held,
+    Breached,
+    /// Not judged: an input was missing or a value it reads was undefined.
+    Unavailable,
+}
+
+/// A change in an invariant's outcome, at the flow step where it was seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InvariantStep {
+    pub invariant: String,
+    pub step: u64,
+    pub outcome: StepOutcome,
 }
 
 /// An account snapshot file the world loaded, from `[[sim.accounts]]` or a
@@ -154,6 +176,7 @@ impl World {
             iteration_parameters: BTreeMap::new(),
             iteration_metrics: BTreeMap::new(),
             iteration_invariant_fires: Vec::new(),
+            iteration_invariant_steps: Vec::new(),
             iteration_skips: BTreeMap::new(),
             loaded_programs: BTreeMap::new(),
             loaded_snapshots: BTreeMap::new(),
@@ -197,6 +220,33 @@ impl World {
             self.iteration_invariant_fires
                 .insert(insert_at, name.to_owned());
         }
+    }
+
+    /// Record what a check after flow step `step` found for `invariant`. Only
+    /// a change from its previous outcome is kept, so a breach followed by a
+    /// recovery reads as two entries. A breach also fires the invariant for
+    /// the iteration: a run that broke it once failed, whatever came after.
+    pub fn record_invariant_step(&mut self, invariant: &str, step: u64, outcome: StepOutcome) {
+        let previous = self
+            .iteration_invariant_steps
+            .iter()
+            .rev()
+            .find(|entry| entry.invariant == invariant)
+            .map_or(StepOutcome::Held, |entry| entry.outcome);
+        if outcome == StepOutcome::Breached {
+            self.record_invariant_fire(invariant);
+        }
+        if outcome != previous {
+            self.iteration_invariant_steps.push(InvariantStep {
+                invariant: invariant.to_owned(),
+                step,
+                outcome,
+            });
+        }
+    }
+
+    pub fn iteration_invariant_steps(&self) -> &[InvariantStep] {
+        &self.iteration_invariant_steps
     }
 
     pub fn iteration_parameters(&self) -> &BTreeMap<String, f64> {

@@ -28,14 +28,17 @@ pub use oracle::{
     PRICE_UPDATE_V2_LEN, PYTH_RECEIVER_PROGRAM,
 };
 pub use reseat::{
-    check_semantics, eval_expr, run_expression_invariants, step_personas, AccountGone,
-    ActionExecutor, ContextBuilder, ObservationBuilder, PERSONA_ACTIONS_SKIPPED,
+    check_semantics, check_semantics_step, eval_expr, run_expression_invariants, step_personas,
+    AccountGone, ActionExecutor, ContextBuilder, ObservationBuilder, PERSONA_ACTIONS_SKIPPED,
 };
 pub use rng::RiptideRng;
 pub use runner::{run, FlowSpec, IntoSimResult, RiptideSimulation, RunnerConfig, SimulationRunner};
 pub use services::Service;
 pub use spl::{spl_mint_data, spl_token_2022_mint_data, spl_token_account_data};
-pub use world::{LoadedProgram, LoadedSnapshot, TxOutcome, World, WorldTransactionBuilder};
+pub use world::{
+    InvariantStep, LoadedProgram, LoadedSnapshot, StepOutcome, TxOutcome, World,
+    WorldTransactionBuilder,
+};
 
 pub use anyhow;
 pub use borsh;

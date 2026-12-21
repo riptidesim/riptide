@@ -147,3 +147,55 @@ test("generated invariants are judged one by one: a derived value that fails doe
   assert.match(rendered, /check_semantics\(&mut sim\.world, &descriptor, derived, ctx, 0\)/);
   assert.match(rendered, /use riptide_sim::\{FiringCheck, Violation, check_semantics\};/);
 });
+
+function withChecks(adapter: Adapter, checks: Record<string, "end" | "every_step">, floors?: "end" | "every_step"): Adapter {
+  const semantics = adapter.semantics!;
+  semantics.invariants = [
+    ...semantics.invariants,
+    { name: "fee_nonzero", expr: "fee_bps >= 1", severity: "warn" as const }
+  ].map((inv) => (checks[inv.name] ? { ...inv, check: checks[inv.name] } : inv));
+  if (floors) semantics.floors = floors;
+  return adapter;
+}
+
+function stepCheck(rendered: string): string {
+  const start = rendered.indexOf("pub fn check_step(");
+  return rendered.slice(start, rendered.indexOf("\n}\n", start) + 3);
+}
+
+test("an invariant declared every_step is judged after each flow step too, reading only what it needs", () => {
+  const rendered = renderSemantics(withChecks(ammAdapter({ fee: "u16" }), { fee_bounded: "every_step" }), ANCHOR_1);
+  const step = stepCheck(rendered);
+  assert.match(step, /pub fn check_step\(sim: &mut Simulation, step: u64\)/);
+  assert.match(step, /descriptor\.invariant\("fee_bounded", "fee_bps <= 1000", Severity::Error\)\?;/);
+  assert.doesNotMatch(step, /fee_nonzero/, "an end-only invariant stays out of the step check");
+  // A missing account leaves its fields out instead of reading zero.
+  assert.match(step, /if sim\.world\.get_account\(&addr\)\.is_some\(\) \{/);
+  assert.doesNotMatch(step, /None => 0/);
+  assert.match(step, /check_semantics_step\(&mut sim\.world, &descriptor, derived, ctx, step\)/);
+  assert.match(rendered, /use riptide_sim::\{FiringCheck, Violation, check_semantics, check_semantics_step\};/);
+  // The end check still judges every invariant.
+  const end = rendered.slice(rendered.indexOf("pub fn check("), rendered.indexOf("pub fn check_step("));
+  assert.match(end, /"fee_bounded"/);
+  assert.match(end, /"fee_nonzero"/);
+});
+
+test("without every_step the step check is a no-op, so existing sims judge exactly as before", () => {
+  const rendered = renderSemantics(withChecks(ammAdapter({ fee: "u16" }), {}), ANCHOR_1);
+  assert.match(stepCheck(rendered), /pub fn check_step\(_sim: &mut Simulation, _step: u64\)[^]*Ok\(\(\)\)/);
+  assert.doesNotMatch(rendered, /check_semantics_step/);
+});
+
+test("floors = every_step moves Floor Invariants, but an invariant's own check wins", () => {
+  // amm.v1's Floor Invariant is constant_product_positive; declaring it with
+  // its own `check = "end"` keeps it end-only despite floors = every_step.
+  const adapter = withChecks(ammAdapter({ fee: "u16" }), {}, "every_step");
+  const floorOnly = stepCheck(renderSemantics(adapter, ANCHOR_1));
+  assert.doesNotMatch(floorOnly, /fee_bounded/, "a declared non-floor invariant is not moved by floors");
+  const pinned = withChecks(ammAdapter({ fee: "u16" }), {}, "every_step");
+  pinned.semantics!.invariants.push({ name: "constant_product_positive", expr: "fee_bps >= 0", severity: "warn", check: "end" });
+  assert.doesNotMatch(stepCheck(renderSemantics(pinned, ANCHOR_1)), /constant_product_positive/);
+  const moved = withChecks(ammAdapter({ fee: "u16" }), {}, "every_step");
+  moved.semantics!.invariants.push({ name: "constant_product_positive", expr: "fee_bps >= 0", severity: "warn" });
+  assert.match(stepCheck(renderSemantics(moved, ANCHOR_1)), /"constant_product_positive", "fee_bps >= 0"/);
+});

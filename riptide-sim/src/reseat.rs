@@ -16,10 +16,11 @@ use solana_sdk::pubkey::Pubkey;
 use crate::kernel::persona::{Agent, AgentObservation, AgentRuntime, Decision, RuntimeAction};
 use crate::kernel::semantics::error::EvalError;
 use crate::kernel::semantics::{
-    evaluate, evaluate_expression_invariants, parse, Context, SemanticsDescriptor, Severity, Value,
+    evaluate, evaluate_expression_invariants, parse, Context, InvariantDecl, SemanticsDescriptor,
+    Severity, Value,
 };
 use crate::kernel::types::{ObservationValue, TriggerCondition};
-use crate::world::{TxOutcome, World};
+use crate::world::{StepOutcome, TxOutcome, World};
 
 /// Parse and evaluate a single expression source against `context`. Used by
 /// generated invariant code to compute `[semantics.derived]` values into the
@@ -211,9 +212,73 @@ pub fn check_semantics(
     world: &mut World,
     descriptor: &SemanticsDescriptor,
     derived: &[(&str, &str)],
-    mut context: Context,
+    context: Context,
     tick: u32,
 ) -> Result<()> {
+    let mut violated = Vec::new();
+    let mut unjudged = Vec::new();
+    for (invariant, judgement) in judge(descriptor, derived, context)? {
+        match judgement {
+            Judgement::Held => {}
+            Judgement::Broken => {
+                world.record_invariant_fire(&invariant.name);
+                if invariant.severity == Severity::Error {
+                    violated.push(format!(
+                        "invariant `{}` violated at tick {tick}",
+                        invariant.name
+                    ));
+                }
+            }
+            Judgement::Unjudged(reason) => unjudged.push(format!(
+                "invariant `{}` could not be judged at tick {tick}: {reason}",
+                invariant.name
+            )),
+        }
+    }
+    let problems: Vec<String> = violated.into_iter().chain(unjudged).collect();
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    Ok(())
+}
+
+/// Judge the descriptor's invariants after flow step `step` and record what
+/// each found ([`World::record_invariant_step`]). Nothing here stops the
+/// iteration: a breach is recorded and the run goes on, so a later step can
+/// show whether it recovered, and the end-of-run check still runs. An
+/// invariant that cannot be judged at this step (an account not created yet,
+/// an undefined derived value) is unavailable there, not broken.
+pub fn check_semantics_step(
+    world: &mut World,
+    descriptor: &SemanticsDescriptor,
+    derived: &[(&str, &str)],
+    context: Context,
+    step: u64,
+) -> Result<()> {
+    for (invariant, judgement) in judge(descriptor, derived, context)? {
+        let outcome = match judgement {
+            Judgement::Held => StepOutcome::Held,
+            Judgement::Broken => StepOutcome::Breached,
+            Judgement::Unjudged(_) => StepOutcome::Unavailable,
+        };
+        world.record_invariant_step(&invariant.name, step, outcome);
+    }
+    Ok(())
+}
+
+enum Judgement {
+    Held,
+    Broken,
+    Unjudged(String),
+}
+
+/// Each invariant of `descriptor` with what the context says of it, after the
+/// derived values are computed in order (a failing one is left undefined).
+fn judge<'d>(
+    descriptor: &'d SemanticsDescriptor,
+    derived: &[(&str, &str)],
+    mut context: Context,
+) -> Result<Vec<(&'d InvariantDecl, Judgement)>> {
     let mut undefined: BTreeMap<String, String> = BTreeMap::new();
     for (name, source) in derived {
         let expr =
@@ -229,40 +294,25 @@ pub fn check_semantics(
             }
         }
     }
-    let mut violated = Vec::new();
-    let mut unjudged = Vec::new();
-    for invariant in &descriptor.invariants {
-        match evaluate(&invariant.expr, &context) {
-            Ok(Value::Bool(true)) => {}
-            Ok(Value::Bool(false)) => {
-                world.record_invariant_fire(&invariant.name);
-                if invariant.severity == Severity::Error {
-                    violated.push(format!(
-                        "invariant `{}` violated at tick {tick}",
-                        invariant.name
-                    ));
+    Ok(descriptor
+        .invariants
+        .iter()
+        .map(|invariant| {
+            let judgement = match evaluate(&invariant.expr, &context) {
+                Ok(Value::Bool(true)) => Judgement::Held,
+                Ok(Value::Bool(false)) => Judgement::Broken,
+                Ok(other) => Judgement::Unjudged(format!(
+                    "`{}` is a {}, not a bool",
+                    invariant.source,
+                    other.kind_name()
+                )),
+                Err(err) => {
+                    Judgement::Unjudged(cause(&err, &undefined).unwrap_or_else(|| err.to_string()))
                 }
-            }
-            Ok(other) => unjudged.push(format!(
-                "invariant `{}` could not be judged: `{}` is a {}, not a bool",
-                invariant.name,
-                invariant.source,
-                other.kind_name()
-            )),
-            Err(err) => {
-                let reason = cause(&err, &undefined).unwrap_or_else(|| err.to_string());
-                unjudged.push(format!(
-                    "invariant `{}` could not be judged at tick {tick}: {reason}",
-                    invariant.name
-                ));
-            }
-        }
-    }
-    let problems: Vec<String> = violated.into_iter().chain(unjudged).collect();
-    if !problems.is_empty() {
-        bail!("{}", problems.join("; "));
-    }
-    Ok(())
+            };
+            (invariant, judgement)
+        })
+        .collect())
 }
 
 /// The original failure when `err` is only the echo of an earlier derived
@@ -729,6 +779,48 @@ mod tests {
             fresh.iteration_invariant_fires(),
             &["fee_bounded".to_string()]
         );
+    }
+
+    #[test]
+    fn a_step_check_records_a_breach_and_its_recovery_and_never_stops_the_run() {
+        let mut world = World::new(Pubkey::new_unique());
+        let mut descriptor = SemanticsDescriptor::new();
+        descriptor
+            .invariant("solvent", "assets >= liabilities", Severity::Error)
+            .unwrap();
+        descriptor
+            .invariant("price_floor", "share_price >= 1", Severity::Warn)
+            .unwrap();
+        let derived = [("share_price", "assets / supply")];
+        let state = |assets: u128, supply: u128| {
+            ContextBuilder::new()
+                .u128("assets", assets)
+                .u128("liabilities", 100)
+                .u128("supply", supply)
+                .build()
+        };
+        // Step 0 holds; step 1 Ana's vault falls to 90 and supply is 0; step 2
+        // it is back to 100; step 3 holds again.
+        check_semantics_step(&mut world, &descriptor, &derived, state(100, 100), 0).unwrap();
+        check_semantics_step(&mut world, &descriptor, &derived, state(90, 0), 1).unwrap();
+        check_semantics_step(&mut world, &descriptor, &derived, state(100, 50), 2).unwrap();
+        check_semantics_step(&mut world, &descriptor, &derived, state(100, 50), 3).unwrap();
+        let steps: Vec<(String, u64, StepOutcome)> = world
+            .iteration_invariant_steps()
+            .iter()
+            .map(|entry| (entry.invariant.clone(), entry.step, entry.outcome))
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                ("solvent".to_string(), 1, StepOutcome::Breached),
+                ("price_floor".to_string(), 1, StepOutcome::Unavailable),
+                ("solvent".to_string(), 2, StepOutcome::Held),
+                ("price_floor".to_string(), 2, StepOutcome::Held),
+            ]
+        );
+        // The breach stays on the iteration though it recovered.
+        assert_eq!(world.iteration_invariant_fires(), &["solvent".to_string()]);
     }
 
     #[test]

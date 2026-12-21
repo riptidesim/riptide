@@ -51,6 +51,12 @@ pub trait RiptideSimulation: Default {
     fn __riptide_violations(&mut self) -> Vec<FiringCheck> {
         Vec::new()
     }
+
+    /// Judge the invariants checked after every flow step, declared by a
+    /// `#[check]` method, once flow `step` and the services after it have run.
+    fn __riptide_check_step(&mut self, _step: u64) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,7 +410,11 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 let name = flow.name.to_owned();
                 *flow_counts.entry(name).or_insert(0) += 1;
                 dispatched_flows = dispatched_flows.saturating_add(1);
-                if let Err(run_error) = simulation.__riptide_dispatch_flow(idx) {
+                let stepped = simulation.__riptide_dispatch_flow(idx).and_then(|()| {
+                    simulation.world().tick_services();
+                    simulation.__riptide_check_step(step_index)
+                });
+                if let Err(run_error) = stepped {
                     let failure_message = format!("{run_error:#}");
                     finalize_flow_trace_step(
                         &mut flow_trace[trace_idx],
@@ -423,7 +433,6 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                     active_trace_idx.set(None);
                     return Err(run_error);
                 }
-                simulation.world().tick_services();
                 finalize_flow_trace_step(
                     &mut flow_trace[trace_idx],
                     simulation.world(),
@@ -528,6 +537,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let parameters = world.iteration_parameters().clone();
         let metrics = world.iteration_metrics().clone();
         let invariant_fires = world.iteration_invariant_fires().to_vec();
+        let invariant_steps = world.iteration_invariant_steps().to_vec();
         let skipped = world.iteration_skips().clone();
         let programs = world.loaded_programs().clone();
         let snapshots = world.loaded_snapshots().clone();
@@ -565,6 +575,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 parameters,
                 metrics,
                 invariant_fires,
+                invariant_steps,
                 skipped,
             },
         }
@@ -965,6 +976,10 @@ struct GuidedSimIterationArtifact {
     /// iteration as a surface `fail`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     invariant_fires: Vec<String>,
+    /// Each change in what the checks after every flow step found, in order:
+    /// a breach, then a recovery, reads as two entries.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    invariant_steps: Vec<crate::world::InvariantStep>,
     /// Persona actions skipped before sending, by instruction: an account
     /// they read was gone. An instruction only ever skipped was never tested.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -1286,7 +1301,22 @@ fn replay_signal_lines(world: &World) -> Vec<String> {
         .iteration_invariant_fires()
         .iter()
         .map(|name| format!("riptide sim invariant_fire {name}"));
-    parameters.chain(metrics).chain(fires).collect()
+    let steps = world.iteration_invariant_steps().iter().map(|entry| {
+        let outcome = match entry.outcome {
+            crate::world::StepOutcome::Held => "held",
+            crate::world::StepOutcome::Breached => "breached",
+            crate::world::StepOutcome::Unavailable => "unavailable",
+        };
+        format!(
+            "riptide sim invariant_step {} step={} {outcome}",
+            entry.invariant, entry.step
+        )
+    });
+    parameters
+        .chain(metrics)
+        .chain(fires)
+        .chain(steps)
+        .collect()
 }
 
 fn panic_message(payload: &Box<dyn Any + Send>) -> String {
@@ -2314,6 +2344,113 @@ mod tests {
                 ),
             ]
         }
+    }
+
+    /// A level that dips below 1 after the second flow and is back after the
+    /// third: only a check after every step can see it.
+    #[derive(Default)]
+    struct StepSim {
+        world: World,
+        step: usize,
+        level: u128,
+    }
+
+    #[riptide_sim]
+    impl StepSim {
+        #[init]
+        fn init(&mut self) {}
+
+        #[flow]
+        fn shift(&mut self) {
+            self.level = [1, 0, 1, 1][self.step % 4];
+            self.step += 1;
+        }
+
+        #[end]
+        fn end(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        #[check]
+        fn check_step(&mut self, step: u64) -> Result<()> {
+            if self.level > 1 {
+                anyhow::bail!("level {} is not a level", self.level);
+            }
+            let mut descriptor = crate::kernel::semantics::SemanticsDescriptor::new();
+            descriptor.invariant(
+                "level_floor",
+                "level >= 1",
+                crate::kernel::semantics::Severity::Error,
+            )?;
+            let ctx = crate::ContextBuilder::new()
+                .u128("level", self.level)
+                .build();
+            crate::check_semantics_step(&mut self.world, &descriptor, &[], ctx, step)
+        }
+    }
+
+    #[test]
+    fn a_breach_between_flows_is_recorded_with_its_step_and_recovery_and_the_run_goes_on() {
+        let runner = SimulationRunner::<StepSim>::new(RunnerConfig {
+            flows_per_iteration: 4,
+            ..RunnerConfig::default()
+        });
+        let run = runner.run_iteration(0, [7; 32], None);
+        assert_eq!(run.error, None);
+        let artifact = serde_json::to_value(&run.artifact).unwrap();
+        assert_eq!(artifact["status"], "passed");
+        assert_eq!(artifact["dispatched_flows"], 4);
+        assert_eq!(
+            artifact["invariant_fires"],
+            serde_json::json!(["level_floor"])
+        );
+        assert_eq!(
+            artifact["invariant_steps"],
+            serde_json::json!([
+                { "invariant": "level_floor", "step": 1, "outcome": "breached" },
+                { "invariant": "level_floor", "step": 2, "outcome": "held" }
+            ])
+        );
+    }
+
+    #[test]
+    fn a_step_check_that_errors_fails_that_step() {
+        #[derive(Default)]
+        struct BrokenCheck {
+            world: World,
+            inner: StepSim,
+        }
+
+        #[riptide_sim]
+        impl BrokenCheck {
+            #[init]
+            fn init(&mut self) {}
+
+            #[flow]
+            fn shift(&mut self) {
+                self.inner.level = 7;
+            }
+
+            #[end]
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+
+            #[check]
+            fn check_step(&mut self, step: u64) -> Result<()> {
+                self.inner.check_step(step)
+            }
+        }
+
+        let runner = SimulationRunner::<BrokenCheck>::new(RunnerConfig {
+            flows_per_iteration: 2,
+            ..RunnerConfig::default()
+        });
+        let run = runner.run_iteration(0, [7; 32], None);
+        assert_eq!(run.error.as_deref(), Some("level 7 is not a level"));
+        let artifact = serde_json::to_value(&run.artifact).unwrap();
+        assert_eq!(artifact["dispatched_flows"], 1);
+        assert_eq!(artifact["flow_trace"][0]["status"], "returned_error");
     }
 
     #[test]

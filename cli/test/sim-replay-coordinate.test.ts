@@ -99,6 +99,8 @@ const BREACHING_MAIN = [
   '    eprintln!("riptide sim parameter donation_multiple=10");',
   '    eprintln!("riptide sim metric victim_loss_bps=90.5");',
   '    eprintln!("riptide sim invariant_fire victim_rounding_loss_below_10_bps");',
+  '    eprintln!("riptide sim invariant_step victim_rounding_loss_below_10_bps step=2 breached");',
+  '    eprintln!("riptide sim invariant_step victim_rounding_loss_below_10_bps step=3 held");',
   "}",
   ""
 ].join("\n");
@@ -113,6 +115,11 @@ test("sim debug reports the replayed iteration's parameters, metrics and invaria
   assert.deepEqual(envelope.data!.parameters, { donation_multiple: 10 });
   assert.deepEqual(envelope.data!.metrics, { victim_loss_bps: 90.5 });
   assert.deepEqual(envelope.data!.invariant_fires, ["victim_rounding_loss_below_10_bps"]);
+  // Broken after step 2, repaired after step 3: the replay says when.
+  assert.deepEqual(envelope.data!.invariant_steps, [
+    { invariant: "victim_rounding_loss_below_10_bps", step: 2, outcome: "breached" },
+    { invariant: "victim_rounding_loss_below_10_bps", step: 3, outcome: "held" }
+  ]);
 });
 
 /** A sweep whose iterations error (not invariant fires): the runner keeps going and exits 0. */

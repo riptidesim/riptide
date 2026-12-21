@@ -393,10 +393,19 @@ export type SemanticRole = z.infer<typeof SemanticRoleSchema>;
 export const SemanticInvariantSeveritySchema = z.enum(["error", "warn"]);
 export type SemanticInvariantSeverity = z.infer<typeof SemanticInvariantSeveritySchema>;
 
+/**
+ * When an invariant is judged: `end` once the iteration's flows have run, or
+ * `every_step` after each flow step as well (a breach is recorded and the run
+ * goes on, so a later step can show the recovery; the end check still runs).
+ */
+export const InvariantCheckSchema = z.enum(["end", "every_step"]);
+export type InvariantCheck = z.infer<typeof InvariantCheckSchema>;
+
 export const SemanticInvariantSchema = z.object({
   name: z.string().min(1),
   expr: z.string().min(1),
   severity: SemanticInvariantSeveritySchema.default("error"),
+  check: InvariantCheckSchema.optional(),
   description: z.string().min(1).optional(),
 }).strict();
 export type SemanticInvariant = z.infer<typeof SemanticInvariantSchema>;
@@ -430,6 +439,8 @@ export const SemanticsSchema = z.object({
   roles: z.record(z.string(), SemanticRoleSchema).default({}),
   derived: z.record(z.string(), z.string().min(1)).default({}),
   invariants: z.array(SemanticInvariantSchema).default([]),
+  /** When the family's Floor Invariants are judged, unless one is declared with its own `check`. */
+  floors: InvariantCheckSchema.optional(),
   extensions: z.record(z.string(), z.unknown()).default({}),
   oracles: z.record(z.string(), z.array(OracleBindingSchema)).default({}),
   collections: z.record(z.string(), CollectionDefSchema).default({}),

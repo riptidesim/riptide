@@ -85,6 +85,11 @@ ${loadProgram}        flows::init(self)
         invariants::check(self)
     }
 
+    #[check]
+    fn check_step(&mut self, step: u64) -> riptide_sim::anyhow::Result<()> {
+        semantics::check_step(self, step)
+    }
+
     #[violations]
     fn violations(&mut self) -> Vec<riptide_sim::FiringCheck> {
         violations::declare(self)

@@ -95,19 +95,37 @@ function renderSemanticCheck(
 pub fn check(_sim: &mut Simulation) -> riptide_sim::anyhow::Result<()> {
     Ok(())
 }
-`
+
+${NO_STEP_CHECK}`
     };
   }
 
   const fields = resolveRoleFields(semantics, adapter, idl);
   const fieldMap = new Map(fields.map((field) => [field.contextKey, field]));
-  const roleReads = fields.map(renderFieldRead).join("\n");
+  const roleReads = fields.map((field) => renderFieldRead(field)).join("\n");
   const derivedReads = Object.entries(semantics.derived)
     .map(([name, expr]) => {
       const problems = readProblems(expr, semantics.derived, fieldMap);
       if (problems.length > 0) return `        // ${uncheckedReason(name, problems)}`;
       return `        (${rustStr(name)}, ${rustStr(expr)}),`;
     })
+    .join("\n");
+  // The step check reads only what its invariants need. An account that does
+  // not exist yet leaves its fields out, so the invariants reading them are
+  // unavailable at that step rather than judged on zeros.
+  const stepInvariants = invariants.filter(
+    (inv) => inv.everyStep && readProblems(inv.expr, semantics.derived, fieldMap).length === 0
+  );
+  const stepKeys = new Set(stepInvariants.flatMap((inv) => readFields(inv.expr, semantics.derived)));
+  const stepReads = fields
+    .filter((field) => stepKeys.has(field.contextKey) && field.layout)
+    .map((field) => renderFieldRead(field, "unavailable"))
+    .join("\n");
+  const stepInvariantDecls = stepInvariants
+    .map(
+      (inv) =>
+        `    descriptor.invariant(${rustStr(inv.name)}, ${rustStr(inv.expr)}, ${severity(inv.severity)})?;`
+    )
     .join("\n");
   const classCall = semantics.class
     ? `SemanticsDescriptor::new().with_class(${rustStr(semantics.class)})`
@@ -121,10 +139,30 @@ pub fn check(_sim: &mut Simulation) -> riptide_sim::anyhow::Result<()> {
       )})?;`;
     })
     .join("\n");
+  const stepCheck = stepInvariantDecls
+    ? `/// Judge the invariants declared \`check = "every_step"\` after flow step
+/// \`step\` and the services after it. A breach is recorded with its step and
+/// the run goes on; an invariant whose account does not exist yet is
+/// unavailable at that step.
+pub fn check_step(sim: &mut Simulation, step: u64) -> riptide_sim::anyhow::Result<()> {
+    let mut ctx = Context::new();
+${stepReads}
+
+    let derived: &[(&str, &str)] = &[
+${derivedReads || "        // (no [semantics.derived] declared)"}
+    ];
+
+    let mut descriptor = ${classCall};
+${stepInvariantDecls}
+
+    check_semantics_step(&mut sim.world, &descriptor, derived, ctx, step)
+}
+`
+    : NO_STEP_CHECK;
 
   return {
     kernelImport: "use riptide_sim::kernel::semantics::{Context, SemanticsDescriptor, Severity, Value};",
-    rootImports: ["check_semantics"],
+    rootImports: stepInvariantDecls ? ["check_semantics", "check_semantics_step"] : ["check_semantics"],
     fn: `/// Evaluate the adapter's declared invariants against the current on-chain
 /// state. Roles are decoded from the accounts the hand-authored \`flows::init\`
 /// stored in \`sim.accounts\` (shared by name, agent-kind by agent index 0).
@@ -146,7 +184,8 @@ ${invariantDecls}
 
     check_semantics(&mut sim.world, &descriptor, derived, ctx, 0)
 }
-`
+
+${stepCheck}`
   };
 }
 
@@ -288,6 +327,8 @@ interface CheckedInvariant {
   name: string;
   expr: string;
   severity: SemanticInvariantSeverity;
+  /** Judged after every flow step as well as at the end. */
+  everyStep: boolean;
   floor: boolean;
   /** False for a Floor Invariant the adapter gives no `[semantics]` block of its family's class to evaluate against. */
   wired: boolean;
@@ -304,10 +345,14 @@ function checkedInvariants(adapter: Adapter): CheckedInvariant[] {
   const { family, floors } = wireFloorInvariants(adapter);
   const semanticClass = FAMILY_CLASS[family];
   const floorIds = new Set(floors.map((floor) => floor.id));
+  // Precedence: the invariant's own `check`, then `[semantics] floors` for a
+  // Floor Invariant, then the end of the run only.
+  const floorsEveryStep = adapter.semantics?.floors === "every_step";
   const declared = (adapter.semantics?.invariants ?? []).map((inv) => ({
     name: inv.name,
     expr: inv.expr,
     severity: inv.severity,
+    everyStep: inv.check ? inv.check === "every_step" : floorIds.has(inv.name) && floorsEveryStep,
     floor: floorIds.has(inv.name),
     wired: true,
     semanticClass
@@ -319,6 +364,7 @@ function checkedInvariants(adapter: Adapter): CheckedInvariant[] {
       name: floor.id,
       expr: floor.expr,
       severity: "warn" as const,
+      everyStep: floorsEveryStep,
       floor: true,
       wired: floor.wired,
       semanticClass
@@ -450,7 +496,13 @@ function resolveFieldLayout(
   return layouts.field(account, field);
 }
 
-function renderFieldRead(field: ResolvedField): string {
+const NO_STEP_CHECK = `/// No invariant is declared \`check = "every_step"\`: all are judged at the end.
+pub fn check_step(_sim: &mut Simulation, _step: u64) -> riptide_sim::anyhow::Result<()> {
+    Ok(())
+}
+`;
+
+function renderFieldRead(field: ResolvedField, missing: "zero" | "unavailable" = "zero"): string {
   const layout = field.layout;
   if (!layout) {
     return `    // ${field.contextKey} is not read: ${field.problem}`;
@@ -463,12 +515,20 @@ function renderFieldRead(field: ResolvedField): string {
   // check fails instead, naming the account.
   const [read, variant] = layout.signed ? ["read_int", "I128"] : ["read_uint", "U128"];
   const short = `invariant input \`${field.contextKey}\` cannot be read: account \`${field.account}\` ({addr}) is shorter than ${layout.offset + layout.width} bytes, so it is not the account its layout describes`;
+  const readValue = `sim.world.${read}(&addr, ${layout.offset}, ${layout.width}).ok_or_else(|| {
+            riptide_sim::anyhow::anyhow!(${rustStr(short)})
+        })?`;
+  if (missing === "unavailable") {
+    return `    let addr = ${fieldAddress(field)};
+    if sim.world.get_account(&addr).is_some() {
+        let value = ${readValue};
+        ctx.insert(${rustStr(field.contextKey)}.to_string(), Value::${variant}(value));
+    }`;
+  }
   return `    let addr = ${fieldAddress(field)};
     let value = match sim.world.get_account(&addr) {
         None => 0,
-        Some(_) => sim.world.${read}(&addr, ${layout.offset}, ${layout.width}).ok_or_else(|| {
-            riptide_sim::anyhow::anyhow!(${rustStr(short)})
-        })?,
+        Some(_) => ${readValue},
     };
     ctx.insert(${rustStr(field.contextKey)}.to_string(), Value::${variant}(value));`;
 }

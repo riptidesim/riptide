@@ -458,7 +458,10 @@ text output without it is a debugging aid for contributors.
   execution-honesty gate that would block at `assess`. `sim debug`'s `data`
   is the replay: the seed, `status` (`passed`, `breached` when an invariant
   fired, or `failed`), the runner's failure, the iteration's `parameters`,
-  `metrics` and `invariant_fires`, its transactions grouped by tick as
+  `metrics` and `invariant_fires`, `invariant_steps` (each change in what the
+  checks after every flow step found for an invariant declared
+  `check = "every_step"`: `breached`, `held` again, or `unavailable` while an
+  account it reads does not exist), its transactions grouped by tick as
   `ticks` (`init`, each flow step with its index and flow, `between` steps,
   `end`), and the verbose `log`; a failing seed is a successful replay.
   With `--out`, `sim run` first removes the directory's previous run and
