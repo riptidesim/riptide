@@ -3,6 +3,7 @@
 // wrong account that must come back `did-not-fire`. Declaring violations
 // leaves a normal run's Engine Output untouched.
 
+import { createHash } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -134,16 +135,26 @@ test("sim run: declaring violations leaves a normal run's Engine Output byte-ide
   const undeclared = await fixtureWorkspace("undeclared", await undeclaredMain());
 
   const outputs: string[] = [];
+  const inputs: string[] = [];
   for (const cwd of [declared, undeclared]) {
     const result = await drive(cwd, (io) =>
       runSimRun(".riptide/sim", { iterations: "2", flows: "3", out: "out", json: true }, io)
     );
     assert.equal(result.envelope.ok, true, JSON.stringify(result.envelope.error));
-    assert.deepEqual((await readdir(path.join(cwd, "out"))).sort(), ["guided-sim-run.json", "rerun.sh"]);
-    outputs.push(await readFile(path.join(cwd, "out", "guided-sim-run.json"), "utf8"));
+    assert.deepEqual((await readdir(path.join(cwd, "out"))).sort(), ["guided-sim-run.json", "rerun.sh", "run-provenance.json"]);
+    const run = await readFile(path.join(cwd, "out", "guided-sim-run.json"), "utf8");
+    outputs.push(run);
+    // The provenance names the crate and the exact run bytes it describes.
+    const provenance = JSON.parse(await readFile(path.join(cwd, "out", "run-provenance.json"), "utf8")) as Record<string, unknown>;
+    assert.equal(provenance.schema_version, "riptide-run-provenance.v1");
+    assert.equal(provenance.crate, "../.riptide/sim");
+    assert.equal(provenance.run_sha256, createHash("sha256").update(run).digest("hex"));
+    inputs.push(provenance.inputs_sha256 as string);
   }
   assert.equal(outputs[0], outputs[1]);
   assert.doesNotMatch(outputs[0]!, /firing|violation/i);
+  // Same run bytes, different sources: the inputs digest tells the two crates apart.
+  assert.notEqual(inputs[0], inputs[1]);
 });
 
 test("sim run --firing-check --json: a sim that declares no violations names the file to author", async () => {

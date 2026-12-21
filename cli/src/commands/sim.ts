@@ -8,7 +8,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import chalk from "chalk";
@@ -38,6 +38,15 @@ import {
   type SimManifestLintReport
 } from "../sim/manifest.js";
 import type { SetupGapsReport } from "../sim/setup-gaps.js";
+import {
+  cratePackageName,
+  crateInputsSha256,
+  posix,
+  RUN_PROVENANCE_FILE,
+  RUN_PROVENANCE_SCHEMA,
+  type RunProvenance
+} from "../sim/provenance.js";
+import { sha256Hex } from "../state-pack/json.js";
 import {
   readSweepConfig,
   SweepConfigError,
@@ -625,7 +634,9 @@ async function runCargoSim(
   }
 
   const firingCheck = options.firingCheck === true;
-  const args = ["run", "--release", "--quiet", "--"];
+  // --locked: the build already resolved Cargo.lock, and the run's
+  // provenance hashes it, so the run must not re-resolve it.
+  const args = ["run", "--release", "--quiet", "--locked", "--"];
   if (firingCheck) args.push("--firing-check");
   if (options.iterations) args.push("--iterations", options.iterations);
   if (options.flows) args.push("--flows", options.flows);
@@ -666,6 +677,15 @@ async function runCargoSim(
   if (options.out) {
     await writeGuidedSimRerunScript(simPath, options, io.cwd);
   }
+  // A run writes provenance beside its artifact; the old run and its
+  // provenance go first, so a run that writes nothing leaves nothing to
+  // attribute to this crate.
+  const provenanceDir = command === "sim run" && !firingCheck && options.out ? path.resolve(io.cwd, options.out) : null;
+  if (provenanceDir) {
+    await rm(path.join(provenanceDir, RUN_PROVENANCE_FILE), { force: true });
+    await rm(path.join(provenanceDir, "guided-sim-run.json"), { force: true });
+  }
+  let inputsBeforeRun: string | null = null;
 
   const cargo = (cargoArgs: string[], human: "show" | "show-and-record" = "show") =>
     spawnCargo(cargoArgs, cwd, io, json ? "capture" : human);
@@ -685,6 +705,7 @@ async function runCargoSim(
         { crate: cwd, diagnostics: headLines(build.log, DIAGNOSTIC_LINES) }
       );
     }
+    if (provenanceDir) inputsBeforeRun = await crateInputsSha256(cwd);
     run = await cargo(args, "show-and-record");
   } catch (err) {
     const message = `failed to start cargo: ${errMessage(err)}`;
@@ -700,6 +721,20 @@ async function runCargoSim(
     }
     stderr(chalk.red(`riptide sim: ${message}\n`));
     return 2;
+  }
+
+  if (provenanceDir && inputsBeforeRun) {
+    const changed = await writeRunProvenance(provenanceDir, cwd, inputsBeforeRun);
+    if (changed) {
+      const error = {
+        code: "sim_run_inputs_changed",
+        message: `the sim crate at ${cwd} changed while it ran, so the run matches neither version`,
+        next: `leave the crate unchanged until the run finishes, then rerun \`riptide sim run ${simPath} --out ${options.out} --json\``
+      };
+      if (json) return fail(error, 2, { crate: cwd });
+      stderr(chalk.red(`riptide sim: ${error.message}\n`));
+      return 2;
+    }
   }
 
   const outDir = options.out ? path.resolve(io.cwd, options.out) : null;
@@ -1136,6 +1171,32 @@ function headLines(text: string, count: number): string[] {
 
 function tailLines(text: string, count: number): string[] {
   return lines(text).slice(-count);
+}
+
+/**
+ * Write `run-provenance.json` beside the run the runner just wrote, naming the
+ * crate and the inputs it was built and run with. True when the crate's
+ * inputs changed during the run (nothing is written then); false when there
+ * is no run file to describe or the provenance was written.
+ */
+async function writeRunProvenance(runDir: string, crateDir: string, inputsBefore: string): Promise<boolean> {
+  let runBytes: Buffer;
+  try {
+    runBytes = await readFile(path.join(runDir, "guided-sim-run.json"));
+    JSON.parse(runBytes.toString("utf8"));
+  } catch {
+    return false;
+  }
+  if ((await crateInputsSha256(crateDir)) !== inputsBefore) return true;
+  const provenance: RunProvenance = {
+    schema_version: RUN_PROVENANCE_SCHEMA,
+    run_sha256: sha256Hex(runBytes),
+    crate: posix(path.relative(runDir, crateDir)) || ".",
+    package: await cratePackageName(crateDir),
+    inputs_sha256: inputsBefore
+  };
+  await writeFile(path.join(runDir, RUN_PROVENANCE_FILE), `${JSON.stringify(provenance, null, 2)}\n`, "utf8");
+  return false;
 }
 
 /** The run-only honesty gates (positive control + lifecycle) that fail over a freshly written guided-sim-run.json. */

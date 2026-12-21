@@ -455,10 +455,19 @@ text output without it is a debugging aid for contributors.
   `metrics` and `invariant_fires`, its transactions grouped by tick as
   `ticks` (`init`, each flow step with its index and flow, `between` steps,
   `end`), and the verbose `log`; a failing seed is a successful replay.
+  With `--out`, `sim run` first removes the directory's previous run and
+  provenance, then, after the run, writes `run-provenance.json` beside
+  `guided-sim-run.json`: the run's sha256, the path to the crate, its
+  package name and a digest of the crate's inputs (manifests, lockfile,
+  toolchain, `src/`, path dependencies such as the runtime, and the
+  account snapshots and fork caches `Riptide.toml` loads). The run itself
+  records the sha256 of every program `.so` it loaded. These check local
+  freshness and consistency, not authenticity.
   Failures: `sim_crate_not_found`, `sim_sweep_invalid` (a `[sim.sweep]`
   block `sim lint` rejects), `sim_build_failed` (compiler output as
   `data.diagnostics`, cargo's exit code), `sim_run_failed` (the seed to
-  replay as `data.failing_seed`), `sim_runner_failed` (the runner stopped
+  replay as `data.failing_seed`), `sim_run_inputs_changed` (the crate's
+  inputs changed while it ran), `sim_runner_failed` (the runner stopped
   before any iteration failed), `sim_cargo_unavailable`.
 - **`sim run --firing-check`**: instead of the simulation, runs init and
   the flows on one seed, then, per invariant the sim's `#[violations]`
