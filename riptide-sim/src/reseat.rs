@@ -14,6 +14,7 @@ use anyhow::{bail, Result};
 use solana_sdk::pubkey::Pubkey;
 
 use crate::kernel::persona::{Agent, AgentObservation, AgentRuntime, Decision, RuntimeAction};
+use crate::kernel::semantics::error::EvalError;
 use crate::kernel::semantics::{
     evaluate, evaluate_expression_invariants, parse, Context, SemanticsDescriptor, Severity, Value,
 };
@@ -196,6 +197,81 @@ pub fn run_expression_invariants(
         bail!("invariant `{}` violated at tick {}", fatal.name, fatal.tick);
     }
     Ok(())
+}
+
+/// Compute the `derived` values, in order, into `context`, then judge each of
+/// the descriptor's invariants on its own, recording every fire on the world.
+///
+/// An invariant whose expression cannot be evaluated (a derived value divided
+/// by zero, a field the context lacks) does not stop the others: their fires
+/// are still recorded. The iteration then fails, naming every invariant that
+/// was violated at `Error` severity and every one that could not be judged,
+/// with the derived value and error behind it. `Warn` fires alone do not fail.
+pub fn check_semantics(
+    world: &mut World,
+    descriptor: &SemanticsDescriptor,
+    derived: &[(&str, &str)],
+    mut context: Context,
+    tick: u32,
+) -> Result<()> {
+    let mut undefined: BTreeMap<String, String> = BTreeMap::new();
+    for (name, source) in derived {
+        let expr =
+            parse(source).map_err(|err| anyhow::anyhow!("parse error in `{source}`: {err}"))?;
+        match evaluate(&expr, &context) {
+            Ok(value) => {
+                context.insert((*name).to_string(), value);
+            }
+            Err(err) => {
+                let reason = cause(&err, &undefined)
+                    .unwrap_or_else(|| format!("derived `{name}` = `{source}` failed: {err}"));
+                undefined.insert((*name).to_string(), reason);
+            }
+        }
+    }
+    let mut violated = Vec::new();
+    let mut unjudged = Vec::new();
+    for invariant in &descriptor.invariants {
+        match evaluate(&invariant.expr, &context) {
+            Ok(Value::Bool(true)) => {}
+            Ok(Value::Bool(false)) => {
+                world.record_invariant_fire(&invariant.name);
+                if invariant.severity == Severity::Error {
+                    violated.push(format!(
+                        "invariant `{}` violated at tick {tick}",
+                        invariant.name
+                    ));
+                }
+            }
+            Ok(other) => unjudged.push(format!(
+                "invariant `{}` could not be judged: `{}` is a {}, not a bool",
+                invariant.name,
+                invariant.source,
+                other.kind_name()
+            )),
+            Err(err) => {
+                let reason = cause(&err, &undefined).unwrap_or_else(|| err.to_string());
+                unjudged.push(format!(
+                    "invariant `{}` could not be judged at tick {tick}: {reason}",
+                    invariant.name
+                ));
+            }
+        }
+    }
+    let problems: Vec<String> = violated.into_iter().chain(unjudged).collect();
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    Ok(())
+}
+
+/// The original failure when `err` is only the echo of an earlier derived
+/// value that failed: the name it does not know is that value.
+fn cause(err: &EvalError, undefined: &BTreeMap<String, String>) -> Option<String> {
+    match err {
+        EvalError::UnknownIdentifier { name, .. } => undefined.get(name).cloned(),
+        _ => None,
+    }
 }
 
 /// One persona step over `agents`: observe → `decide(available_actions)` →
@@ -581,6 +657,77 @@ mod tests {
         assert!(
             result.unwrap_err().to_string().contains("too short"),
             "any other error still fails the step"
+        );
+    }
+
+    #[test]
+    fn an_invariant_that_cannot_be_judged_does_not_hide_another_ones_breach() {
+        // Everyone withdrew: supply is 0, so the share price is undefined. The
+        // vault still owes 100 against 90 of assets: solvency is broken.
+        let mut world = World::new(Pubkey::new_unique());
+        let mut descriptor = SemanticsDescriptor::new();
+        descriptor
+            .invariant("share_price_floor", "share_price >= 1", Severity::Error)
+            .unwrap();
+        descriptor
+            .invariant("solvent", "assets >= liabilities", Severity::Error)
+            .unwrap();
+        descriptor
+            .invariant("fee_bounded", "fee_bps <= 1000", Severity::Warn)
+            .unwrap();
+        let ctx = ContextBuilder::new()
+            .u128("assets", 90)
+            .u128("liabilities", 100)
+            .u128("supply", 0)
+            .u128("fee_bps", 30)
+            .build();
+        let derived = [
+            ("share_price", "assets / supply"),
+            ("share_price_bps", "share_price * 10000"),
+        ];
+        let err = check_semantics(&mut world, &descriptor, &derived, ctx, 7).unwrap_err();
+        assert_eq!(world.iteration_invariant_fires(), &["solvent".to_string()]);
+        let message = err.to_string();
+        assert!(
+            message.starts_with("invariant `solvent` violated at tick 7; "),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "invariant `share_price_floor` could not be judged at tick 7: derived `share_price` = `assets / supply` failed: "
+            ),
+            "{message}"
+        );
+        assert!(message.to_lowercase().contains("zero"), "{message}");
+
+        // A value derived from the undefined one names the original failure.
+        let mut chained = SemanticsDescriptor::new();
+        chained
+            .invariant("bps_floor", "share_price_bps >= 10000", Severity::Warn)
+            .unwrap();
+        let ctx = ContextBuilder::new()
+            .u128("assets", 90)
+            .u128("supply", 0)
+            .build();
+        let err = check_semantics(&mut world, &chained, &derived, ctx, 8).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`bps_floor` could not be judged at tick 8: derived `share_price` = `assets / supply`"),
+            "{err}"
+        );
+
+        // All judged and holding, or only warnings: the iteration goes on.
+        let mut fresh = World::new(Pubkey::new_unique());
+        let ctx = ContextBuilder::new()
+            .u128("assets", 100)
+            .u128("liabilities", 100)
+            .u128("supply", 100)
+            .u128("fee_bps", 2000)
+            .build();
+        check_semantics(&mut fresh, &descriptor, &derived, ctx, 9).unwrap();
+        assert_eq!(
+            fresh.iteration_invariant_fires(),
+            &["fee_bounded".to_string()]
         );
     }
 

@@ -70,7 +70,8 @@ ${firing.fn}`;
  * check builds an evaluator context from the declared roles (decoded from
  * on-chain account bytes), computes `[semantics.derived]` values, and fires the
  * declared invariants, plus every Floor Invariant of the adapter's family it
- * does not already declare, through `run_expression_invariants`. Otherwise it
+ * does not already declare, through `check_semantics`, which judges each one
+ * on its own. Otherwise it
  * falls back to the no-op stub.
  *
  * Field offsets resolve from (1) the adapter account's explicit decoder (layout
@@ -104,10 +105,8 @@ pub fn check(_sim: &mut Simulation) -> riptide_sim::anyhow::Result<()> {
   const derivedReads = Object.entries(semantics.derived)
     .map(([name, expr]) => {
       const problems = readProblems(expr, semantics.derived, fieldMap);
-      if (problems.length > 0) return `    // ${uncheckedReason(name, problems)}`;
-      return `    let value = eval_expr(${rustStr(expr)}, &ctx)?;\n    ctx.insert(${rustStr(
-        name
-      )}.to_string(), value);`;
+      if (problems.length > 0) return `        // ${uncheckedReason(name, problems)}`;
+      return `        (${rustStr(name)}, ${rustStr(expr)}),`;
     })
     .join("\n");
   const classCall = semantics.class
@@ -125,7 +124,7 @@ pub fn check(_sim: &mut Simulation) -> riptide_sim::anyhow::Result<()> {
 
   return {
     kernelImport: "use riptide_sim::kernel::semantics::{Context, SemanticsDescriptor, Severity, Value};",
-    rootImports: ["eval_expr", "run_expression_invariants"],
+    rootImports: ["check_semantics"],
     fn: `/// Evaluate the adapter's declared invariants against the current on-chain
 /// state. Roles are decoded from the accounts the hand-authored \`flows::init\`
 /// stored in \`sim.accounts\` (shared by name, agent-kind by agent index 0).
@@ -135,14 +134,17 @@ pub fn check(sim: &mut Simulation) -> riptide_sim::anyhow::Result<()> {
     // --- roles (decoded from on-chain account bytes) ---
 ${roleReads}
 
-    // --- derived observations ---
-${derivedReads || "    // (no [semantics.derived] declared)"}
+    // --- derived observations, computed in order; one that fails leaves
+    // only the invariants that read it unjudged ---
+    let derived: &[(&str, &str)] = &[
+${derivedReads || "        // (no [semantics.derived] declared)"}
+    ];
 
-    // --- declared invariants ---
+    // --- declared invariants, each judged on its own ---
     let mut descriptor = ${classCall};
 ${invariantDecls}
 
-    run_expression_invariants(&mut sim.world, &descriptor, &ctx, 0)
+    check_semantics(&mut sim.world, &descriptor, derived, ctx, 0)
 }
 `
   };

@@ -139,3 +139,11 @@ test("an invariant input reads a closed account as empty, and fails on an accoun
   assert.match(rendered, /read_uint\(&addr, 72, 2\)\.ok_or_else/);
   assert.match(rendered, /account `amm` \(\{addr\}\) is shorter than 74 bytes, so it is not the account its layout describes/);
 });
+
+test("generated invariants are judged one by one: a derived value that fails does not stop the check", () => {
+  const rendered = renderSemantics(ammAdapter({ fee: "u16" }), ANCHOR_1);
+  assert.doesNotMatch(rendered, /eval_expr\(/);
+  assert.match(rendered, /let derived: &\[\(&str, &str\)\] = &\[\n\s+\("fee_bps", "fee_config\.fee"\),\n\s+\];/);
+  assert.match(rendered, /check_semantics\(&mut sim\.world, &descriptor, derived, ctx, 0\)/);
+  assert.match(rendered, /use riptide_sim::\{FiringCheck, Violation, check_semantics\};/);
+});
