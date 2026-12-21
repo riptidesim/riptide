@@ -235,7 +235,12 @@ The order personas act in within a flow is drawn from the seed too, so
 whoever reaches a contested offer or position first changes from seed to seed.
 A persona action whose account is already gone (an offer taken, a position
 closed) is skipped and counted in the `persona_actions_skipped` metric rather
-than failing the iteration. Read
+than failing the iteration. Any other action is sent, and a refusal is
+recorded with what refused it. When an action makes no sense without an account
+the program would refuse it for lacking (a repay with no open position), list
+that account on the instruction entry: `repay = { action = "repay", amount =
+"amount", requires = ["position"] }`. Then the action is a skip naming it
+rather than a refusal, and refusals stay the program's own decisions. Read
 `data.ticks` from `sim debug` to check the mix you get. Do not write fixture `manifest.json`, `policies.json`,
 or `.riptide/personas/` in user repos.
 

@@ -61,6 +61,26 @@ impl std::fmt::Display for AccountGone {
 
 impl std::error::Error for AccountGone {}
 
+/// An account the adapter says an action requires (`requires = [..]`): absent,
+/// the action is a skip naming it, as when an account it reads is gone.
+pub fn require_account(
+    world: &World,
+    account: &Pubkey,
+    instruction: &str,
+    slot: &str,
+) -> Result<()> {
+    if world.get_account(account).is_some() {
+        return Ok(());
+    }
+    Err(AccountGone {
+        instruction: instruction.to_owned(),
+        account: *account,
+        source: slot.to_owned(),
+        slot: slot.to_owned(),
+    }
+    .into())
+}
+
 /// The iteration metric counting persona actions skipped because an account
 /// they read was gone.
 pub const PERSONA_ACTIONS_SKIPPED: &str = "persona_actions_skipped";

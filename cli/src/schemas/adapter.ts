@@ -223,7 +223,10 @@ export const InstructionMappingSchema = z.object({
   // integers; bool as boolean; pubkey as base58 string). Empty by default so
   // every single-arg adapter continues to parse byte-for-byte.
   args: z.record(z.string(), ArgLiteralSchema).default({}),
-  bindings: z.record(z.string(), ArgLiteralSchema).optional()
+  bindings: z.record(z.string(), ArgLiteralSchema).optional(),
+  // Accounts of this instruction that must exist for the action to be sent:
+  // without one it is a skip naming it, not a send the program refuses.
+  requires: z.array(z.string().min(1)).optional()
 });
 type ParsedInstructionMapping = z.infer<typeof InstructionMappingSchema>;
 export type InstructionMapping = Omit<ParsedInstructionMapping, "bindings"> & {

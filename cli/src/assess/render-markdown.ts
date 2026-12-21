@@ -177,7 +177,11 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
       const ever = model.scope.instructions_exercised ? (succeeded.has(skip.instruction) ? "yes" : "**never**") : "—";
       const why = skip.reasons
         ? skip.reasons
-            .map((reason) => `\`${reason.missing}\` gone, needed for \`${reason.needed_for}\` (\`${reason.persona}\`, ${reason.count})`)
+            .map((reason) =>
+              reason.missing === reason.needed_for
+                ? `\`${reason.missing}\` absent, which the adapter requires (\`${reason.persona}\`, ${reason.count})`
+                : `\`${reason.missing}\` gone, needed for \`${reason.needed_for}\` (\`${reason.persona}\`, ${reason.count})`
+            )
             .join("; ")
         : "—";
       lines.push(`| \`${skip.instruction}\` | ${skip.count} | ${why} | ${refused(skip.instruction)} | ${ever} |`);

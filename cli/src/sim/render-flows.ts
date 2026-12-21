@@ -348,6 +348,28 @@ ${accountsLines}
             })`;
   const argsLines = argFields.map((f) => `                ${f.field}: ${f.expr},`).join("\n");
   const label = rustStr(entry.mapping.action);
+  const required = entry.mapping.requires ?? [];
+  // A required account that does not exist makes the action a skip naming it.
+  const requireLines = required
+    .map(
+      (slot) =>
+        `        riptide_sim::require_account(world, &builder.resolved_accounts()?.${rustIdent(slot)}.pubkey, ${rustStr(entry.idl.name)}, ${rustStr(slot)})?;`
+    )
+    .join("\n");
+  const build = required.length
+    ? `        let builder = crate::types::${builderFn}(self.program_id)
+            .args(crate::types::${pascal}InstructionData {
+${argsLines || "                // (this instruction declares no args)"}
+            })
+            ${accountsCall};
+${requireLines}
+        let instruction = builder.instruction();`
+    : `        let instruction = crate::types::${builderFn}(self.program_id)
+            .args(crate::types::${pascal}InstructionData {
+${argsLines || "                // (this instruction declares no args)"}
+            })
+            ${accountsCall}
+            .instruction();`;
   return `    fn ${fnName}(
         &mut self,
         world: &mut World,
@@ -355,12 +377,7 @@ ${accountsLines}
         amount: f64,
     ) -> Result<TxOutcome> {
         let _ = amount;
-        let instruction = crate::types::${builderFn}(self.program_id)
-            .args(crate::types::${pascal}InstructionData {
-${argsLines || "                // (this instruction declares no args)"}
-            })
-            ${accountsCall}
-            .instruction();
+${build}
         world
             .transaction()
             .instruction(instruction)
@@ -1037,6 +1054,13 @@ export function argLiteralProblems(adapter: Adapter, idl: GenericIdl): string[] 
   for (const [ixName, mapping] of Object.entries(adapter.instructions)) {
     const instruction = findIdlInstruction(idl, ixName);
     if (!instruction) continue;
+    for (const slot of mapping.requires ?? []) {
+      if (!instruction.accounts.some((account) => account.name === slot)) {
+        problems.push(
+          `[instructions].${ixName}.requires names \`${slot}\`, which is not an account of ${ixName} (it has ${instruction.accounts.map((account) => account.name).join(", ")})`
+        );
+      }
+    }
     for (const arg of instruction.args) {
       if (!Object.prototype.hasOwnProperty.call(mapping.args ?? {}, arg.name)) continue;
       const value = mapping.args[arg.name];
