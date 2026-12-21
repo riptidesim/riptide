@@ -473,7 +473,19 @@ function checkCoverageKind(
   problems: CommandError[],
   skips: GuidedSimSkip[] = []
 ): void {
-  if (evidence === undefined) return;
+  const listed = new Set([...claimed.exercised, ...claimed.not_exercised]);
+  if (evidence === undefined) {
+    // The run did not record what it sent, so a skipped instruction may also
+    // have run; it still has to be accounted for one way or the other.
+    for (const skip of skips.filter((entry) => !listed.has(entry.instruction))) {
+      problems.push({
+        code: "validate_coverage_understated",
+        message: `${ASSESSMENT_CONTEXT_FILE} leaves \`${skip.instruction}\` out of coverage.${kind}, but the run skipped ${skip.count} attempt${skip.count === 1 ? "" : "s"} at it because an account it reads was gone`,
+        next: `add \`${skip.instruction}\` to coverage.${kind}: to exercised if a transaction of the run sent it, otherwise to not_exercised with a Gap saying why its account was gone, ${rerun}`
+      });
+    }
+    return;
+  }
   const ran = new Set(evidence);
   for (const name of claimed.exercised.filter((entry) => !ran.has(entry))) {
     problems.push({
@@ -489,7 +501,6 @@ function checkCoverageKind(
       next: `move \`${name}\` to coverage.${kind}.exercised and drop its Gap, ${rerun}`
     });
   }
-  const listed = new Set([...claimed.exercised, ...claimed.not_exercised]);
   for (const skip of skips.filter((entry) => !ran.has(entry.instruction) && !listed.has(entry.instruction))) {
     problems.push({
       code: "validate_coverage_understated",

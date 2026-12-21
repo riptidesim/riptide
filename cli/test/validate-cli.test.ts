@@ -701,6 +701,14 @@ test("an instruction the run tried but skipped every time, its account gone, mus
   const passed = await validate(listed);
   assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
 
+  // A run that recorded no instruction names still recorded the skips: `repay` must be accounted for.
+  const unnamed = iterationsSending([]).map((iteration) => ({ ...iteration, skipped: { repay: 3 } }));
+  const unnamedMessage = problemOf(
+    await assertRejected(await validWorkspace(undefined, { iterations: unnamed }), "validate_coverage_understated"),
+    "validate_coverage_understated"
+  ).message;
+  assert.match(unnamedMessage, /leaves `repay` out of coverage\.instructions, but the run skipped 12 attempts at it/);
+
   const engine = await readFile(assessmentFile(await renderedWorkspace(undefined, { iterations: skipping({ repay: 3, borrow: 1 }) }), "assessment.md"), "utf8");
   assert.match(engine, /\| Instruction \| Skipped \| Ever sent \|\n\| --- \| --- \| --- \|\n\| `repay` \| 12 \| \*\*never\*\* \|\n\| `borrow` \| 4 \| yes \|\n/);
 });

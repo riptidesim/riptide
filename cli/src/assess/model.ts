@@ -20,6 +20,7 @@ import type {
 import type { JsonScalar } from "../campaign/schema.js";
 import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
 import { effectiveControl, RISK_SURFACE_HASH_PREFIX } from "../campaign/surface.js";
+import { exercisedActors, exercisedInstructions, refusedTransactions, skippedActions } from "../sim/cartography.js";
 import {
   analyzeProtocolSettings,
   type ProtocolSettingsAnalysis,
@@ -676,6 +677,11 @@ export interface AssessmentGuidedSimEvidence {
   /** Workspace-relative path to `guided-sim-run.json`. */
   path: string;
   sha256: string | null;
+  /** The same transaction evidence a sweep's summary carries; absent when the run cannot say. */
+  instructions_exercised?: string[];
+  actors_exercised?: string[];
+  refusals?: GuidedSimRefusal[];
+  skips?: GuidedSimSkip[];
 }
 
 /** A run-collection evidence reference (ingest-only). */
@@ -1448,7 +1454,30 @@ export function summarizeGuidedSimRun(
     panics: totals.panics,
     flow_counts: flowCounts,
     path: ref.path,
-    sha256: ref.sha256 ?? null
+    sha256: ref.sha256 ?? null,
+    ...transactionEvidence(doc)
+  };
+}
+
+/**
+ * What the run's transactions evidence, read by the same extractors a sweep's
+ * summary uses, so a single-run Assessment is checked against the same Coverage
+ * evidence: instructions and actors (an empty list when the run could name
+ * them and sent nothing), refusals and skips (absent when none).
+ */
+function transactionEvidence(
+  doc: GuidedSimRunDocument
+): Pick<AssessmentGuidedSimEvidence, "instructions_exercised" | "actors_exercised" | "refusals" | "skips"> {
+  const run = doc as unknown as Parameters<typeof exercisedInstructions>[0];
+  const instructions = exercisedInstructions(run);
+  const actors = exercisedActors(run);
+  const refusals = refusedTransactions(run);
+  const skips = skippedActions(run);
+  return {
+    ...(instructions !== undefined ? { instructions_exercised: instructions } : {}),
+    ...(actors !== undefined ? { actors_exercised: actors } : {}),
+    ...(refusals.length > 0 ? { refusals } : {}),
+    ...(skips.length > 0 ? { skips } : {})
   };
 }
 
@@ -1628,7 +1657,11 @@ function resolveCorrectnessScope(
   return {
     in_scope: inScope,
     out_of_scope: outOfScope,
-    claim_boundary: ASSESSMENT_CLAIM_BOUNDARY
+    claim_boundary: ASSESSMENT_CLAIM_BOUNDARY,
+    ...(gs?.instructions_exercised ? { instructions_exercised: gs.instructions_exercised } : {}),
+    ...(gs?.actors_exercised ? { actors_exercised: gs.actors_exercised } : {}),
+    ...(gs?.refusals ? { refusals: gs.refusals } : {}),
+    ...(gs?.skips ? { skips: gs.skips } : {})
   };
 }
 
