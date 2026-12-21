@@ -332,3 +332,17 @@ test("an undeclared account resolve derives is a tick-0 setup gap whose marker i
     if (gap.file === "src/flows.rs") assert.ok(flows.includes(gap.marker), `${gap.account}: ${gap.marker}`);
   }
 });
+
+test("instruction_name tries longer discriminators first, so a prefix cannot claim another's data", () => {
+  const idl = GenericIdlSchema.parse({
+    address: "UPxp2moQFWsGqfFd3ynqG2W9mj9CTjH68NN2bYUAqV1",
+    instructions: [
+      { name: "short", discriminator: [7], accounts: [], args: [] },
+      { name: "long", discriminator: [7, 1], accounts: [], args: [] }
+    ],
+    accounts: [],
+    types: []
+  });
+  const rust = renderTypes(idl);
+  assert.match(rust, /\(&\[7, 1\], "long"\),\n\s+\(&\[7\], "short"\),/);
+});
