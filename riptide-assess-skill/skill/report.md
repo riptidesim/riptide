@@ -322,7 +322,10 @@ riptide validate .riptide/assessments/001 --json
 
 It checks that `assessment.json` still matches its digest, that
 `assessment-context.json` is schema-valid with a Gap for every unexercised
-instruction and actor, that it reports every Floor Invariant of its family
+instruction and actor, that the instructions it lists as exercised are exactly
+those a successful transaction of the run sent (the runtime names each
+instruction a transaction sends from its discriminator, whatever its label,
+and the Engine Output lists them under Scope), that it reports every Floor Invariant of its family
 with `floor` provenance and no other invariant as `floor`, that no invariant
 is `held` or `breached` without a `fired` Firing Check, that every
 `breached` invariant has a Breach carrying its exact pinned replay command and

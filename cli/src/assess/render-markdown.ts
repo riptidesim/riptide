@@ -125,6 +125,13 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
   lines.push("## Scope", "");
   lines.push("### In scope", "");
   pushBullets(model.scope.in_scope, "No in-scope surfaces were declared.", lines);
+  if (model.scope.instructions_exercised) {
+    const named = model.scope.instructions_exercised.map((name) => `\`${name}\``).join(", ");
+    lines.push(
+      `Instructions a successful transaction sent: ${named || "none"}.`,
+      ""
+    );
+  }
   lines.push("### Out of scope", "");
   pushBullets(model.scope.out_of_scope, "No out-of-scope surfaces were declared.", lines);
   lines.push("### Claim boundary", "");

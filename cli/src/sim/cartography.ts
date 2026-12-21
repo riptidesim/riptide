@@ -169,6 +169,8 @@ interface GuidedSimTxOutcome {
   label?: string | null;
   ok?: boolean;
   expected_error?: boolean;
+  /** The program-under-test instructions the transaction sent, by IDL name. */
+  instructions?: string[];
 }
 
 interface GuidedSimIteration {
@@ -448,6 +450,26 @@ export function exercisedFlows(runDoc: GuidedSimRunDocument): string[] {
 }
 
 /**
+ * The program instructions the run exercised: those a successful transaction
+ * sent, named by the runtime from their discriminators. `undefined` when no
+ * outcome names any instruction (a run from before the runtime recorded them),
+ * so coverage claims go unchecked rather than judged against no evidence.
+ */
+export function exercisedInstructions(runDoc: GuidedSimRunDocument): string[] | undefined {
+  let named = false;
+  const exercised = new Set<string>();
+  for (const iteration of runDoc.iterations) {
+    for (const tx of iteration.tx_outcomes ?? []) {
+      if (!Array.isArray(tx.instructions) || tx.instructions.length === 0) continue;
+      named = true;
+      if (tx.ok !== true || tx.expected_error === true) continue;
+      for (const name of tx.instructions) exercised.add(name);
+    }
+  }
+  return named ? [...exercised].sort((a, b) => a.localeCompare(b)) : undefined;
+}
+
+/**
  * Distinct error-severity invariants that actually fired across the sweep, read
  * from the recorded `invariant_fires`. Sorted for determinism. Lets the report
  * name the invariant that really fired (e.g. `lp_outflow_material`) instead of a
@@ -575,6 +597,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     warnings: [],
     claim_boundary: CARTOGRAPHY_CLAIM_BOUNDARY,
     guided_sim_flows: exercisedFlows(input.runDoc),
+    ...withDefined("guided_sim_instructions", exercisedInstructions(input.runDoc)),
     ...(input.runDoc.flows_per_iteration !== undefined
       ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
       : {}),
@@ -638,3 +661,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export type { GuidedSimRunDocument };
+
+/** `{ [key]: value }`, or nothing when `value` is undefined: canonical JSON holds no undefined. */
+function withDefined<T>(key: string, value: T | undefined): Record<string, T> {
+  return value === undefined ? {} : { [key]: value };
+}

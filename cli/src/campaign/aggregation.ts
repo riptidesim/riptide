@@ -64,6 +64,12 @@ export interface CampaignSummaryJson {
    */
   guided_sim_flows_per_iteration?: number;
   /**
+   * Additive, optional: the program instructions a successful guided-sim
+   * transaction sent, named by the runtime. Absent for runs from before the
+   * runtime recorded them.
+   */
+  guided_sim_instructions?: string[];
+  /**
    * Additive, optional: the execution-honesty gate report for a guided-sim
    * sweep (positive control / lifecycle-executed / determinism). Set only by the
    * guided-sim → cartography producer; absent for real `riptide campaign run`

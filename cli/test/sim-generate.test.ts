@@ -819,3 +819,14 @@ test("a flows.rs that seeds personas the old way is kept, with a warning naming 
   assert.equal(again.warnings.length, 1);
   assert.match(again.warnings[0]!, /change it to `build_runtime\(&sim\.world\)`/);
 });
+
+test("the generated crate names every instruction a transaction sends, by discriminator", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-instruction-names-"));
+  const result = await generateQuiet(root, derivableAdapter);
+  const types = await readFile(path.join(result.dir, "src", "types.rs"), "utf8");
+  const main = await readFile(path.join(result.dir, "src", "main.rs"), "utf8");
+
+  assert.match(types, /pub fn instruction_name\(data: &\[u8\]\) -> Option<&'static str> \{/);
+  assert.match(types, /\(&\[0\], "contribute"\),\n\s+\(&\[1\], "withdraw"\),/);
+  assert.match(main, /self\.world\.name_instructions_with\(types::instruction_name\);\n.*flows::init\(self\)/s);
+});

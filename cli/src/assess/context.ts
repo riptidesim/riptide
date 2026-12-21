@@ -203,6 +203,7 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
     if (model !== null) {
       checkRerunCommands(model, context.engine_version, at, problems);
       checkBreachCoordinates(model, context, at.rerun, problems);
+      checkCoverageEvidence(model, context, at.rerun, problems);
     }
   }
   await checkReport(at, model, context, problems);
@@ -422,6 +423,40 @@ function checkInvariants(context: AssessmentContext, rerun: string, problems: Co
         next: `add a Gap with subject ${JSON.stringify(inv.id)}, its reason and what would unblock it, ${rerun}`
       });
     }
+  }
+}
+
+/**
+ * The Coverage an Assessment claims is the Coverage the run produced: every
+ * instruction listed as exercised was sent by a successful transaction, and
+ * every one a successful transaction sent is listed as exercised. The
+ * evidence is the instruction names the runtime decoded from what each
+ * transaction sent, carried in the Engine Output; a run from before the
+ * runtime recorded them is not checked.
+ */
+function checkCoverageEvidence(
+  model: AssessmentModel,
+  context: AssessmentContext,
+  rerun: string,
+  problems: CommandError[]
+): void {
+  const evidence = model.scope.instructions_exercised;
+  if (evidence === undefined) return;
+  const ran = new Set(evidence);
+  const { exercised, not_exercised } = context.coverage.instructions;
+  for (const name of exercised.filter((instruction) => !ran.has(instruction))) {
+    problems.push({
+      code: "validate_coverage_unevidenced",
+      message: `${ASSESSMENT_CONTEXT_FILE} lists \`${name}\` as exercised, but no successful transaction of the run sent it (sent: ${evidence.join(", ") || "none"})`,
+      next: `move \`${name}\` to coverage.instructions.not_exercised with a Gap saying why it never ran, or make a flow send it successfully and rerun the sweep, ${rerun}`
+    });
+  }
+  for (const name of not_exercised.filter((instruction) => ran.has(instruction))) {
+    problems.push({
+      code: "validate_coverage_understated",
+      message: `${ASSESSMENT_CONTEXT_FILE} lists \`${name}\` as not exercised, but a successful transaction of the run sent it`,
+      next: `move \`${name}\` to coverage.instructions.exercised and drop its Gap, ${rerun}`
+    });
   }
 }
 

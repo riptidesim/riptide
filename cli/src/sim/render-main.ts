@@ -70,6 +70,7 @@ impl Simulation {
     #[init]
     fn init(&mut self) -> riptide_sim::anyhow::Result<()> {
         self.world.apply_manifest_if_exists("Riptide.toml")?;
+        self.world.name_instructions_with(types::instruction_name);
 ${loadProgram}        flows::init(self)
     }
 

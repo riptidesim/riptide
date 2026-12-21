@@ -1301,6 +1301,7 @@ mod tests {
             error: (!ok).then(|| "custom program error: 0x1772".to_owned()),
             logs: Vec::new(),
             compute_units_consumed: 100,
+            instructions: Vec::new(),
         }
     }
 

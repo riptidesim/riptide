@@ -286,6 +286,12 @@ export interface AssessmentScope {
   in_scope: string[];
   out_of_scope: string[];
   claim_boundary: string;
+  /**
+   * The program instructions a successful transaction of the run sent, named
+   * from their discriminators: the evidence `riptide validate` checks the
+   * Assessment Context's coverage against. Absent when the run predates it.
+   */
+  instructions_exercised?: string[];
 }
 
 /** One coverage-matrix row. */
@@ -2458,7 +2464,10 @@ function resolveScope(
   return {
     in_scope: inScope,
     out_of_scope: outOfScope,
-    claim_boundary: ASSESSMENT_CLAIM_BOUNDARY
+    claim_boundary: ASSESSMENT_CLAIM_BOUNDARY,
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_instructions
+      ? { instructions_exercised: [...summary.guided_sim_instructions].sort((a, b) => a.localeCompare(b)) }
+      : {})
   };
 }
 

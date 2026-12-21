@@ -556,6 +556,60 @@ test("validate --json: the replay command runs as many flows as the run did", as
   assert.equal((await validate(await validWorkspace(undefined, { flows_per_iteration: 1 }))).exitCode, 0);
 });
 
+/** The fixture run's iterations, each transaction naming the instructions it sent. */
+function iterationsSending(sent: Array<{ instruction: string; ok: boolean }>): object[] {
+  return [0, 0, 300, 300].map((drop, index) => ({
+    iteration: index,
+    seed: index.toString(16).padStart(64, "0"),
+    status: "passed",
+    panic: false,
+    parameters: { collateral_price_drop_bps: drop },
+    metrics: { bad_debt: drop * 10 + index },
+    tx_outcomes: [
+      { label: "deposit_collateral", ok: true },
+      { label: "liquidate", ok: true },
+      ...sent.map(({ instruction, ok }) => ({ label: `step_${instruction}`, ok, instructions: [instruction] }))
+    ],
+    ...(index === 3 ? { invariant_fires: ["solvency"] } : {})
+  }));
+}
+
+test("validate --json: Coverage claims only the instructions a successful transaction sent", async () => {
+  // The example context claims deposit_collateral, borrow and liquidate exercised, withdraw_collateral not.
+  const claimed = [
+    { instruction: "deposit_collateral", ok: true },
+    { instruction: "liquidate", ok: true }
+  ];
+
+  const unevidenced = await validWorkspace(undefined, {
+    iterations: iterationsSending([...claimed, { instruction: "borrow", ok: false }])
+  });
+  const { message, next } = problemOf(
+    await assertRejected(unevidenced, "validate_coverage_unevidenced"),
+    "validate_coverage_unevidenced"
+  );
+  assert.match(message, /lists `borrow` as exercised, but no successful transaction of the run sent it \(sent: deposit_collateral, liquidate\)/);
+  assert.match(next, /coverage\.instructions\.not_exercised with a Gap/);
+
+  const understated = await validWorkspace(undefined, {
+    iterations: iterationsSending([
+      ...claimed,
+      { instruction: "borrow", ok: true },
+      { instruction: "withdraw_collateral", ok: true }
+    ])
+  });
+  assert.match(
+    problemOf(await assertRejected(understated, "validate_coverage_understated"), "validate_coverage_understated").message,
+    /`withdraw_collateral` as not exercised, but a successful transaction of the run sent it/
+  );
+
+  const honest = await validWorkspace(undefined, {
+    iterations: iterationsSending([...claimed, { instruction: "borrow", ok: true }])
+  });
+  const passed = await validate(honest);
+  assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
+});
+
 test("validate --json: a breached invariant needs a Breach, and a Breach needs a breached invariant", async () => {
   const cwd = await validWorkspace();
   await editContext(cwd, (context) => (context.breaches = []));

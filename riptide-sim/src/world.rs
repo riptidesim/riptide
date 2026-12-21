@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TxOutcome {
     pub label: Option<String>,
     pub ok: bool,
@@ -35,7 +35,15 @@ pub struct TxOutcome {
     pub error: Option<String>,
     pub logs: Vec<String>,
     pub compute_units_consumed: u64,
+    /// The program-under-test instructions the transaction sent, by IDL name,
+    /// whatever its label says: the evidence for which instructions a run
+    /// exercised. Empty when no namer is registered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<String>,
 }
+
+/// Names a program-under-test instruction from its data, by discriminator.
+pub type InstructionNamer = fn(&[u8]) -> Option<&'static str>;
 
 pub struct World {
     svm: LiteSVM,
@@ -43,6 +51,7 @@ pub struct World {
     admin: Keypair,
     signers: BTreeMap<Pubkey, Keypair>,
     tx_log: Vec<TxOutcome>,
+    instruction_namer: Option<InstructionNamer>,
     services: Vec<Box<dyn Service>>,
     service_tick_count: u64,
     rng: RiptideRng,
@@ -93,6 +102,7 @@ impl World {
             admin,
             signers,
             tx_log: Vec::new(),
+            instruction_namer: None,
             services: Vec::new(),
             service_tick_count: 0,
             rng: RiptideRng::default(),
@@ -180,6 +190,23 @@ impl World {
 
     pub fn rng(&mut self) -> &mut RiptideRng {
         &mut self.rng
+    }
+
+    /// Record, on every transaction outcome, which program-under-test
+    /// instructions it sent. The generated crate registers its IDL's namer.
+    pub fn name_instructions_with(&mut self, namer: InstructionNamer) {
+        self.instruction_namer = Some(namer);
+    }
+
+    fn instruction_names(&self, ixs: &[Instruction]) -> Vec<String> {
+        let Some(namer) = self.instruction_namer else {
+            return Vec::new();
+        };
+        ixs.iter()
+            .filter(|ix| ix.program_id == self.program_id)
+            .filter_map(|ix| namer(&ix.data))
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn set_rng_seed(&mut self, seed: [u8; 32]) {
@@ -334,6 +361,7 @@ impl World {
         label: Option<&str>,
         signer_pubkeys: &[Pubkey],
     ) -> Result<TxOutcome> {
+        let instructions = self.instruction_names(ixs);
         let blockhash = self.svm.latest_blockhash();
         let signers = signer_pubkeys
             .iter()
@@ -360,6 +388,7 @@ impl World {
                 error: None,
                 logs: meta.logs,
                 compute_units_consumed: meta.compute_units_consumed,
+                instructions,
             },
             Err(failed) => TxOutcome {
                 label: label.map(str::to_owned),
@@ -369,6 +398,7 @@ impl World {
                 error: Some(format!("{:?}", failed.err)),
                 logs: failed.meta.logs,
                 compute_units_consumed: failed.meta.compute_units_consumed,
+                instructions,
             },
         };
         self.tx_log.push(outcome.clone());
@@ -954,6 +984,29 @@ mod tests {
     use super::*;
     use borsh::{BorshDeserialize, BorshSerialize};
     use solana_system_interface::instruction::transfer;
+
+    #[test]
+    fn an_outcome_names_the_program_instructions_it_sent_whatever_its_label() {
+        let program = Pubkey::new_unique();
+        let mut world = World::new(program);
+        world.name_instructions_with(|data| data.starts_with(&[7, 7]).then_some("deposit"));
+        let admin = world.admin_pubkey();
+        let deposit = Instruction::new_with_bytes(program, &[7, 7, 1], Vec::new());
+        let unknown = Instruction::new_with_bytes(program, &[9, 9], Vec::new());
+        let elsewhere = transfer(&admin, &Pubkey::new_unique(), 1);
+
+        let outcome = world
+            .transaction()
+            .instruction(elsewhere)
+            .instruction(deposit)
+            .instruction(unknown)
+            .label("crowd_contribute")
+            .record_outcome()
+            .send()
+            .unwrap();
+
+        assert_eq!(outcome.instructions, vec!["deposit".to_string()]);
+    }
 
     fn world_with_data(data: Vec<u8>) -> (World, Pubkey) {
         let mut world = World::default();

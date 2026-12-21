@@ -257,6 +257,7 @@ mod tests {
                 error: None,
                 logs: Vec::new(),
                 compute_units_consumed: 0,
+                instructions: Vec::new(),
             })
         }
     }
