@@ -346,3 +346,36 @@ test("instruction_name tries longer discriminators first, so a prefix cannot cla
   const rust = renderTypes(idl);
   assert.match(rust, /\(&\[7, 1\], "long"\),\n\s+\(&\[7\], "short"\),/);
 });
+
+test("instruction args render as typed literals and named persona lookups, which clippy accepts", () => {
+  const raw = JSON.parse(JSON.stringify(IDL)) as { instructions: Array<{ name: string; args: unknown[] }> };
+  raw.instructions.find((ix) => ix.name === "swap")!.args.push({ name: "min_output_amount", type: "u64" });
+  const adapter = validateAdapter(
+    {
+      protocol: "generic",
+      program_so: "out/amm.so",
+      idl_path: "out/amm.json",
+      accounts: { pool: { kind: "shared", space: 128 } },
+      instructions: {
+        swap: {
+          action: "swap",
+          amount: "input_amount",
+          args: { swap_a: "@persona.swap_a", min_output_amount: 0 }
+        }
+      },
+      state_mapping: { "pool.reserve": "reserve" },
+      actions: { swap: { takes: [] } },
+      observations: { reserve: "uint" },
+      personas: {
+        trader: { action_rate_multiplier: 1, action_weights: { swap: 1 }, persona_args: { swap_a: true }, triggers: [] }
+      }
+    },
+    "amm.toml"
+  );
+  const executor = renderExecutor(adapter, GenericIdlSchema.parse(raw));
+
+  assert.match(executor, /\n {16}swap_a: self\.persona_bool\(actor, "swap_a"\),\n/);
+  assert.match(executor, /\n {16}min_output_amount: 0_u64,\n/);
+  assert.doesNotMatch(executor, /\d+ as u64\)/, "a cast literal trips clippy::unnecessary_cast");
+  assert.match(executor, /fn persona_bool\(&self, actor: &Pubkey, key: &str\) -> bool \{/);
+});

@@ -288,26 +288,23 @@ function argLiteralExpr(value: ArgLiteral, ty: string): { expr: string; usesPers
     // A bare string literal is a base58 pubkey.
     return { expr: pubkeyExpr(value), usesPersonaArgs: false };
   }
+  // Typed literals (`0_u64`, `1_u8`), not casts: clippy rejects a cast literal.
   if (typeof value === "boolean") {
     if (ty === "bool") return { expr: value ? "true" : "false", usesPersonaArgs: false };
+    if (isNumericRustType(ty)) return { expr: `${value ? 1 : 0}_${ty}`, usesPersonaArgs: false };
     return { expr: `(${value ? "true" : "false"} as ${ty})`, usesPersonaArgs: false };
   }
   // number
-  if (ty === "bool") return { expr: `(${value} != 0)`, usesPersonaArgs: false };
+  if (ty === "bool") return { expr: value !== 0 ? "true" : "false", usesPersonaArgs: false };
+  if (isNumericRustType(ty)) return { expr: `${value}_${ty}`, usesPersonaArgs: false };
   return { expr: `(${value} as ${ty})`, usesPersonaArgs: false };
 }
 
 function personaArgExpr(key: string, ty: string): string {
   const k = rustStr(key);
-  if (ty === "bool") {
-    return `match self.persona_arg(actor, ${k}) { Some(ArgLiteral::Bool(b)) => *b, Some(ArgLiteral::Int(v)) => *v != 0, _ => false }`;
-  }
-  if (ty === "Pubkey") {
-    return `match self.persona_arg(actor, ${k}) { Some(ArgLiteral::String(s)) => Pubkey::from_str(s).unwrap_or_default(), _ => Pubkey::default() }`;
-  }
-  if (isNumericRustType(ty)) {
-    return `match self.persona_arg(actor, ${k}) { Some(ArgLiteral::Int(v)) => *v as ${ty}, Some(ArgLiteral::Bool(b)) => *b as ${ty}, _ => 0 as ${ty} }`;
-  }
+  if (ty === "bool") return `self.persona_bool(actor, ${k})`;
+  if (ty === "Pubkey") return `self.persona_pubkey(actor, ${k})`;
+  if (isNumericRustType(ty)) return `self.persona_int(actor, ${k}) as ${ty}`;
   // Non-primitive target: best-effort default.
   return `Default::default()`;
 }
@@ -333,8 +330,8 @@ function renderExecFn(
   const builderFn = rustIdent(entry.idl.name);
   const accountsLines = accountFields
     .map((f) => {
-      const todo = f.todo ? `            // ${f.todo}\n` : "";
-      return `${todo}            ${f.field}: ${resolved ? f.pubkey : f.expr},`;
+      const todo = f.todo ? `                // ${f.todo}\n` : "";
+      return `${todo}                ${f.field}: ${resolved ? f.pubkey : f.expr},`;
     })
     .join("\n");
   // `resolve` derives the rest from the IDL's seeds, relations and addresses.
@@ -345,7 +342,7 @@ ${accountsLines || "                // (every account is derived from the IDL)"}
     : `.accounts(crate::types::${pascal}InstructionAccounts {
 ${accountsLines}
             })`;
-  const argsLines = argFields.map((f) => `            ${f.field}: ${f.expr},`).join("\n");
+  const argsLines = argFields.map((f) => `                ${f.field}: ${f.expr},`).join("\n");
   const label = rustStr(entry.mapping.action);
   return `    fn ${fnName}(
         &mut self,
@@ -416,6 +413,33 @@ function assembleExecutor(input: ExecutorModel): string {
     ? `
     fn persona_arg(&self, actor: &Pubkey, key: &str) -> Option<&ArgLiteral> {
         self.persona_args.get(actor).and_then(|args| args.get(key))
+    }
+
+    /// The persona's \`persona_args\` value for \`key\` as a bool; false when unset.
+    fn persona_bool(&self, actor: &Pubkey, key: &str) -> bool {
+        match self.persona_arg(actor, key) {
+            Some(ArgLiteral::Bool(b)) => *b,
+            Some(ArgLiteral::Int(v)) => *v != 0,
+            _ => false,
+        }
+    }
+
+    /// The persona's \`persona_args\` value for \`key\` as an integer; 0 when unset.
+    fn persona_int(&self, actor: &Pubkey, key: &str) -> i64 {
+        match self.persona_arg(actor, key) {
+            Some(ArgLiteral::Int(v)) => *v,
+            Some(ArgLiteral::Bool(b)) => i64::from(*b),
+            _ => 0,
+        }
+    }
+
+    /// The persona's \`persona_args\` value for \`key\` as an address; the
+    /// default address when unset or not base58.
+    fn persona_pubkey(&self, actor: &Pubkey, key: &str) -> Pubkey {
+        match self.persona_arg(actor, key) {
+            Some(ArgLiteral::String(s)) => Pubkey::from_str(s).unwrap_or_default(),
+            _ => Pubkey::default(),
+        }
     }
 `
     : "";
