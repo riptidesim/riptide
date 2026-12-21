@@ -170,6 +170,8 @@ pub struct WorldTransactionBuilder<'world> {
     actor: Option<String>,
     signer_pubkeys: Vec<Pubkey>,
     expectation: TxExpectation,
+    exact_signers: bool,
+    fee_payer: Option<Pubkey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,6 +582,49 @@ impl World {
         self.send_transaction_with_signers(ixs, label, &signer_pubkeys)
     }
 
+    /// Exactly `given` sign, with `fee_payer` (admin by default) paying: every
+    /// signer an instruction requires must be among them, and each one given
+    /// must be required or be the fee payer. No seat is filled from the
+    /// registered keypairs, so a setup that forgot to say who signs fails here
+    /// rather than signing as whoever happens to be registered.
+    fn exact_transaction_signers(
+        &self,
+        ixs: &[Instruction],
+        label: Option<&str>,
+        given: &[Pubkey],
+        fee_payer: Option<Pubkey>,
+    ) -> Result<Vec<Pubkey>> {
+        let label = label.unwrap_or("unlabelled");
+        let payer = fee_payer.unwrap_or_else(|| self.admin.pubkey());
+        let required = required_instruction_signers(ixs);
+        for pubkey in &required {
+            if *pubkey != payer && !given.contains(pubkey) {
+                bail!(
+                    "transaction `{label}` needs {pubkey} to sign an instruction, but it is not among the signers given; \
+                     exact signing fills no seat from the registered keypairs"
+                );
+            }
+        }
+        let mut signers = vec![payer];
+        for pubkey in given {
+            if *pubkey != payer && !required.contains(pubkey) {
+                bail!(
+                    "transaction `{label}` was given signer {pubkey}, but no instruction requires that signer"
+                );
+            }
+            push_unique_pubkey(&mut signers, *pubkey);
+        }
+        for pubkey in &signers {
+            if !self.signers.contains_key(pubkey) {
+                bail!(
+                    "transaction `{label}` is signed by {pubkey}, but World has no registered keypair"
+                );
+            }
+        }
+        Ok(signers)
+    }
+
+    /// Sends with `signer_pubkeys`, the first of which pays the fee.
     fn send_transaction_with_signers(
         &mut self,
         ixs: &[Instruction],
@@ -599,12 +644,11 @@ impl World {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let tx = Transaction::new_signed_with_payer(
-            ixs,
-            Some(&self.admin.pubkey()),
-            &signers,
-            blockhash,
-        );
+        let payer = signer_pubkeys
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.admin.pubkey());
+        let tx = Transaction::new_signed_with_payer(ixs, Some(&payer), &signers, blockhash);
         let outcome = match self.svm.send_transaction(tx) {
             Ok(meta) => TxOutcome {
                 label: label.map(str::to_owned),
@@ -1100,7 +1144,23 @@ impl<'world> WorldTransactionBuilder<'world> {
             actor: None,
             signer_pubkeys: Vec::new(),
             expectation: TxExpectation::Success,
+            exact_signers: false,
+            fee_payer: None,
         }
+    }
+
+    /// Sign with exactly the signers given (and the fee payer): a signer an
+    /// instruction requires but that was not given is an error, even when the
+    /// World holds its keypair.
+    pub fn exact_signers(mut self) -> Self {
+        self.exact_signers = true;
+        self
+    }
+
+    /// Who pays the transaction fee; admin by default. Needs [`Self::exact_signers`].
+    pub fn fee_payer(mut self, pubkey: Pubkey) -> Self {
+        self.fee_payer = Some(pubkey);
+        self
     }
 
     pub fn instruction(mut self, instruction: Instruction) -> Self {
@@ -1160,13 +1220,34 @@ impl<'world> WorldTransactionBuilder<'world> {
             actor,
             signer_pubkeys,
             expectation,
+            exact_signers,
+            fee_payer,
         } = self;
+        if fee_payer.is_some() && !exact_signers {
+            bail!(
+                "transaction `{}` names a fee payer without exact_signers()",
+                label.as_deref().unwrap_or("unlabelled")
+            );
+        }
         let ambient = actor.map(|actor| world.act_as(Some(actor)));
-        let outcome = world.process_transaction_outcome_with_selected_signers(
-            &instructions,
-            label.as_deref(),
-            &signer_pubkeys,
-        );
+        let outcome = if exact_signers {
+            world
+                .exact_transaction_signers(
+                    &instructions,
+                    label.as_deref(),
+                    &signer_pubkeys,
+                    fee_payer,
+                )
+                .and_then(|signers| {
+                    world.send_transaction_with_signers(&instructions, label.as_deref(), &signers)
+                })
+        } else {
+            world.process_transaction_outcome_with_selected_signers(
+                &instructions,
+                label.as_deref(),
+                &signer_pubkeys,
+            )
+        };
         if let Some(ambient) = ambient {
             world.act_as(ambient);
         }
@@ -1708,6 +1789,85 @@ mod tests {
             Some("builder_raw_outcome")
         );
         assert!(!world.tx_log()[0].expected_error);
+    }
+
+    #[test]
+    fn exact_signing_refuses_a_seat_it_was_not_given_even_with_the_keypair_registered() {
+        let mut world = World::default();
+        let ana = world.register_keypair(Keypair::new_from_array([6; 32]));
+        let recipient = Pubkey::new_unique();
+        world.airdrop(&ana, 1_000_000_000).unwrap();
+        world.airdrop(&recipient, 1_000_000_000).unwrap();
+
+        let error = world
+            .transaction()
+            .label("ana_pays")
+            .instruction(transfer(&ana, &recipient, 7))
+            .exact_signers()
+            .send()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("needs") && error.contains("not among the signers given"),
+            "{error}"
+        );
+        assert!(world.tx_log().is_empty());
+
+        // The same transaction without exact signing fills the seat from the registry.
+        assert!(
+            world
+                .transaction()
+                .instruction(transfer(&ana, &recipient, 7))
+                .send()
+                .unwrap()
+                .ok
+        );
+    }
+
+    #[test]
+    fn exact_signing_sends_with_the_given_signers_and_fee_payer() {
+        let mut world = World::default();
+        let ana = world.register_keypair(Keypair::new_from_array([7; 32]));
+        let ben = world.register_keypair(Keypair::new_from_array([8; 32]));
+        let recipient = Pubkey::new_unique();
+        for pubkey in [ana, ben, recipient] {
+            world.airdrop(&pubkey, 1_000_000_000).unwrap();
+        }
+        let admin_before = world.get_account(&world.admin_pubkey()).unwrap().lamports;
+        let ben_before = world.get_account(&ben).unwrap().lamports;
+
+        let outcome = world
+            .transaction()
+            .instruction(transfer(&ana, &recipient, 7))
+            .signer(ana)
+            .fee_payer(ben)
+            .exact_signers()
+            .send()
+            .unwrap();
+        assert!(outcome.ok);
+        assert_eq!(
+            world.get_account(&world.admin_pubkey()).unwrap().lamports,
+            admin_before
+        );
+        assert!(
+            world.get_account(&ben).unwrap().lamports < ben_before,
+            "ben paid the fee"
+        );
+
+        // A signer no instruction requires is refused, not silently added.
+        let error = world
+            .transaction()
+            .instruction(transfer(&ana, &recipient, 7))
+            .signer(ana)
+            .signer(ben)
+            .exact_signers()
+            .send()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no instruction requires that signer"),
+            "{error}"
+        );
     }
 
     #[test]

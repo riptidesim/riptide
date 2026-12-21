@@ -28,7 +28,11 @@ sim.world.transaction().instruction(deposit.instruction()).signer(depositor).act
 sent as its id already; tag the transactions you send yourself (in `init` or a
 flow) with the actor name the Assessment's Coverage will use, because
 `riptide validate` counts an actor as exercised only when a successful
-transaction was sent as it. Set the args before `resolve` (seeds may read them). An account whose
+transaction was sent as it. In `init`, add `.exact_signers()` (and
+`.fee_payer(depositor)` when the actor, not admin, pays the fee): the
+transaction is then signed by exactly the signers you name, and one an
+instruction needs but you did not name is an error, instead of being signed by
+whichever registered keypair matches. Set the args before `resolve` (seeds may read them). An account whose
 derivation `resolve` cannot reproduce exactly is a field of the `Free` struct
 rather than a guess. An instruction with nested account groups gets no
 `resolve`: set its accounts with `.accounts(...)`.
