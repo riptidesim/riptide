@@ -786,9 +786,22 @@ impl World {
         authority: Pubkey,
         amount: u64,
     ) -> Result<Pubkey> {
-        let existing = self.get_account(&pubkey).filter(|account| {
-            account.owner == token_program_id() && account.data.len() == SPL_TOKEN_ACCOUNT_LEN
-        });
+        if pubkey == mint {
+            bail!("{pubkey} is the mint itself: a token account of it needs its own address");
+        }
+        let occupied = self
+            .get_account(&pubkey)
+            .filter(|account| !account.data.is_empty());
+        if let Some(account) = &occupied {
+            if account.owner != token_program_id() || account.data.len() != SPL_TOKEN_ACCOUNT_LEN {
+                bail!(
+                    "{pubkey} already holds {} bytes owned by {}, not an SPL Token account: funding it would overwrite them. Use an unused address",
+                    account.data.len(),
+                    account.owner
+                );
+            }
+        }
+        let existing = occupied;
         if let Some(account) = &existing {
             let held_mint = Pubkey::try_from(&account.data[0..32]).expect("32 bytes");
             if held_mint != mint {
@@ -1076,6 +1089,22 @@ mod tests {
             100u64.to_le_bytes(),
             "the refused calls left the account as it was"
         );
+
+        for destination in [mint_a, mint_b] {
+            let error = world
+                .spl_token_account(destination, mint_a, authority, 100)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("mint itself")
+                    || error.to_string().contains("not an SPL Token account"),
+                "{error}"
+            );
+            assert_eq!(
+                world.get_account(&destination).unwrap().data.len(),
+                SPL_MINT_LEN,
+                "a mint is never overwritten as a token account"
+            );
+        }
     }
 
     #[test]

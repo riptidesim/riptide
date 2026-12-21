@@ -181,10 +181,22 @@ pub fn choose(
             0.0
         }
     };
-    let reaction = scores
+    // A tie between reactions is broken by the seeded draw, so no action wins
+    // every tie just for coming last in the action space.
+    let best = scores
         .iter()
-        .filter(|score| score.triggered && weight(score) > 0.0)
-        .max_by(|left, right| weight(left).total_cmp(&weight(right)));
+        .filter(|score| score.triggered)
+        .map(weight)
+        .fold(0.0_f64, f64::max);
+    let tied: Vec<&ActionScore> = scores
+        .iter()
+        .filter(|score| score.triggered && best > 0.0 && weight(score) == best)
+        .collect();
+    let reaction = match tied.len() {
+        0 => None,
+        1 => Some(tied[0]),
+        n => Some(tied[rng.random_range(0..n)]),
+    };
     let chosen = reaction.or_else(|| {
         let total: f64 = scores.iter().map(weight).sum();
         if total <= 0.0 {
@@ -362,6 +374,36 @@ mod tests {
         assert!(
             (800..1_200).contains(&refunds),
             "refund drawn {refunds} of 10000, declared 10%"
+        );
+    }
+
+    #[test]
+    fn tied_reactions_are_shared_across_seeds() {
+        let tied = vec![
+            ActionScore {
+                action: RuntimeAction::Custom("refund".into()),
+                score: 2.0,
+                amount: 1.0,
+                triggered: true,
+            },
+            ActionScore {
+                action: RuntimeAction::Custom("contribute".into()),
+                score: 2.0,
+                amount: 1.0,
+                triggered: true,
+            },
+        ];
+        let mut refunds = 0;
+        for seed in 0..200 {
+            let mut rng = rand::SeedableRng::seed_from_u64(seed);
+            if choose(&tied, Vec::new(), &mut rng).chosen == RuntimeAction::Custom("refund".into())
+            {
+                refunds += 1;
+            }
+        }
+        assert!(
+            (60..140).contains(&refunds),
+            "refund won {refunds} of 200 ties"
         );
     }
 
