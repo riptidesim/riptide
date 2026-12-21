@@ -253,6 +253,15 @@ function validateSweep(value: unknown, findings: SimManifestFinding[]): void {
         message: "sim.sweep must use either flat name/values or axes, not both"
       });
     }
+    if (value["control"] !== undefined) {
+      findings.push({
+        level: "fail",
+        code: "sweep-mixed-form",
+        path: "sim.sweep.control",
+        message:
+          "sim.sweep.control applies only to a flat name/values sweep; with axes, set control on each [[sim.sweep.axes]] entry"
+      });
+    }
   } else {
     stringField(value, "name", "sim.sweep.name", findings);
     validateSweepValues(value["values"], "sim.sweep.values", findings);

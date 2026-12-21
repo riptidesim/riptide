@@ -69,6 +69,23 @@ test("sim lint: a multi-axis sweep may declare control per axis", async () => {
   assert.deepEqual(codes, []);
 });
 
+test("sim lint: a multi-axis sweep rejects a sweep-level control, which no axis would read", async () => {
+  const { codes } = await lint(
+    [
+      "[sim.sweep]",
+      'control = "adversary"',
+      "[[sim.sweep.axes]]",
+      'name = "donation_multiple"',
+      "values = [0, 1]",
+      "[[sim.sweep.axes]]",
+      'name = "fee_bps"',
+      "values = [10, 30]",
+      ""
+    ].join("\n")
+  );
+  assert.deepEqual(codes, ["sweep-mixed-form"]);
+});
+
 test("sim lint: a positive control must be a swept value of a swept axis", async () => {
   assert.deepEqual(
     (await lint(PRESCRIBED.replace("[sim.positive_control]\nvalue = 0", '[sim.positive_control]\nvalue = "0"'))).codes,
