@@ -858,12 +858,14 @@ const RETENTION_MANIFEST_FILE = "retention-manifest.json";
  */
 export async function ingestAssessment(options: IngestAssessmentOptions): Promise<CartographyAssessmentModel> {
   const root = path.resolve(options.campaignRoot);
-  const summary = await readArtifact<CampaignSummaryJson>(
+  // Read once: the model, its recorded honesty report and its summary hash
+  // all come from these bytes, even if the file is rewritten meanwhile.
+  const summaryRawBytes = await readRaw(
     path.join(root, CAMPAIGN_SUMMARY_FILE),
     CAMPAIGN_SUMMARY_FILE,
-    "campaign-summary.v1",
     "Run `riptide sim run` then `riptide sim surface` to write the root first, then `riptide assess <guided-sim-root>`."
   );
+  const summary = parseJson<CampaignSummaryJson>(summaryRawBytes, CAMPAIGN_SUMMARY_FILE);
   if (summary.schema_version !== "campaign-summary.v1") {
     throw new AssessmentIngestError(
       `${CAMPAIGN_SUMMARY_FILE} is schema ${JSON.stringify(summary.schema_version)}, not "campaign-summary.v1".`,
@@ -871,7 +873,6 @@ export async function ingestAssessment(options: IngestAssessmentOptions): Promis
       "assess_artifact_schema_mismatch"
     );
   }
-  const summaryRawBytes = await readFile(path.join(root, CAMPAIGN_SUMMARY_FILE), "utf8");
   const surfaceRawBytes = await readRaw(
     path.join(root, RISK_SURFACE_FILE),
     RISK_SURFACE_FILE,

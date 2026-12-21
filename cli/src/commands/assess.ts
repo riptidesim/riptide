@@ -173,7 +173,7 @@ export async function runAssess(
     // gate. Gated on the guided-sim adapter so real-campaign assessments — and
     // the frozen cartography bytes — are never affected. Runs before any
     // artifact is written so a blocked report is never emitted.
-    executionHonesty = await resolveExecutionHonesty(root, model);
+    executionHonesty = resolveExecutionHonesty(model);
     if (executionHonesty && executionHonesty.status === "blocked") {
       throw new AssessmentIngestError(
         "execution-honesty gates blocked this guided-sim assessment:\n" +
@@ -287,13 +287,11 @@ export async function runAssess(
  * assessments (the gates do not apply). A guided-sim surface with no recorded
  * report is itself blocked: the gates are mandatory for guided-sim emit.
  */
-async function resolveExecutionHonesty(
-  root: string,
-  model: AssessmentModel
-): Promise<ExecutionHonestyReport | null> {
+function resolveExecutionHonesty(model: AssessmentModel): ExecutionHonestyReport | null {
   if (model.campaign?.adapter !== GUIDED_SIM_ADAPTER) return null;
 
-  const recorded = await readRecordedHonesty(root);
+  // The report the model was built from, not a second read of the summary.
+  const recorded = model.execution_honesty ?? null;
   if (!recorded) {
     return {
       schema_version: "execution-honesty.v1",
@@ -311,17 +309,6 @@ async function resolveExecutionHonesty(
   }
   const actualSurfaceSha256 = model.reproduction.hashes.surface_sha256 ?? "";
   return reverifyAtEmit(recorded, actualSurfaceSha256);
-}
-
-/** Read the `execution_honesty` block out of the ingested campaign-summary.json, if present. */
-async function readRecordedHonesty(root: string): Promise<ExecutionHonestyReport | null> {
-  try {
-    const raw = await readFile(path.join(root, "campaign-summary.json"), "utf8");
-    const parsed = JSON.parse(raw) as { execution_honesty?: ExecutionHonestyReport };
-    return parsed.execution_honesty ?? null;
-  } catch {
-    return null;
-  }
 }
 
 /** An Assessment, once its Assessment Context is written, is never overwritten: each rerun renders into its own directory. */
