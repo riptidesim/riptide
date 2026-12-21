@@ -6,7 +6,8 @@ import path from "node:path";
 import type {
   CampaignRetentionManifest,
   CampaignRetentionRiskSignals,
-  CampaignSummaryJson
+  CampaignSummaryJson,
+  GuidedSimRefusal
 } from "../campaign/aggregation.js";
 import type {
   RiskSurfaceAxis,
@@ -294,6 +295,8 @@ export interface AssessmentScope {
   instructions_exercised?: string[];
   /** The actors a successful transaction of the run was sent as; absent when the run predates it. */
   actors_exercised?: string[];
+  /** Transactions the program refused that the sim did not declare as expected; absent when none. */
+  refusals?: GuidedSimRefusal[];
 }
 
 /** One coverage-matrix row. */
@@ -2478,6 +2481,9 @@ function resolveScope(
       : {}),
     ...(isGuidedSimDerived(summary) && summary.guided_sim_actors
       ? { actors_exercised: [...summary.guided_sim_actors].sort((a, b) => a.localeCompare(b)) }
+      : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_refusals?.length
+      ? { refusals: summary.guided_sim_refusals }
       : {})
   };
 }

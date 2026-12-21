@@ -3,6 +3,17 @@ import type { JsonValue } from "../state-pack/json.js";
 
 import type { JsonScalar, RetentionLabel } from "./schema.js";
 
+/** Transactions of one instruction the program refused with one error. */
+export interface GuidedSimRefusal {
+  /** The instruction refused, by IDL name (its label when the runtime named none). */
+  instruction: string;
+  /** The error's name when the runtime could name it, else the raw error. */
+  error: string;
+  count: number;
+  /** Who the refused transactions were sent as. */
+  actors: string[];
+}
+
 export interface CampaignSummaryJson {
   schema_version: "campaign-summary.v1";
   campaign: {
@@ -71,6 +82,12 @@ export interface CampaignSummaryJson {
   guided_sim_instructions?: string[];
   /** Additive, optional: the actors a successful guided-sim transaction was sent as. */
   guided_sim_actors?: string[];
+  /**
+   * Additive, optional: the transactions the program refused that the sim did
+   * not declare as expected, grouped by instruction and error. Absent when
+   * there were none.
+   */
+  guided_sim_refusals?: GuidedSimRefusal[];
   /**
    * Additive, optional: the execution-honesty gate report for a guided-sim
    * sweep (positive control / lifecycle-executed / determinism). Set only by the

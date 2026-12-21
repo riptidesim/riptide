@@ -657,6 +657,30 @@ test("validate --json: Coverage claims only the actors a successful transaction 
   assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
 });
 
+test("the Engine Output lists the transactions the program refused that the sim did not expect", async () => {
+  const refused = iterationsSending([]).map((iteration) => ({
+    ...iteration,
+    tx_outcomes: [
+      ...(iteration as { tx_outcomes: object[] }).tx_outcomes,
+      { label: "withdraw", ok: false, instructions: ["withdraw_liquidity"], actor: "lp", error: "InstructionError(0, Custom(3012))", error_name: "AccountNotInitialized" },
+      { label: "withdraw", ok: false, instructions: ["withdraw_liquidity"], actor: "whale", error: "InstructionError(0, Custom(3012))", error_name: "AccountNotInitialized" },
+      { label: "deposit", ok: false, instructions: ["deposit_liquidity"], actor: "lp", error: "InstructionError(0, Custom(9))" },
+      { label: "liquidate_healthy", ok: false, expected_error: true, error: "InstructionError(0, Custom(6001))", error_name: "Healthy" }
+    ]
+  }));
+  const cwd = await renderedWorkspace(undefined, { iterations: refused });
+  const engine = await readFile(assessmentFile(cwd, "assessment.md"), "utf8");
+
+  assert.match(
+    engine,
+    /\| Instruction \| Refused with \| Count \| Sent as \|\n\| --- \| --- \| --- \| --- \|\n\| `withdraw_liquidity` \| `AccountNotInitialized` \| 8 \| `lp`, `whale` \|\n\| `deposit_liquidity` \| `InstructionError\(0, Custom\(9\)\)` \| 4 \| `lp` \|\n/
+  );
+  assert.doesNotMatch(engine, /Healthy/, "a refusal the sim declared as expected is not listed");
+
+  const clean = await renderedWorkspace(undefined, { iterations: iterationsSending([]) });
+  assert.doesNotMatch(await readFile(assessmentFile(clean, "assessment.md"), "utf8"), /Refused with/);
+});
+
 test("validate --json: a breached invariant needs a Breach, and a Breach needs a breached invariant", async () => {
   const cwd = await validWorkspace();
   await editContext(cwd, (context) => (context.breaches = []));

@@ -13,7 +13,8 @@ import {
 import type {
   CampaignSummaryJson,
   CampaignRetentionManifest,
-  CampaignParameterSummary
+  CampaignParameterSummary,
+  GuidedSimRefusal
 } from "../campaign/aggregation.js";
 import { AXIS_CONTROLS, type AxisControl, type JsonScalar, type ParameterDistribution, type RetentionLabel } from "../campaign/schema.js";
 import {
@@ -173,6 +174,9 @@ interface GuidedSimTxOutcome {
   instructions?: string[];
   /** Who the transaction was sent as: a persona id, or an author-given name. */
   actor?: string;
+  error?: string | null;
+  /** The refusing error's name, when the runtime could name it. */
+  error_name?: string;
 }
 
 interface GuidedSimIteration {
@@ -490,6 +494,34 @@ export function exercisedActors(runDoc: GuidedSimRunDocument): string[] | undefi
 }
 
 /**
+ * The transactions the program refused that the sim did not declare as
+ * expected (`expect_error`), grouped by instruction and error, most frequent
+ * first. A persona refused by the program may be the program working as
+ * designed or a defect; the Assessment shows them so a reader can tell.
+ */
+export function refusedTransactions(runDoc: GuidedSimRunDocument): GuidedSimRefusal[] {
+  const groups = new Map<string, { refusal: GuidedSimRefusal; actors: Set<string> }>();
+  for (const iteration of runDoc.iterations) {
+    for (const tx of iteration.tx_outcomes ?? []) {
+      if (tx.ok === true || tx.expected_error === true) continue;
+      const instruction = tx.instructions?.length ? tx.instructions.join(" + ") : (tx.label ?? "(unlabelled)");
+      const error = tx.error_name ?? tx.error ?? "unknown error";
+      const key = `${instruction}\u0000${error}`;
+      const group = groups.get(key) ?? { refusal: { instruction, error, count: 0, actors: [] }, actors: new Set() };
+      group.refusal.count += 1;
+      if (tx.actor) group.actors.add(tx.actor);
+      groups.set(key, group);
+    }
+  }
+  return [...groups.values()]
+    .map(({ refusal, actors }) => ({ ...refusal, actors: [...actors].sort((a, b) => a.localeCompare(b)) }))
+    .sort(
+      (a, b) =>
+        b.count - a.count || a.instruction.localeCompare(b.instruction) || a.error.localeCompare(b.error)
+    );
+}
+
+/**
  * Distinct error-severity invariants that actually fired across the sweep, read
  * from the recorded `invariant_fires`. Sorted for determinism. Lets the report
  * name the invariant that really fired (e.g. `lp_outflow_material`) instead of a
@@ -619,6 +651,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     guided_sim_flows: exercisedFlows(input.runDoc),
     ...withDefined("guided_sim_instructions", exercisedInstructions(input.runDoc)),
     ...withDefined("guided_sim_actors", exercisedActors(input.runDoc)),
+    ...refusalsField(refusedTransactions(input.runDoc)),
     ...(input.runDoc.flows_per_iteration !== undefined
       ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
       : {}),
@@ -686,4 +719,8 @@ export type { GuidedSimRunDocument };
 /** `{ [key]: value }`, or nothing when `value` is undefined: canonical JSON holds no undefined. */
 function withDefined<T>(key: string, value: T | undefined): Record<string, T> {
   return value === undefined ? {} : { [key]: value };
+}
+
+function refusalsField(refusals: GuidedSimRefusal[]): { guided_sim_refusals?: GuidedSimRefusal[] } {
+  return refusals.length > 0 ? { guided_sim_refusals: refusals } : {};
 }

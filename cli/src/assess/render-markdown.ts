@@ -136,6 +136,19 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
     const named = model.scope.actors_exercised.map((name) => `\`${name}\``).join(", ");
     lines.push(`Actors a successful transaction was sent as: ${named || "none"}.`, "");
   }
+  if (model.scope.refusals) {
+    lines.push(
+      "Transactions the program refused that the sim did not declare as expected. Each is the program working as designed or a defect; the Assessment says which:",
+      "",
+      "| Instruction | Refused with | Count | Sent as |",
+      "| --- | --- | --- | --- |"
+    );
+    for (const refusal of model.scope.refusals) {
+      const actors = refusal.actors.map((actor) => `\`${actor}\``).join(", ") || "—";
+      lines.push(`| \`${refusal.instruction}\` | \`${refusal.error}\` | ${refusal.count} | ${actors} |`);
+    }
+    lines.push("");
+  }
   lines.push("### Out of scope", "");
   pushBullets(model.scope.out_of_scope, "No out-of-scope surfaces were declared.", lines);
   lines.push("### Claim boundary", "");

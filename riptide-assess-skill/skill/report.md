@@ -292,7 +292,14 @@ Replace the Engine's `assessment.md` with the composed report, in this order:
 1. `## Scope Declaration` — the Depth that ran, then each assumption with its
    reason and override.
 2. `## Coverage` — the Coverage grade and the exercised and unexercised
-   instructions and actors.
+   instructions and actors. When the Engine Output lists transactions the
+   program refused, say for each row whether it is the program working as
+   designed (a persona withdrawing before it deposited, refused with
+   `AccountNotInitialized`) or a defect. Read the program's check that raised
+   the error before deciding. A refusal you cannot explain is a Gap. One that
+   blocks an action a user is entitled to needs an invariant that fires on it
+   (the action's outcome recorded as a metric), so the rerun reports it as a
+   Breach.
 3. `## Gaps` — each Gap with its reason and unblock.
 4. `## Invariants` — every invariant by its ID, labelled Floor Invariant or
    agent-authored, with its Firing Check result and outcome.
