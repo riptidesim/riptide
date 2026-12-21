@@ -119,8 +119,12 @@ export async function generateSim(
   const manifestPath = path.join(outDir, "Cargo.toml");
   const bootstrapManifestPath = path.join(outDir, "Riptide.toml");
   const forceUserOwned = options.forceGenerated === true;
+  // Relative to the sim crate, so a committed .riptide/ builds on any checkout.
   const programSoPath = resolved.adapter.program_so
-    ? resolveRuntimePath(resolved.adapter.program_so, resolved.path)
+    ? path
+        .relative(outDir, resolveRuntimePath(resolved.adapter.program_so, resolved.path))
+        .split(path.sep)
+        .join("/")
     : undefined;
   // The genesis summary is the only operator-visible string this module emits.
   // It lives here rather than in the command wrapper so every caller of

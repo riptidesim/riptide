@@ -72,7 +72,8 @@ test("sim generate writes a guided Rust crate from the AMM IDL", async () => {
   assert.match(mainRs, /#\[riptide_sim\]/);
   assert.match(mainRs, /mod types_ext;/);
   assert.match(mainRs, /apply_manifest_if_exists\("Riptide\.toml"\)/);
-  assert.match(mainRs, /load_program_from_so/);
+  assert.match(mainRs, /load_program_from_so\(concat!\(env!\("CARGO_MANIFEST_DIR"\), "\/\.\.\/[^"]+\.so"\)\)/);
+  assert.doesNotMatch(mainRs, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "no absolute path into this checkout");
   assert.match(typesRs, /pub struct AddLiquidityInstructionData/);
   assert.match(typesRs, /pub fn add_liquidity\(program_id: Pubkey\) -> AddLiquidityBuilder/);
   assert.match(typesRs, /remaining_accounts/);
@@ -189,10 +190,8 @@ test("sim generate resolves repo-root-relative runtime paths for .riptide adapte
 
   assert.equal(result.idlPath, path.join(root, "target", "idl", "amm.json"));
   const mainRs = await readFile(path.join(result.dir, "src", "main.rs"), "utf8");
-  assert.match(
-    mainRs,
-    new RegExp(JSON.stringify(path.join(root, "target", "deploy", "amm.so")).replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"))
-  );
+  // .riptide/sim -> the repo root's target/deploy/amm.so, relative to the crate.
+  assert.match(mainRs, /concat!\(env!\("CARGO_MANIFEST_DIR"\), "\/\.\.\/\.\.\/target\/deploy\/amm\.so"\)/);
 });
 
 test("sim refresh preserves user-owned flow files", async () => {

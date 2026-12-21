@@ -123,14 +123,20 @@ export function renderServicesMod(): string {
 `;
 }
 
+/**
+ * Loads the program binary from `programSoPath`, relative to the sim crate:
+ * anchored at the crate's directory when it is built, so the path holds on
+ * whichever machine builds a committed .riptide/.
+ */
 function renderProgramLoad(programSoPath: string | undefined, fixedAddress: boolean): string {
   if (!programSoPath) return "";
+  const so = `concat!(env!("CARGO_MANIFEST_DIR"), ${JSON.stringify(`/${programSoPath}`)})`;
   if (fixedAddress) {
     return `        let program_id = Pubkey::from_str(PROGRAM_ID).expect("generated PROGRAM_ID is valid");
-        self.world.add_program_from_so(program_id, ${JSON.stringify(programSoPath)})?;
+        self.world.add_program_from_so(program_id, ${so})?;
 `;
   }
-  return `        self.world.load_program_from_so(${JSON.stringify(programSoPath)})?;
+  return `        self.world.load_program_from_so(${so})?;
 `;
 }
 
