@@ -680,6 +680,9 @@ impl World {
         Ok(pubkey)
     }
 
+    /// Creates or overwrites an SPL Token account of `mint` holding `amount`, and
+    /// moves the mint's supply by the change in this account's balance, so the
+    /// tokens it holds are tokens the mint issued. Create the mint first.
     pub fn spl_token_account(
         &mut self,
         pubkey: Pubkey,
@@ -687,6 +690,34 @@ impl World {
         authority: Pubkey,
         amount: u64,
     ) -> Result<Pubkey> {
+        let previous = self
+            .get_account(&pubkey)
+            .filter(|account| {
+                account.owner == token_program_id()
+                    && account.data.len() >= 72
+                    && account.data[0..32] == mint.to_bytes()
+            })
+            .map(|account| u64::from_le_bytes(account.data[64..72].try_into().expect("8 bytes")))
+            .unwrap_or(0);
+        let mut mint_account = self
+            .get_account(&mint)
+            .filter(|account| account.owner == token_program_id() && account.data.len() >= 82)
+            .ok_or_else(|| {
+                anyhow!(
+                    "mint {mint} is not an SPL Token mint: create it with `spl_mint` before funding a token account of it"
+                )
+            })?;
+        let supply = u64::from_le_bytes(mint_account.data[36..44].try_into().expect("8 bytes"));
+        let supply = supply
+            .checked_sub(previous)
+            .and_then(|rest| rest.checked_add(amount))
+            .ok_or_else(|| {
+                anyhow!(
+                    "funding token account {pubkey} with {amount} overflows mint {mint}'s supply"
+                )
+            })?;
+        mint_account.data[36..44].copy_from_slice(&supply.to_le_bytes());
+        self.set_account(mint, mint_account)?;
         self.set_account(
             pubkey,
             Account {
@@ -884,6 +915,42 @@ impl Default for World {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn funding_a_token_account_issues_its_tokens_from_the_mint() {
+        let mut world = World::default();
+        let authority = Pubkey::new_unique();
+        let mint = world
+            .spl_mint(Pubkey::new_unique(), authority, 500, 6)
+            .unwrap();
+        let supply = |world: &World| {
+            u64::from_le_bytes(
+                world.get_account(&mint).unwrap().data[36..44]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+
+        let ata = world
+            .spl_associated_token_account(Pubkey::new_unique(), mint, 1_000)
+            .unwrap();
+        assert_eq!(supply(&world), 1_500);
+
+        world.spl_token_account(ata, mint, authority, 400).unwrap();
+        assert_eq!(
+            supply(&world),
+            900,
+            "overwriting moves supply by the change"
+        );
+
+        let error = world
+            .spl_associated_token_account(Pubkey::new_unique(), Pubkey::new_unique(), 1)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("create it with `spl_mint`"),
+            "{error}"
+        );
+    }
+
     use super::*;
     use borsh::{BorshDeserialize, BorshSerialize};
     use solana_system_interface::instruction::transfer;
