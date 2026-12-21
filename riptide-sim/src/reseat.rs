@@ -43,6 +43,9 @@ pub fn eval_expr(source: &str, context: &Context) -> Result<Value> {
 pub struct AccountGone {
     pub instruction: String,
     pub account: Pubkey,
+    /// The instruction slot `account` was bound to: the one that is gone.
+    pub source: String,
+    /// The slot that could not be derived without it.
     pub slot: String,
 }
 
@@ -50,8 +53,8 @@ impl std::fmt::Display for AccountGone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "resolve {}: account {} must exist before `{}` can be derived from it",
-            self.instruction, self.account, self.slot
+            "resolve {}: `{}` ({}) must exist before `{}` can be derived from it",
+            self.instruction, self.source, self.account, self.slot
         )
     }
 }
@@ -370,6 +373,12 @@ pub fn step_personas(
                     Some(gone) => {
                         world.count_metric(PERSONA_ACTIONS_SKIPPED);
                         world.record_skip(&gone.instruction);
+                        world.record_skip_reason(crate::world::SkipReason {
+                            instruction: gone.instruction.clone(),
+                            persona: agent.policy.persona_id.clone(),
+                            missing: gone.source.clone(),
+                            needed_for: gone.slot.clone(),
+                        });
                     }
                     None => return Err(err),
                 },
@@ -662,6 +671,7 @@ mod tests {
                 Err(AccountGone {
                     instruction: "take_offer".into(),
                     account: Pubkey::new_unique(),
+                    source: "offer".into(),
                     slot: "maker".into(),
                 }
                 .into())
@@ -701,6 +711,18 @@ mod tests {
             world.iteration_skips().get("take_offer"),
             Some(&1),
             "the skip names the instruction it would have sent"
+        );
+        let persona = policy("take_offer").persona_id;
+        assert_eq!(
+            serde_json::to_value(world.iteration_skip_reasons()).unwrap(),
+            serde_json::json!([{
+                "instruction": "take_offer",
+                "persona": persona,
+                "missing": "offer",
+                "needed_for": "maker",
+                "count": 1
+            }]),
+            "and says who skipped it, which account was gone and what it was needed for"
         );
 
         let (result, _, _) = step(false);

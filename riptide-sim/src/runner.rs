@@ -548,6 +548,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let invariant_steps = world.iteration_invariant_steps().to_vec();
         let step_checked_invariants = world.iteration_step_checked().to_vec();
         let skipped = world.iteration_skips().clone();
+        let skip_reasons = world.iteration_skip_reasons();
         let programs = world.loaded_programs().clone();
         let snapshots = world.loaded_snapshots().clone();
         let tx_log = world.tx_log().to_vec();
@@ -587,6 +588,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 invariant_steps,
                 step_checked_invariants,
                 skipped,
+                skip_reasons,
             },
         }
     }
@@ -998,6 +1000,10 @@ struct GuidedSimIterationArtifact {
     /// they read was gone. An instruction only ever skipped was never tested.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     skipped: BTreeMap<String, u64>,
+    /// Why each was skipped: the persona, the account that was gone and the
+    /// slot that could not be derived without it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skip_reasons: Vec<crate::world::SkipCount>,
 }
 
 #[derive(Debug, Clone, Serialize)]

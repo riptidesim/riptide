@@ -229,7 +229,7 @@ test("generated types: each resolvable instruction gets a Free struct and a reso
   const rust = renderTypes(IDL);
   assert.match(rust, /pub struct SwapFree \{\n    pub pool: Pubkey,\n    pub trader: Pubkey,\n    pub payer: Pubkey,\n\}/);
   assert.match(rust, /pub fn resolve\(self, world: &World, free: SwapFree\) -> Result<Self>/);
-  assert.match(rust, /let mint_b = read_pubkey\(world, &pool, 72, "swap", "mint_b"\)\?;/);
+  assert.match(rust, /let mint_b = read_pubkey\(world, &pool, 72, "swap", "pool", "mint_b"\)\?;/);
   assert.match(rust, /Pubkey::find_program_address\(&\[&self\.data\.id\.to_bytes\(\)\], &program_id\)/);
   assert.doesNotMatch(rust, /pub struct GroupedFree/);
 });
@@ -238,7 +238,7 @@ test("generated resolve reports a gone account as AccountGone, which a persona s
   const rust = renderTypes(IDL);
   assert.match(
     rust,
-    /\.ok_or_else\(\|\| riptide_sim::AccountGone \{\n\s+instruction: instruction\.to_string\(\),\n\s+account: \*account,\n\s+slot: slot\.to_string\(\),\n\s+\}\)\?/
+    /\.ok_or_else\(\|\| riptide_sim::AccountGone \{\n\s+instruction: instruction\.to_string\(\),\n\s+account: \*account,\n\s+source: source\.to_string\(\),\n\s+slot: slot\.to_string\(\),\n\s+\}\)\?/
   );
 });
 

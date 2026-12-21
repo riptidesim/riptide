@@ -712,7 +712,7 @@ test("an instruction the run tried but skipped every time, its account gone, mus
   assert.match(unnamedMessage, /leaves `repay` out of coverage\.instructions, but the run skipped 12 attempts at it/);
 
   const engine = await readFile(assessmentFile(await renderedWorkspace(undefined, { iterations: skipping({ repay: 3, borrow: 1 }) }), "assessment.md"), "utf8");
-  assert.match(engine, /\| Instruction \| Skipped \| Refused \| Ever succeeded \|\n\| --- \| --- \| --- \| --- \|\n\| `repay` \| 12 \| 0 \| \*\*never\*\* \|\n\| `borrow` \| 4 \| 0 \| yes \|\n/);
+  assert.match(engine, /\| Instruction \| Skipped \| Why \| Refused \| Ever succeeded \|\n\| --- \| --- \| --- \| --- \| --- \|\n\| `repay` \| 12 \| — \| 0 \| \*\*never\*\* \|\n\| `borrow` \| 4 \| — \| 0 \| yes \|\n/);
 
   // `repay` also reached the program once per iteration and was refused: counted, still never succeeded.
   const refusedToo = skipping({ repay: 3 }).map((iteration) => ({
@@ -723,7 +723,7 @@ test("an instruction the run tried but skipped every time, its account gone, mus
     ]
   }));
   const refusedReport = await readFile(assessmentFile(await renderedWorkspace(undefined, { iterations: refusedToo }), "assessment.md"), "utf8");
-  assert.match(refusedReport, /\| `repay` \| 12 \| 4 \| \*\*never\*\* \|\n/);
+  assert.match(refusedReport, /\| `repay` \| 12 \| — \| 4 \| \*\*never\*\* \|\n/);
 });
 
 test("the Engine Output lists the transactions the program refused that the sim did not expect", async () => {

@@ -16,6 +16,7 @@ import type {
   CampaignParameterSummary,
   GuidedSimRefusal,
   GuidedSimSkip,
+  GuidedSimSkipReason,
   GuidedSimStepCheck,
   GuidedSimStoppedRun
 } from "../campaign/aggregation.js";
@@ -227,6 +228,8 @@ interface GuidedSimIteration {
   step_checked_invariants?: string[];
   /** Persona actions skipped before sending, by instruction: an account they read was gone. */
   skipped?: Record<string, number>;
+  /** Why each was skipped. Absent in runs from before the runtime recorded it. */
+  skip_reasons?: Array<{ instruction: string; persona: string; missing: string; needed_for: string; count: number }>;
   tx_outcomes?: GuidedSimTxOutcome[];
 }
 
@@ -591,13 +594,31 @@ export function exercisedActors(runDoc: GuidedSimRunDocument): string[] | undefi
  */
 export function skippedActions(runDoc: GuidedSimRunDocument): GuidedSimSkip[] {
   const counts = new Map<string, number>();
+  const reasons = new Map<string, Map<string, GuidedSimSkipReason>>();
   for (const iteration of runDoc.iterations) {
     for (const [instruction, count] of Object.entries(iteration.skipped ?? {})) {
       counts.set(instruction, (counts.get(instruction) ?? 0) + count);
     }
+    for (const entry of iteration.skip_reasons ?? []) {
+      const byKey = reasons.get(entry.instruction) ?? new Map<string, GuidedSimSkipReason>();
+      const key = JSON.stringify([entry.persona, entry.missing, entry.needed_for]);
+      const reason = byKey.get(key) ?? { persona: entry.persona, missing: entry.missing, needed_for: entry.needed_for, count: 0 };
+      reason.count += entry.count;
+      byKey.set(key, reason);
+      reasons.set(entry.instruction, byKey);
+    }
   }
   return [...counts]
-    .map(([instruction, count]) => ({ instruction, count }))
+    .map(([instruction, count]) => {
+      const why = [...(reasons.get(instruction)?.values() ?? [])].sort(
+        (a, b) =>
+          b.count - a.count ||
+          compareCodePoints(a.persona, b.persona) ||
+          compareCodePoints(a.missing, b.missing) ||
+          compareCodePoints(a.needed_for, b.needed_for)
+      );
+      return { instruction, count, ...(why.length ? { reasons: why } : {}) };
+    })
     .sort((a, b) => b.count - a.count || compareCodePoints(a.instruction, b.instruction));
 }
 

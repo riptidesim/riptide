@@ -36,8 +36,8 @@ pub use runner::{run, FlowSpec, IntoSimResult, RiptideSimulation, RunnerConfig, 
 pub use services::Service;
 pub use spl::{spl_mint_data, spl_token_2022_mint_data, spl_token_account_data};
 pub use world::{
-    InvariantStep, LoadedProgram, LoadedSnapshot, StepOutcome, TxOutcome, World,
-    WorldTransactionBuilder,
+    InvariantStep, LoadedProgram, LoadedSnapshot, SkipCount, SkipReason, StepOutcome, TxOutcome,
+    World, WorldTransactionBuilder,
 };
 
 pub use anyhow;

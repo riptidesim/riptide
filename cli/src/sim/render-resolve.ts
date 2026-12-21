@@ -13,6 +13,7 @@ fn read_bytes(
     offset: usize,
     len: usize,
     instruction: &str,
+    source: &str,
     slot: &str,
 ) -> Result<Vec<u8>> {
     let data = world
@@ -20,6 +21,7 @@ fn read_bytes(
         .ok_or_else(|| riptide_sim::AccountGone {
             instruction: instruction.to_string(),
             account: *account,
+            source: source.to_string(),
             slot: slot.to_string(),
         })?
         .data;
@@ -28,8 +30,8 @@ fn read_bytes(
         .ok_or_else(|| anyhow!("resolve {instruction}: account {account} is too short to read \`{slot}\` at offset {offset}"))
 }
 
-fn read_pubkey(world: &World, account: &Pubkey, offset: usize, instruction: &str, slot: &str) -> Result<Pubkey> {
-    let bytes: [u8; 32] = read_bytes(world, account, offset, 32, instruction, slot)?
+fn read_pubkey(world: &World, account: &Pubkey, offset: usize, instruction: &str, source: &str, slot: &str) -> Result<Pubkey> {
+    let bytes: [u8; 32] = read_bytes(world, account, offset, 32, instruction, source, slot)?
         .try_into()
         .expect("read_bytes returns the requested length");
     Ok(Pubkey::new_from_array(bytes))
@@ -64,12 +66,12 @@ export function renderResolve(
         case "address":
           return `        let ${target}: Pubkey = "${step.address}".parse().expect("IDL address is valid");`;
         case "relation":
-          return `        let ${target} = read_pubkey(world, &${local(step.from)}, ${step.offset}, "${ix.name}", "${step.account}")?;`;
+          return `        let ${target} = read_pubkey(world, &${local(step.from)}, ${step.offset}, "${ix.name}", "${step.from}", "${step.account}")?;`;
         case "pda": {
           const fieldReads = step.seeds
             .map((seed, index) =>
               seed.kind === "field"
-                ? `        let ${target}_seed_${index} = read_bytes(world, &${local(seed.account)}, ${seed.offset}, ${seed.length}, "${ix.name}", "${step.account}")?;\n`
+                ? `        let ${target}_seed_${index} = read_bytes(world, &${local(seed.account)}, ${seed.offset}, ${seed.length}, "${ix.name}", "${seed.account}", "${step.account}")?;\n`
                 : ""
             )
             .join("");

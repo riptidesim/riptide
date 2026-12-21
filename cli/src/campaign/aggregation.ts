@@ -7,6 +7,18 @@ import type { JsonScalar, RetentionLabel } from "./schema.js";
 export interface GuidedSimSkip {
   instruction: string;
   count: number;
+  /** Why, when the runtime recorded it: who skipped, which account was gone, and what it was needed for. */
+  reasons?: GuidedSimSkipReason[];
+}
+
+/** One reason persona actions of an instruction were skipped, summed over the sweep. */
+export interface GuidedSimSkipReason {
+  persona: string;
+  /** The instruction slot whose account was gone. */
+  missing: string;
+  /** The slot that could not be derived without it. */
+  needed_for: string;
+  count: number;
 }
 
 /** A run that broke an invariant and then stopped with an error before its flows finished. */

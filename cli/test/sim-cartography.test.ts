@@ -811,3 +811,45 @@ test("sim cartography: a run that broke an invariant and then errored is a failu
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("sim cartography: skipped actions say who skipped them, which account was gone and what it was needed for", async () => {
+  const doc = syntheticSweepDoc();
+  for (const iteration of doc.iterations.slice(0, 2)) {
+    iteration.skipped = { take_offer: 3 };
+    iteration.skip_reasons = [
+      { instruction: "take_offer", persona: "taker", missing: "offer", needed_for: "maker", count: 2 },
+      { instruction: "take_offer", persona: "whale", missing: "offer", needed_for: "maker", count: 1 }
+    ];
+  }
+  const artifacts = buildCartographyArtifacts({
+    runDoc: doc,
+    sweep: SWEEP,
+    cartography: CARTO,
+    positiveControl: { parameter: "rate_shock_bps", value: 0 },
+    lifecycle: { required_flows: ["open_swap", "settle_period", "liquidate_position"] }
+  });
+  assert.deepEqual(artifacts.campaignSummary.guided_sim_skips, [
+    {
+      instruction: "take_offer",
+      count: 6,
+      reasons: [
+        { persona: "taker", missing: "offer", needed_for: "maker", count: 4 },
+        { persona: "whale", missing: "offer", needed_for: "maker", count: 2 }
+      ]
+    }
+  ]);
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-skips-"));
+  try {
+    await emitCartographyRoot(artifacts, root);
+    let stdout = "";
+    const exitCode = await runAssess(root, {}, { stdoutWrite: (chunk) => (stdout += chunk), stderrWrite: () => {}, color: false });
+    assert.equal(exitCode, 0, stdout);
+    const markdown = await readFile(path.join(root, "assessment.md"), "utf8");
+    assert.match(
+      markdown,
+      /\| `take_offer` \| 6 \| `offer` gone, needed for `maker` \(`taker`, 4\); `offer` gone, needed for `maker` \(`whale`, 2\) \| 0 \| — \|/
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

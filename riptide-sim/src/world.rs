@@ -93,6 +93,7 @@ pub struct World {
     /// Per-iteration persona actions skipped before sending, by the
     /// instruction they would have sent: an account they read was gone.
     iteration_skips: BTreeMap<String, u64>,
+    iteration_skip_reasons: BTreeMap<SkipReason, u64>,
     /// Every program loaded from a `.so`, by program id: what the run executed.
     loaded_programs: BTreeMap<String, LoadedProgram>,
     /// Every account snapshot file read or fetched, by path: the state it started from.
@@ -107,6 +108,24 @@ pub enum StepOutcome {
     Breached,
     /// Not judged: an input was missing or a value it reads was undefined.
     Unavailable,
+}
+
+/// Why a persona action was skipped before sending: the account bound to
+/// `missing` was gone, so `needed_for` could not be derived from it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct SkipReason {
+    pub instruction: String,
+    pub persona: String,
+    pub missing: String,
+    pub needed_for: String,
+}
+
+/// A [`SkipReason`] and how many times this iteration it happened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkipCount {
+    #[serde(flatten)]
+    pub reason: SkipReason,
+    pub count: u64,
 }
 
 /// A change in an invariant's outcome, at the flow step where it was seen:
@@ -188,6 +207,7 @@ impl World {
             step_check_after: None,
             iteration_step_checked: Vec::new(),
             iteration_skips: BTreeMap::new(),
+            iteration_skip_reasons: BTreeMap::new(),
             loaded_programs: BTreeMap::new(),
             loaded_snapshots: BTreeMap::new(),
         }
@@ -289,6 +309,21 @@ impl World {
             .iteration_skips
             .entry(instruction.to_owned())
             .or_insert(0) += 1;
+    }
+
+    pub fn record_skip_reason(&mut self, reason: SkipReason) {
+        *self.iteration_skip_reasons.entry(reason).or_insert(0) += 1;
+    }
+
+    /// Each distinct skip reason this iteration, with its count, in a stable order.
+    pub fn iteration_skip_reasons(&self) -> Vec<SkipCount> {
+        self.iteration_skip_reasons
+            .iter()
+            .map(|(reason, count)| SkipCount {
+                reason: reason.clone(),
+                count: *count,
+            })
+            .collect()
     }
 
     pub fn iteration_skips(&self) -> &BTreeMap<String, u64> {
