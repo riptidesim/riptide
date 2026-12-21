@@ -386,26 +386,9 @@ test("sim cartography: the surface records a declared axis control, and only whe
   assert.equal(surface.axes[0]!.control, "adversary");
 });
 
-/** A full fee x donation sweep, one seed per cell, failing where `fails` says. */
+/** A full fee x donation sweep, two seeds per cell (the surface's minimum), failing where `fails` says. */
 function feeDonationDoc(fees: number[], donations: number[], fails: (fee: number, donation: number) => boolean): GuidedSimRunDocument {
-  const iterations = [];
-  let idx = 0;
-  for (const fee of fees) {
-    for (const donation of donations) {
-      iterations.push({
-        iteration: idx,
-        seed: idx.toString(16).padStart(64, "0"),
-        status: "passed",
-        panic: false,
-        parameters: { fee_bps: fee, donation },
-        metrics: { bad_debt: fails(fee, donation) ? 1 : 0 },
-        tx_outcomes: [{ label: "deposit", ok: true }],
-        ...(fails(fee, donation) ? { invariant_fires: ["solvency"] } : {})
-      });
-      idx += 1;
-    }
-  }
-  return { status: "passed", base_seed: "52".repeat(32), retained_failing_seed: null, iterations };
+  return gridDoc({ fee_bps: fees, donation: donations }, (point) => fails(point.fee_bps!, point.donation!));
 }
 
 async function assessedMarkdown(doc: GuidedSimRunDocument, sweep: Parameters<typeof buildCartographyArtifacts>[0]["sweep"]) {
@@ -454,7 +437,11 @@ test("sim cartography: only protocol-controlled bounds are recommended; market a
   assert.doesNotMatch(market, /recommended parameter region/);
 });
 
-async function verdictOf(doc: GuidedSimRunDocument, sweep: Parameters<typeof buildCartographyArtifacts>[0]["sweep"]) {
+async function verdictOf(
+  doc: GuidedSimRunDocument,
+  sweep: Parameters<typeof buildCartographyArtifacts>[0]["sweep"],
+  positiveControl = { parameter: "donation", value: 0 }
+) {
   const root = await mkdtemp(path.join(os.tmpdir(), "carto-verdict-"));
   try {
     await emitCartographyRoot(
@@ -462,7 +449,7 @@ async function verdictOf(doc: GuidedSimRunDocument, sweep: Parameters<typeof bui
         runDoc: doc,
         sweep,
         cartography: CARTO,
-        positiveControl: { parameter: "donation", value: 0 },
+        positiveControl,
         lifecycle: { required_flows: ["deposit"] }
       }),
       root
@@ -473,13 +460,97 @@ async function verdictOf(doc: GuidedSimRunDocument, sweep: Parameters<typeof bui
     };
     const exitCode = await runAssess(root, {}, { stdoutWrite: capture, stderrWrite: capture, color: false });
     assert.equal(exitCode, 0, output);
-    return (JSON.parse(await readFile(path.join(root, "assessment.json"), "utf8")) as {
+    const model = JSON.parse(await readFile(path.join(root, "assessment.json"), "utf8")) as {
       verdict: { value: string; rationale: string };
-    }).verdict;
+    };
+    // The recommendation is narrative: rendered into the report, not stored in the model.
+    return { ...model.verdict, report: await readFile(path.join(root, "assessment.md"), "utf8") };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 }
+
+/** Every combination of `axes`, `seeds` runs each, failing where `fails` says and leaving out what `runs` drops. */
+function gridDoc(
+  axes: Record<string, number[]>,
+  fails: (point: Record<string, number>) => boolean,
+  runs: (point: Record<string, number>) => number = () => 2
+): GuidedSimRunDocument {
+  const names = Object.keys(axes);
+  let points: Record<string, number>[] = [{}];
+  for (const name of names) points = points.flatMap((point) => axes[name]!.map((value) => ({ ...point, [name]: value })));
+  const iterations = [];
+  let idx = 0;
+  for (const point of points) {
+    for (let seed = 0; seed < runs(point); seed += 1) {
+      iterations.push({
+        iteration: idx,
+        seed: idx.toString(16).padStart(64, "0"),
+        status: "passed",
+        panic: false,
+        parameters: point,
+        metrics: { bad_debt: fails(point) ? 1 : 0 },
+        tx_outcomes: [{ label: "deposit", ok: true }],
+        ...(fails(point) ? { invariant_fires: ["solvency"] } : {})
+      });
+      idx += 1;
+    }
+  }
+  return { status: "passed", base_seed: "52".repeat(32), retained_failing_seed: null, iterations };
+}
+
+test("sim cartography: needs_fix only when every protocol setting is shown broken and the adversary shown to cause it", async () => {
+  const fee = { name: "fee_bps", values: [1, 5], control: "protocol" as const };
+  const donation = { name: "donation", values: [0, 10], control: "adversary" as const };
+  const sweep = { name: "fee_bps", values: fee.values, seedsPerValue: 2, axes: [fee, donation] };
+  const breaksAtFeeOne = (point: Record<string, number>) => point.fee_bps === 1 && point.donation === 10;
+
+  // Every cell ran twice and fee=5 held everywhere: tune, and the advice agrees with the verdict.
+  const full = await verdictOf(gridDoc({ fee_bps: fee.values, donation: donation.values }, breaksAtFeeOne), sweep);
+  assert.equal(full.value, "needs_campaign_tuning", full.rationale);
+  assert.match(full.report, /`fee_bps=5` held at every/);
+  assert.doesNotMatch(full.report, /change the program so the invariant holds across the swept region, then rerun/);
+
+  // fee=5 never ran at donation=10: no setting is shown to hold, but none is shown broken either.
+  const missing = await verdictOf(
+    gridDoc({ fee_bps: fee.values, donation: donation.values }, breaksAtFeeOne, (point) =>
+      point.fee_bps === 5 && point.donation === 10 ? 0 : 2
+    ),
+    sweep
+  );
+  assert.equal(missing.value, "needs_campaign_tuning", missing.rationale);
+  assert.match(missing.rationale, /no protocol setting was shown to hold: `fee_bps=5` ran too few times or left cells empty/);
+
+  // fee=5 ran once per cell where two were declared: too few to recommend it.
+  const sparse = await verdictOf(
+    gridDoc({ fee_bps: fee.values, donation: donation.values }, breaksAtFeeOne, (point) => (point.fee_bps === 5 ? 1 : 2)),
+    sweep
+  );
+  assert.equal(sparse.value, "needs_campaign_tuning", sparse.rationale);
+  assert.match(sparse.rationale, /`fee_bps=5` ran too few times/);
+
+  // A market shock breaks every cell it touches, whatever the donation: not the adversary's doing.
+  const shock = { name: "shock", values: [0, 1], control: "market" as const };
+  const marketOnly = await verdictOf(
+    gridDoc({ fee_bps: fee.values, donation: donation.values, shock: shock.values }, (point) => point.shock === 1),
+    { ...sweep, axes: [fee, donation, shock] },
+    { parameter: "shock", value: 0 }
+  );
+  assert.notEqual(marketOnly.value, "needs_fix", marketOnly.rationale);
+  assert.doesNotMatch(marketOnly.rationale, /adversary-controlled `donation` reaches/);
+
+  // The adversary breaks both fees, at the calm market only: needs_fix, naming where.
+  const shown = await verdictOf(
+    gridDoc(
+      { fee_bps: fee.values, donation: donation.values, shock: shock.values },
+      (point) => point.donation === 10 && point.shock === 0
+    ),
+    { ...sweep, axes: [fee, donation, shock] },
+    { parameter: "shock", value: 1 }
+  );
+  assert.equal(shown.value, "needs_fix", shown.rationale);
+  assert.match(shown.rationale, /`donation` reaches 10 \(at `shock=0`\)/);
+});
 
 test("sim cartography: a protocol setting that holds at every adversary value is tuning, not needs_fix", async () => {
   const fees = [1, 5];
@@ -487,7 +558,7 @@ test("sim cartography: a protocol setting that holds at every adversary value is
   const sweep = {
     name: "fee_bps",
     values: fees,
-    seedsPerValue: 1,
+    seedsPerValue: 2,
     axes: [
       { name: "fee_bps", values: fees, control: "protocol" as const },
       { name: "donation", values: donations, control: "adversary" as const }
@@ -497,6 +568,9 @@ test("sim cartography: a protocol setting that holds at every adversary value is
   // Only fee=1 breaks, at donations 100 and 10: fee=5 holds against every donation.
   const tunable = await verdictOf(feeDonationDoc(fees, donations, (fee, donation) => fee === 1 && donation >= 10), sweep);
   assert.equal(tunable.value, "needs_campaign_tuning", tunable.rationale);
+  assert.match(tunable.rationale, /protocol setting `fee_bps=5` held at every market and adversary value swept/);
+  assert.match(tunable.report, /`fee_bps=5` held at every (market and adversary value swept, so|value the adversary was swept at:) keep the protocol there/);
+  assert.doesNotMatch(tunable.report, /not a setting the protocol can hold/);
 
   // A fee axis that declares no control is still the protocol's to set.
   const undeclared = {

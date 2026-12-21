@@ -20,6 +20,11 @@ import type {
 import type { JsonScalar } from "../campaign/schema.js";
 import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
 import { effectiveControl, RISK_SURFACE_HASH_PREFIX } from "../campaign/surface.js";
+import {
+  analyzeProtocolSettings,
+  type ProtocolSettingsAnalysis,
+  type ProtocolSettingStatus
+} from "./protocol-settings.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 import { compareCodePoints } from "../compare.js";
 
@@ -2325,15 +2330,29 @@ function resolveVerdict(
   }
   if (summary.totals.invariant_failed_runs > 0) {
     const rate = formatRate(summary.totals.invariant_failure_rate);
-    const reach = protocolSettingSurvivesAdversary(surface) ? null : adversaryReach(surface);
-    if (reach) {
+    const analysis = analyzeProtocolSettings(surface);
+    if (analysis.needsFix && analysis.reach) {
+      const { axis, value, market } = analysis.reach;
       return {
         value: "needs_fix",
         source: "derived",
         rationale:
           `An invariant fired in ${rate} of completed runs, past the ${formatRate(surface.safe_region.threshold)} ` +
-          `threshold once the adversary-controlled \`${reach.axis}\` reaches ${reach.value}; the adversary ` +
-          "chooses that value, so no protocol setting keeps the protocol out of the region. Fix the program before sending."
+          `threshold once the adversary-controlled \`${axis}\` reaches ${value}` +
+          (market.length > 0 ? ` (at ${market.map((coord) => `\`${coord}\``).join(", ")})` : "") +
+          "; the adversary chooses that value, and " +
+          (analysis.settings.length === 0
+            ? "the sweep varied no protocol setting, so no protocol setting is shown to keep the protocol out of the region. "
+            : "every protocol setting swept failed somewhere, so no protocol setting keeps the protocol out of the region. ") +
+          "Fix the program before sending."
+      };
+    }
+    const settingsNote = protocolSettingsNote(surface, analysis);
+    if (settingsNote) {
+      return {
+        value: "needs_campaign_tuning",
+        source: "derived",
+        rationale: `An invariant fired in ${rate} of completed runs; ${settingsNote}`
       };
     }
     if (surface.safe_region.status === "none") {
@@ -2362,59 +2381,30 @@ function resolveVerdict(
 }
 
 /**
- * The lowest value of an adversary-controlled axis at which some cell's
- * invariant-failure rate exceeds the safe-region threshold, or null when no
- * adversary axis reaches one. Axes are checked in surface order.
+ * Where the sweep also varied what the operator does not set (market or
+ * adversary axes), what it showed about the protocol's own settings: those
+ * that held everywhere to tune into, or those that ran too few times to say.
+ * Null when there is nothing beyond the protocol's axes, or no protocol axis.
  */
-function adversaryReach(surface: RiskSurfaceDocument): { axis: string; value: string } | null {
-  const threshold = surface.safe_region.threshold;
-  for (const axis of surface.axes) {
-    if (axis.control !== "adversary") continue;
-    const failing = surface.cells
-      .filter((cell) => cell.run_count > 0 && cell.invariant_failure_rate > threshold)
-      .map((cell) => cell.coords.find((coord) => coord.axis === axis.name)?.bin_index)
-      .filter((index): index is number => index !== undefined);
-    if (failing.length === 0) continue;
-    // Bins keep the sweep's declared order, so the lowest is by value, not index.
-    const bin = failing
-      .map((index) => axis.bins[index])
-      .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== undefined)
-      .sort((a, b) => binMagnitude(a) - binMagnitude(b))[0];
-    if (bin) return { axis: axis.name, value: bin.label };
+function protocolSettingsNote(surface: RiskSurfaceDocument, analysis: ProtocolSettingsAnalysis): string | null {
+  if (analysis.settings.length === 0) return null;
+  if (!surface.axes.some((axis) => effectiveControl(axis) !== "protocol")) return null;
+  const names = (status: ProtocolSettingStatus) =>
+    analysis.settings
+      .filter((setting) => setting.status === status)
+      .map((setting) => `\`${setting.coords.join(", ")}\``);
+  const safe = names("safe");
+  if (safe.length > 0) {
+    return (
+      `protocol setting${safe.length === 1 ? "" : "s"} ${safe.join("; ")} held at every market and adversary value ` +
+      "swept, so tune into one before sending."
+    );
   }
-  return null;
-}
-
-/**
- * Whether some setting of the protocol-controlled axes stays under the
- * safe-region threshold at every adversary and market value it was swept at:
- * then the operator can tune into it, and an adversary reaching a failure
- * elsewhere is not proof that no protocol setting holds. A setting counts only
- * when every one of its cells ran. Without protocol-controlled axes there is
- * no setting to choose, so this is false.
- */
-function protocolSettingSurvivesAdversary(surface: RiskSurfaceDocument): boolean {
-  const protocolAxes = surface.axes.filter((axis) => effectiveControl(axis) === "protocol").map((axis) => axis.name);
-  if (protocolAxes.length === 0) return false;
-  const threshold = surface.safe_region.threshold;
-  const settings = new Map<string, { ran: boolean; held: boolean }>();
-  for (const cell of surface.cells) {
-    const key = protocolAxes
-      .map((axis) => String(cell.coords.find((coord) => coord.axis === axis)?.bin_index))
-      .join("|");
-    const setting = settings.get(key) ?? { ran: true, held: true };
-    if (cell.run_count === 0) setting.ran = false;
-    else if (cell.invariant_failure_rate > threshold) setting.held = false;
-    settings.set(key, setting);
-  }
-  return [...settings.values()].some((setting) => setting.ran && setting.held);
-}
-
-/** A bin's numeric position for ordering: its value, or its lower edge, or its index. */
-function binMagnitude(bin: RiskSurfaceDocument["axes"][number]["bins"][number]): number {
-  if ("value" in bin && typeof bin.value === "number") return bin.value;
-  if ("lower" in bin && typeof bin.lower === "number") return bin.lower;
-  return bin.index;
+  const undertested = names("undertested");
+  return (
+    `no protocol setting was shown to hold: ${undertested.join("; ")} ran too few times or left cells empty, and ` +
+    "the rest failed somewhere. Rerun with more seeds per value before deciding whether the program needs a fix."
+  );
 }
 
 function declaredRationale(verdict: AssessmentVerdict): string {

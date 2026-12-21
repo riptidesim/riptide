@@ -1,4 +1,5 @@
 import { partitionBoundsByControl, type RiskSurfaceAxisBound } from "../campaign/surface.js";
+import { analyzeProtocolSettings } from "./protocol-settings.js";
 
 import {
   ASSESSMENT_NARRATIVE_SCHEMA,
@@ -414,14 +415,40 @@ function buildRecommendation(model: CartographyAssessmentModel): AssessmentRecom
     const adversaryAxis = primaryBound
       ? model.surface.axes.find((axis) => axis.name === primaryBound.axis)?.control === "adversary"
       : false;
-    if (adversaryAxis) {
+    // The same analysis the verdict reads, so the advice matches it.
+    const analysis = analyzeProtocolSettings(model.surface);
+    const safe = analysis.settings
+      .filter((setting) => setting.status === "safe")
+      .map((setting) => `\`${setting.coords.join(", ")}\``);
+    const declaredProtocol = primaryBound
+      ? model.surface.axes.find((axis) => axis.name === primaryBound.axis)?.control === "protocol"
+      : false;
+    if (declaredProtocol) {
       return {
         kind: "bounded",
         primary_axis: primary,
         statement:
-          `${heldClause}. The adversary chooses ${axisText}, so this boundary is the cost of the attack, not a ` +
-          "setting the protocol can hold: change the program so the invariant holds across the swept region, " +
-          "then rerun the same sweep.",
+          `${heldClause}. ${axisText} is a protocol setting: ` +
+          (safe.length > 0
+            ? `${safe.join("; ")} held at every market and adversary value swept, so keep the protocol there.`
+            : "no setting was shown to hold at every value swept; rerun with more seeds per value before choosing one."),
+        threshold,
+        bounds: highlights.safe_region_bounds
+      };
+    }
+    if (adversaryAxis) {
+      const advice = analysis.needsFix
+        ? "setting the protocol can hold: change the program so the invariant holds across the swept region, " +
+          "then rerun the same sweep."
+        : safe.length > 0
+          ? `bound the protocol can keep, but ${safe.join("; ")} held at every value the adversary was swept at: ` +
+            "keep the protocol there, or change the program so every setting holds."
+          : "bound the protocol can keep, and no protocol setting was shown either to hold or to fail everywhere: " +
+            "rerun with more seeds per value before deciding whether the program needs a fix.";
+      return {
+        kind: "bounded",
+        primary_axis: primary,
+        statement: `${heldClause}. The adversary chooses ${axisText}, so this boundary is the cost of the attack, not a ${advice}`,
         threshold,
         bounds: highlights.safe_region_bounds
       };
