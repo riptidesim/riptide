@@ -874,6 +874,24 @@ test("a no_op weight is accepted and reaches the persona: it sets how often the 
   assert.match(executor, /\("no_op"\.to_string\(\), 3f64\)/);
 });
 
+test("the stub flows.rs written before any action was mapped is replaced once actions are mapped", async () => {
+  const { renderFlowsStub } = await import("../src/sim/render-flows.js");
+  const untouched = await mkdtemp(path.join(os.tmpdir(), "riptide-stub-untouched-"));
+  const flows = path.join(untouched, ".riptide", "sim", "src", "flows.rs");
+  await mkdir(path.dirname(flows), { recursive: true });
+  await writeFile(flows, renderFlowsStub());
+  await generateQuiet(untouched, derivableAdapter);
+  assert.match(await readFile(flows, "utf8"), /drive_personas\(sim, observe\)/, "the stub sent nothing; the persona flow replaces it");
+
+  const edited = await mkdtemp(path.join(os.tmpdir(), "riptide-stub-edited-"));
+  const authored = path.join(edited, ".riptide", "sim", "src", "flows.rs");
+  await mkdir(path.dirname(authored), { recursive: true });
+  const mine = renderFlowsStub().replace("Ok(())\n}\n\npub fn guided_flow", "Ok(()) // mine\n}\n\npub fn guided_flow");
+  await writeFile(authored, mine);
+  await generateQuiet(edited, derivableAdapter);
+  assert.equal(await readFile(authored, "utf8"), mine, "an edited flows.rs is the author's");
+});
+
 test("an adapter trigger reaches its persona as an ObservationCompare trigger", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "riptide-trigger-"));
   const fixture = path.join(root, "fixture");

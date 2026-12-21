@@ -19,7 +19,7 @@ import {
 } from "./setup-gaps.js";
 import { renderBootstrapManifest } from "./render-manifest.js";
 import { renderInvariants, renderSemantics, renderViolations, uncheckedInvariants } from "./render-invariants.js";
-import { renderExecutor, renderFlows } from "./render-flows.js";
+import { renderExecutor, renderFlows, renderFlowsStub } from "./render-flows.js";
 import {
   renderMain,
   renderOracleService,
@@ -167,8 +167,12 @@ export async function generateSim(
     );
     const genesis = planGenesis(resolved.adapter, idl, await readAnchorProgramFacts(idlPath));
     const flowsPath = path.join(srcDir, "flows.rs");
-    const flowsAuthored = existsSync(flowsPath) && !forceUserOwned;
-    await writeIfFirst(flowsPath, renderFlows(resolved.adapter, idl, genesis), forceUserOwned);
+    // The stub written while the adapter mapped no action is not the author's:
+    // keeping it once actions are mapped would run a sim that sends nothing.
+    const untouchedStub =
+      existsSync(flowsPath) && (await readFile(flowsPath, "utf8")) === renderFlowsStub();
+    const flowsAuthored = existsSync(flowsPath) && !forceUserOwned && !untouchedStub;
+    await writeIfFirst(flowsPath, renderFlows(resolved.adapter, idl, genesis), forceUserOwned || untouchedStub);
     const authoredFlows = flowsAuthored ? await readFile(flowsPath, "utf8") : "";
     if (authoredFlows.includes("struct GeneratedExecutor")) {
       warnings.push(
