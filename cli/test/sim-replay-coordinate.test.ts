@@ -172,6 +172,28 @@ test("sim run without --json exits 1 when no sweep iteration completed, and show
   assert.match(stderr, /replay: riptide sim debug \.riptide\/sim --seed ab0 --at donation_multiple=0 --json/);
 });
 
+test("a sweep whose every iteration broke an Error invariant is evidence, not a run with no completed iteration", async () => {
+  // The runner reports an Error-severity breach as an iteration failure; the
+  // run artifact records the fire, so the breach is what the run found.
+  const fires = JSON.stringify({
+    iterations: [0, 1].map((iteration) => ({ iteration, seed: `ab${iteration}`, status: "failed", invariant_fires: ["solvent"] }))
+  });
+  const main = erroringSweepMain([0, 1])
+    .replace(
+      "fn main() {",
+      'fn main() {\n    std::fs::create_dir_all("artifacts/sweep").unwrap();\n    std::fs::write("artifacts/sweep/guided-sim-run.json", ' +
+        JSON.stringify(fires) +
+        ").unwrap();"
+    )
+    .replaceAll("init failed: airdrop exceeds admin balance", "invariant `solvent` violated at tick 0");
+  const cwd = await sweepCrate(main);
+  const { envelope } = await drive(cwd, (io) =>
+    runSimRun(".riptide/sim", { out: ".riptide/sim/artifacts/sweep", json: true }, io)
+  );
+  assert.equal(envelope.ok, true, JSON.stringify(envelope.error));
+  assert.deepEqual(envelope.data!.errored_iterations, []);
+});
+
 test("sim run on a sweep lists the iterations that errored", async () => {
   const cwd = await sweepCrate(erroringSweepMain([1]));
   const { envelope } = await drive(cwd, (io) => runSimRun(".riptide/sim", { json: true }, io));

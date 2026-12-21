@@ -814,9 +814,13 @@ async function runCargoSim(
 
   // A sweep keeps going past an iteration that errors, so the runner exits 0
   // even when no iteration completed: an errored iteration is a broken sim,
-  // not a point on the surface.
+  // not a point on the surface. One stopped by an invariant it broke is not
+  // errored: that breach is the evidence the run exists to find.
+  const breached = provenanceDir ? await breachedIterations(provenanceDir) : new Set<number>();
   const errored =
-    command === "sim run" && run.code === 0 && !firingCheck ? erroredIterations(run.log, simPath, options.flows) : [];
+    command === "sim run" && run.code === 0 && !firingCheck
+      ? erroredIterations(run.log, simPath, options.flows).filter((entry) => !breached.has(entry.iteration))
+      : [];
   const iterationCount = (run.log.match(/^riptide sim iteration=\d+ /gm) ?? []).length;
   const firstErrored = errored[0];
   const noneCompleted = firstErrored !== undefined && errored.length === iterationCount;
@@ -1175,6 +1179,23 @@ interface ErroredIteration {
   coordinate: Record<string, number> | null;
   error: string | null;
   replay: string;
+}
+
+/** The iterations of the run artifact in `runDir` that recorded an invariant fire. */
+async function breachedIterations(runDir: string): Promise<Set<number>> {
+  let doc: { iterations?: Array<{ iteration?: unknown; invariant_fires?: unknown }> };
+  try {
+    doc = JSON.parse(await readFile(path.join(runDir, "guided-sim-run.json"), "utf8")) as typeof doc;
+  } catch {
+    return new Set();
+  }
+  const breached = new Set<number>();
+  for (const entry of doc.iterations ?? []) {
+    if (typeof entry.iteration === "number" && Array.isArray(entry.invariant_fires) && entry.invariant_fires.length > 0) {
+      breached.add(entry.iteration);
+    }
+  }
+  return breached;
 }
 
 /** Each iteration the runner reported as errored, with the command that replays it. */
