@@ -498,6 +498,17 @@ test("sim cartography: a protocol setting that holds at every adversary value is
   const tunable = await verdictOf(feeDonationDoc(fees, donations, (fee, donation) => fee === 1 && donation >= 10), sweep);
   assert.equal(tunable.value, "needs_campaign_tuning", tunable.rationale);
 
+  // A fee axis that declares no control is still the protocol's to set.
+  const undeclared = {
+    ...sweep,
+    axes: [{ name: "fee_bps", values: fees }, sweep.axes[1]!]
+  };
+  const tunableUndeclared = await verdictOf(
+    feeDonationDoc(fees, donations, (fee, donation) => fee === 1 && donation >= 10),
+    undeclared
+  );
+  assert.equal(tunableUndeclared.value, "needs_campaign_tuning", tunableUndeclared.rationale);
+
   // Both fees break: no setting holds, and the lowest breaking donation is 10,
   // though the sweep declared 100 first.
   const broken = await verdictOf(feeDonationDoc(fees, donations, (_fee, donation) => donation >= 10), sweep);

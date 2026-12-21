@@ -1020,7 +1020,7 @@ async function inspectGuidedSimManifests(
   // Anywhere under .riptide/, so a crate generated with `--dir` is found too;
   // a sim crate is a Riptide.toml beside a Cargo.toml.
   const files = await findFiles(riptidePath, {
-    maxDepth: 4,
+    maxDepth: 12,
     skipDirs: DEFAULT_SKIP_DIRS,
     include: (filePath, basename) =>
       basename === "Riptide.toml" && existsSync(path.join(path.dirname(filePath), "Cargo.toml")),

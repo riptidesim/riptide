@@ -19,7 +19,7 @@ import type {
 } from "../campaign/surface.js";
 import type { JsonScalar } from "../campaign/schema.js";
 import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
-import { RISK_SURFACE_HASH_PREFIX } from "../campaign/surface.js";
+import { effectiveControl, RISK_SURFACE_HASH_PREFIX } from "../campaign/surface.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 import { compareCodePoints } from "../compare.js";
 
@@ -2394,7 +2394,7 @@ function adversaryReach(surface: RiskSurfaceDocument): { axis: string; value: st
  * no setting to choose, so this is false.
  */
 function protocolSettingSurvivesAdversary(surface: RiskSurfaceDocument): boolean {
-  const protocolAxes = surface.axes.filter((axis) => axis.control === "protocol").map((axis) => axis.name);
+  const protocolAxes = surface.axes.filter((axis) => effectiveControl(axis) === "protocol").map((axis) => axis.name);
   if (protocolAxes.length === 0) return false;
   const threshold = surface.safe_region.threshold;
   const settings = new Map<string, { ran: boolean; held: boolean }>();

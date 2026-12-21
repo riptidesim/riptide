@@ -280,13 +280,21 @@ export interface RiskSurfaceCell {
  * can keep; market and adversary bounds are the conditions the evidence held
  * under, chosen by someone else.
  */
+/** Who sets an axis: one with no declared control is a protocol setting. */
+export function effectiveControl(axis: Pick<RiskSurfaceAxis, "control">): AxisControl {
+  return axis.control ?? "protocol";
+}
+
 export function partitionBoundsByControl(
   doc: Pick<RiskSurfaceDocument, "axes">,
   bounds: RiskSurfaceAxisBound[]
 ): { settable: RiskSurfaceAxisBound[]; market: RiskSurfaceAxisBound[]; adversary: RiskSurfaceAxisBound[] } {
-  const control = (bound: RiskSurfaceAxisBound) => doc.axes.find((axis) => axis.name === bound.axis)?.control;
+  const control = (bound: RiskSurfaceAxisBound) => {
+    const axis = doc.axes.find((entry) => entry.name === bound.axis);
+    return axis ? effectiveControl(axis) : "protocol";
+  };
   return {
-    settable: bounds.filter((bound) => control(bound) === undefined || control(bound) === "protocol"),
+    settable: bounds.filter((bound) => control(bound) === "protocol"),
     market: bounds.filter((bound) => control(bound) === "market"),
     adversary: bounds.filter((bound) => control(bound) === "adversary")
   };
