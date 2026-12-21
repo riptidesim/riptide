@@ -4,7 +4,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -140,6 +140,21 @@ test("sim run on a sweep where no iteration completed is a failure naming the fi
   assert.equal(envelope.error?.code, "sim_run_no_iteration_completed");
   assert.match(envelope.error!.message, /all 2 iterations errored.*airdrop exceeds admin balance/);
   assert.match(envelope.error!.next, /riptide sim debug \.riptide\/sim --seed ab0 --at donation_multiple=0 --json/);
+});
+
+test("a run whose every iteration errored records no provenance, so sim surface will not build on it", async () => {
+  // The runner writes its run artifact even then: only provenance says the run is evidence.
+  const main = erroringSweepMain([0, 1]).replace(
+    "fn main() {",
+    'fn main() {\n    std::fs::create_dir_all("artifacts/sweep").unwrap();\n    std::fs::write("artifacts/sweep/guided-sim-run.json", "{}").unwrap();'
+  );
+  const cwd = await sweepCrate(main);
+  const { envelope } = await drive(cwd, (io) =>
+    runSimRun(".riptide/sim", { out: ".riptide/sim/artifacts/sweep", json: true }, io)
+  );
+  assert.equal(envelope.error?.code, "sim_run_no_iteration_completed");
+  await access(path.join(cwd, ".riptide", "sim", "artifacts", "sweep", "guided-sim-run.json"));
+  await assert.rejects(access(path.join(cwd, ".riptide", "sim", "artifacts", "sweep", "run-provenance.json")));
 });
 
 test("sim run without --json exits 1 when no sweep iteration completed, and shows the replay", async () => {

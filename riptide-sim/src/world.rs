@@ -86,6 +86,19 @@ pub struct World {
     iteration_skips: BTreeMap<String, u64>,
     /// Every program loaded from a `.so`, by program id: what the run executed.
     loaded_programs: BTreeMap<String, LoadedProgram>,
+    /// Every account snapshot file read or fetched, by path: the state it started from.
+    loaded_snapshots: BTreeMap<String, LoadedSnapshot>,
+}
+
+/// An account snapshot file the world loaded, from `[[sim.accounts]]` or a
+/// `[[sim.fork]]` cache: its path (as [`LoadedProgram::path`]), the sha256 of
+/// its bytes, and whether this load fetched it rather than read a cache.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LoadedSnapshot {
+    pub path: String,
+    pub sha256: String,
+    #[serde(skip)]
+    pub fetched: bool,
 }
 
 /// A program the world loaded from a `.so`: the path it was read from,
@@ -143,6 +156,7 @@ impl World {
             iteration_invariant_fires: Vec::new(),
             iteration_skips: BTreeMap::new(),
             loaded_programs: BTreeMap::new(),
+            loaded_snapshots: BTreeMap::new(),
         }
     }
 
@@ -208,6 +222,23 @@ impl World {
     /// Every program loaded from a `.so` so far, by program id.
     pub fn loaded_programs(&self) -> &BTreeMap<String, LoadedProgram> {
         &self.loaded_programs
+    }
+
+    /// Every account snapshot file loaded so far, by path.
+    pub fn loaded_snapshots(&self) -> &BTreeMap<String, LoadedSnapshot> {
+        &self.loaded_snapshots
+    }
+
+    pub(crate) fn record_snapshot(&mut self, path: &Path, sha256: String, fetched: bool) {
+        let path = relative_to_cwd(path);
+        self.loaded_snapshots.insert(
+            path.clone(),
+            LoadedSnapshot {
+                path,
+                sha256,
+                fetched,
+            },
+        );
     }
 
     pub fn iteration_invariant_fires(&self) -> &[String] {
@@ -626,8 +657,10 @@ impl World {
         pubkey: Pubkey,
         path: impl AsRef<Path>,
     ) -> Result<Pubkey> {
-        let account = crate::bootstrap::read_account_snapshot_for_pubkey(&path, &pubkey)?;
+        let (account, sha256) =
+            crate::bootstrap::read_account_snapshot_hashed(path.as_ref(), &pubkey)?;
         self.set_account(pubkey, account)?;
+        self.record_snapshot(path.as_ref(), sha256, false);
         Ok(pubkey)
     }
 

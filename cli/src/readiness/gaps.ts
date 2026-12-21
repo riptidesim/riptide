@@ -238,7 +238,8 @@ function crateStage(
   allAssessments: ReadinessAssessmentInspection[]
 ): CrateStage {
   const dir = path.posix.dirname(crate.relativePath);
-  const own = allSurfaces.filter((surface) => surface.simCrateDir === dir);
+  // Newest first: the stale reason and the rerun's flows come from the crate's latest sweep.
+  const own = allSurfaces.filter((surface) => surface.simCrateDir === dir).sort((left, right) => right.mtimeMs - left.mtimeMs);
   const flows = own.find((surface) => surface.flowsPerIteration !== undefined)?.flowsPerIteration;
   const lastFlows = flows !== undefined ? { lastFlows: flows } : {};
   const changed = simCrateChangedInput(crate);
@@ -283,11 +284,11 @@ function surfaceStaleBecause(
   if (provenance.inputsSha256 !== crate.inputsSha256) {
     return `${crate.newestSource?.relativePath ?? crate.relativePath} or another input of the crate changed after the run behind ${surface.relativePath}`;
   }
-  if (provenance.changedProgram) {
-    return `${provenance.changedProgram} changed after the run behind ${surface.relativePath} loaded it`;
+  if (provenance.changedFile) {
+    return `${provenance.changedFile} changed after the run behind ${surface.relativePath} loaded it`;
   }
-  if (provenance.noPrograms) {
-    return `the run behind ${surface.relativePath} recorded no program it loaded (a runtime from before runs recorded them)`;
+  if (provenance.loadsUnrecorded) {
+    return `the run behind ${surface.relativePath} did not record the programs and snapshots it loaded (a runtime from before runs recorded them)`;
   }
   return undefined;
 }

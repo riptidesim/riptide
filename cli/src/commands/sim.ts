@@ -46,6 +46,8 @@ import {
   posix,
   readRunProvenance,
   runPrograms,
+  runSnapshots,
+  changedRunFile,
   RUN_PROVENANCE_FILE,
   RUN_PROVENANCE_SCHEMA,
   type RunProvenance
@@ -562,6 +564,16 @@ export async function runSimSurface(
         rerunSweep
       );
     }
+    const programs = runPrograms(runDoc);
+    const snapshots = runSnapshots(runDoc);
+    const changed = await changedRunFile(simDir, [...(programs ?? []), ...(snapshots ?? [])]);
+    if (changed) {
+      throw new SimCommandError(
+        `${changed} changed after this run loaded it, so the run no longer reflects what a rerun would load`,
+        "sim_surface_run_stale",
+        rerunSweep
+      );
+    }
 
     const outDir = options.out ? path.resolve(baseCwd, options.out) : path.dirname(simDir);
     const artifacts = buildCartographyArtifacts({
@@ -575,7 +587,8 @@ export async function runSimSurface(
         schema_version: RUN_PROVENANCE_SCHEMA,
         inputs_sha256: provenance.inputs_sha256,
         run_sha256: provenance.run_sha256,
-        programs: runPrograms(runDoc)
+        programs,
+        snapshots
       }
     });
     await emitCartographyRoot(artifacts, outDir);
@@ -777,9 +790,19 @@ async function runCargoSim(
     return 2;
   }
 
-  // Only a run that finished: one stopped by a failure, or by a program that
-  // changed mid-run, describes no single version of the crate.
-  if (provenanceDir && sourcesAtStart && run.code === 0) {
+  // A sweep keeps going past an iteration that errors, so the runner exits 0
+  // even when no iteration completed: an errored iteration is a broken sim,
+  // not a point on the surface.
+  const errored =
+    command === "sim run" && run.code === 0 && !firingCheck ? erroredIterations(run.log, simPath, options.flows) : [];
+  const iterationCount = (run.log.match(/^riptide sim iteration=\d+ /gm) ?? []).length;
+  const firstErrored = errored[0];
+  const noneCompleted = firstErrored !== undefined && errored.length === iterationCount;
+
+  // Only a run that finished with evidence: one stopped by a failure, by a
+  // program that changed mid-run, or whose every iteration errored describes
+  // no single version of the crate.
+  if (provenanceDir && sourcesAtStart && run.code === 0 && !noneCompleted) {
     const changed = await writeRunProvenance(provenanceDir, cwd, sourcesAtStart, lockAfterBuild);
     if (changed) {
       const error = {
@@ -800,14 +823,6 @@ async function runCargoSim(
   const gateWarnings =
     run.code === 0 && sweep && outDir ? await failedRunGates(cwd, outDir, sweep.name) : [];
 
-  // A sweep keeps going past an iteration that errors, so the runner exits 0
-  // even when no iteration completed: an errored iteration is a broken sim,
-  // not a point on the surface.
-  const errored =
-    command === "sim run" && run.code === 0 && !firingCheck ? erroredIterations(run.log, simPath, options.flows) : [];
-  const iterationCount = (run.log.match(/^riptide sim iteration=\d+ /gm) ?? []).length;
-  const firstErrored = errored[0];
-  const noneCompleted = firstErrored !== undefined && errored.length === iterationCount;
 
   if (!json) {
     if (firstErrored) {

@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -87,16 +87,24 @@ async function putSurface(
     guided_sim_crate: path.relative(path.join(root, runDir), crateDir).split(path.sep).join("/"),
     execution_honesty: { surface_sha256: sha(surface) },
     guided_sim_provenance: {
-      schema_version: "riptide-run-provenance.v2",
+      schema_version: "riptide-run-provenance.v3",
       inputs_sha256: await crateInputsSha256(crateDir),
       run_sha256: sha(digest),
       programs: [{ program_id: "Pool111", path: path.relative(crateDir, program).split(path.sep).join("/"), sha256: sha(programBytes) }],
+      snapshots: await snapshotsOf(crateDir),
     },
     ...summaryExtra,
   });
   await put(path.join(root, runDir, "risk-surface.json"), surface, step);
   await put(path.join(root, runDir, "campaign-summary.json"), summary, step);
   return { surface, summary };
+}
+
+/** Every account snapshot under the crate's fork-cache/, as the runtime records loading them. */
+async function snapshotsOf(crateDir: string): Promise<Array<{ path: string; sha256: string }>> {
+  const dir = path.join(crateDir, "fork-cache");
+  const names = await readdir(dir).catch(() => [] as string[]);
+  return Promise.all(names.map(async (name) => ({ path: `fork-cache/${name}`, sha256: sha(await readFile(path.join(dir, name))) })));
 }
 
 async function putAssessment(root: string, number: string, built: { surface: string; summary: string }, step: number): Promise<void> {
@@ -229,7 +237,35 @@ test("a sim whose programs all come from fork snapshots reaches L5; one from a r
   await put(summaryFile, JSON.stringify(summary), 2);
   const legacy = (await inspectAndAnalyzeReadiness(forkOnly)).report;
   assert.equal(legacy.support.current, "L4");
-  assert.match(legacy.support.partialReasons.find((r) => r.code === "risk-surface-stale")!.message, /recorded no program it loaded/);
+  assert.match(legacy.support.partialReasons.find((r) => r.code === "risk-surface-stale")!.message, /did not record the programs and snapshots it loaded/);
+});
+
+test("a stale crate is explained by its latest sweep, not an older surface", async () => {
+  const root = await repoAtStage("sim");
+  await put(path.join(root, ".riptide", "risk-surface.json"), JSON.stringify({ surface_digest: "old" }), 2);
+  await put(path.join(root, ".riptide", "campaign-summary.json"), JSON.stringify({ guided_sim_crate: "sim" }), 2);
+  await putSurface(root, ".riptide/runs/sweep", ".riptide/sim", "abc", 3);
+  await put(path.join(root, ".riptide", "sim", "src", "flows.rs"), "// edited\n", 4);
+  const reason = (await inspectAndAnalyzeReadiness(root)).report.support.partialReasons.find((r) => r.code === "risk-surface-stale");
+  assert.match(reason!.message, /changed after the run behind \.riptide\/runs\/sweep\/risk-surface\.json/);
+});
+
+test("a fork snapshot replaced after the run loaded it makes the surface stale; an unrelated file beside it does not", async () => {
+  const root = await repoAtStage("sim");
+  const cache = path.join(root, ".riptide", "sim", "fork-cache");
+  await put(path.join(cache, "Pool.json"), '{"lamports":1}', 1);
+  await putAssessment(root, "001", await putSurface(root, ".riptide/runs/sweep", ".riptide/sim", "abc", 2), 3);
+
+  await put(path.join(cache, "notes.json"), "{}", 4);
+  assert.equal((await inspectAndAnalyzeReadiness(root)).report.support.current, "L6");
+
+  await put(path.join(cache, "Pool.json"), '{"lamports":2}', 5);
+  const { report } = await inspectAndAnalyzeReadiness(root);
+  assert.equal(report.support.current, "L4");
+  assert.match(
+    report.support.partialReasons.find((r) => r.code === "risk-surface-stale")!.message,
+    /\.riptide\/sim\/fork-cache\/Pool\.json changed after the run behind \.riptide\/runs\/sweep\/risk-surface\.json loaded it/
+  );
 });
 
 test("a surface without verified provenance, or edited after it was built, does not count", async () => {

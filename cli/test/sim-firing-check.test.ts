@@ -146,7 +146,7 @@ test("sim run: declaring violations leaves a normal run's Engine Output byte-ide
     outputs.push(run);
     // The provenance names the crate and the exact run bytes it describes.
     const provenance = JSON.parse(await readFile(path.join(cwd, "out", "run-provenance.json"), "utf8")) as Record<string, unknown>;
-    assert.equal(provenance.schema_version, "riptide-run-provenance.v2");
+    assert.equal(provenance.schema_version, "riptide-run-provenance.v3");
     assert.equal(provenance.crate, "../.riptide/sim");
     assert.equal(provenance.run_sha256, createHash("sha256").update(run).digest("hex"));
     inputs.push(provenance.inputs_sha256 as string);

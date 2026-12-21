@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { crateInputsSha256, crateSourcesSha256, runPrograms } from "../src/sim/provenance.js";
+import { createHash } from "node:crypto";
+import { changedRunFile, crateInputsSha256, crateSourcesSha256, runPrograms, runSnapshots } from "../src/sim/provenance.js";
 
 async function put(file: string, content: string): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
@@ -74,7 +75,7 @@ test("a source module under src/target/ or a symlinked source file is hashed", a
   assert.notEqual(await crateInputsSha256(crate), afterModule, "a symlinked source file is followed");
 });
 
-test("a fork snapshot is hashed by its configured filename, and the source digest leaves fork caches out", async () => {
+test("fork snapshots are not crate inputs: the run records the ones it loaded", async () => {
   const { crate } = await crateWithRuntime();
   await put(
     path.join(crate, "Riptide.toml"),
@@ -84,15 +85,27 @@ test("a fork snapshot is hashed by its configured filename, and the source diges
   const inputs = await crateInputsSha256(crate);
   const sources = await crateSourcesSha256(crate);
 
-  // The runtime refreshing the snapshot changes the inputs, but not the sources.
+  // A run fetching or refreshing a snapshot, or a file landing beside one, is not an edit of the crate.
   await put(path.join(crate, "snap", "account.bin"), '{"lamports":2}');
+  await put(path.join(crate, "snap", "notes.json"), "{}");
   await put(path.join(crate, "fork-cache", "mainnet", "Other.json"), "{}");
+  assert.equal(await crateInputsSha256(crate), inputs);
+
+  // The lockfile the build resolves is left out of the during-run comparison.
+  await put(path.join(crate, "Cargo.lock"), "# resolved\n");
   assert.notEqual(await crateInputsSha256(crate), inputs);
   assert.equal(await crateSourcesSha256(crate), sources);
+});
 
-  // The lockfile the build resolves is not a source edit either.
-  await put(path.join(crate, "Cargo.lock"), "# resolved\n");
-  assert.equal(await crateSourcesSha256(crate), sources);
+test("a recorded snapshot or program that no longer hashes the same is reported", async () => {
+  const { crate } = await crateWithRuntime();
+  await put(path.join(crate, "snap", "account.bin"), '{"lamports":1}');
+  const recorded = { path: "snap/account.bin", sha256: createHash("sha256").update('{"lamports":1}').digest("hex") };
+  assert.equal(await changedRunFile(crate, [recorded]), null);
+  await put(path.join(crate, "snap", "account.bin"), '{"lamports":2}');
+  assert.equal(await changedRunFile(crate, [recorded]), path.join(crate, "snap", "account.bin"));
+  assert.deepEqual(runSnapshots({ snapshots: [recorded] }), [recorded]);
+  assert.equal(runSnapshots({}), null);
 });
 
 test("a symlink back up the source tree is walked once", async () => {

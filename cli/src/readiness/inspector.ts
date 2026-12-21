@@ -13,7 +13,14 @@ import {
   validateAdapter,
 } from "../schemas/adapter.js";
 import { compareCodePoints } from "../compare.js";
-import { crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
+import {
+  changedRunFile,
+  crateInputsSha256,
+  RUN_PROVENANCE_SCHEMA,
+  runPrograms,
+  runSnapshots,
+  type RunFile,
+} from "../sim/provenance.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -244,10 +251,10 @@ export interface ReadinessRiskSurfaceInspection extends ReadinessArtifact {
     inputsSha256: string;
     /** False when the surface bytes differ from the hash its summary recorded. */
     surfaceMatchesSummary: boolean;
-    /** The first program the run loaded whose `.so` no longer hashes the same (root-relative), if any. */
-    changedProgram?: string;
-    /** True when the run's runtime did not record the programs it loaded (from before runs recorded them). */
-    noPrograms: boolean;
+    /** The first program or account snapshot the run loaded that no longer hashes the same (root-relative), if any. */
+    changedFile?: string;
+    /** True when the run's runtime did not record the programs and snapshots it loaded. */
+    loadsUnrecorded: boolean;
   };
 }
 
@@ -1375,7 +1382,7 @@ interface SummaryFields {
   crate?: string;
   flowsPerIteration?: number;
   surfaceSha256?: string;
-  provenance?: { inputs_sha256: string; programs: Array<{ path: string; sha256: string }> | null };
+  provenance?: { inputs_sha256: string; programs: RunFile[] | null; snapshots: RunFile[] | null };
 }
 
 function summaryFields(text: string): SummaryFields {
@@ -1396,12 +1403,8 @@ function summaryFields(text: string): SummaryFields {
   if (provenance && provenance.schema_version === RUN_PROVENANCE_SCHEMA && typeof provenance.inputs_sha256 === "string") {
     fields.provenance = {
       inputs_sha256: provenance.inputs_sha256,
-      programs: Array.isArray(provenance.programs)
-        ? provenance.programs
-            .map((program) => asRecord(program) ?? {})
-            .filter((program) => typeof program.path === "string" && typeof program.sha256 === "string")
-            .map((program) => ({ path: program.path as string, sha256: program.sha256 as string }))
-        : null,
+      programs: runPrograms(provenance),
+      snapshots: runSnapshots(provenance),
     };
   }
   return fields;
@@ -1415,20 +1418,12 @@ async function checkSurfaceProvenance(
   recordedSurfaceSha256: string | undefined,
   provenance: NonNullable<SummaryFields["provenance"]>
 ): Promise<NonNullable<ReadinessRiskSurfaceInspection["provenance"]>> {
-  let changedProgram: string | undefined;
-  for (const program of provenance.programs ?? []) {
-    const file = path.resolve(crateDir, program.path);
-    const bytes = await readFile(file).catch(() => null);
-    if (!bytes || createHash("sha256").update(bytes).digest("hex") !== program.sha256) {
-      changedProgram = relativeToRoot(rootPath, file);
-      break;
-    }
-  }
+  const changed = await changedRunFile(crateDir, [...(provenance.programs ?? []), ...(provenance.snapshots ?? [])]);
   return {
     inputsSha256: provenance.inputs_sha256,
     surfaceMatchesSummary: recordedSurfaceSha256 === surfaceSha256,
-    ...(changedProgram ? { changedProgram } : {}),
-    noPrograms: provenance.programs === null,
+    ...(changed ? { changedFile: relativeToRoot(rootPath, changed) } : {}),
+    loadsUnrecorded: provenance.programs === null || provenance.snapshots === null,
   };
 }
 

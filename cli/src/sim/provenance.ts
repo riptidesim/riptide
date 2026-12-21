@@ -14,15 +14,18 @@ import { canonicalJson, sha256Hex } from "../state-pack/json.js";
 import { parseToml } from "../toml.js";
 
 export const RUN_PROVENANCE_FILE = "run-provenance.json";
-// v2: `programs` is null for a runtime that did not record them, never `[]`.
-export const RUN_PROVENANCE_SCHEMA = "riptide-run-provenance.v2";
-export const CRATE_INPUTS_SCHEMA = "riptide-crate-inputs.v1";
+// v3: the run records the account snapshots it loaded; fork caches left the inputs digest.
+export const RUN_PROVENANCE_SCHEMA = "riptide-run-provenance.v3";
+export const CRATE_INPUTS_SCHEMA = "riptide-crate-inputs.v2";
 
-export interface RunProgram {
-  program_id: string;
-  /** Relative to the sim crate. */
+/** A file the run loaded: the path the runtime read, relative to the sim crate, and its bytes' sha256. */
+export interface RunFile {
   path: string;
   sha256: string;
+}
+
+export interface RunProgram extends RunFile {
+  program_id: string;
 }
 
 export interface RunProvenance {
@@ -51,47 +54,40 @@ const ROOT_FILES = [
 ];
 
 /**
- * One digest over everything the crate builds and runs from: its manifests,
- * lockfile, toolchain, `src/`, its path dependencies' manifests and sources
- * all the way down (the Riptide runtime and macros among them), and the
- * account snapshots and fork caches `Riptide.toml` loads. Program `.so` bytes
- * are not here: the runner records the bytes it actually loaded. Each file is
- * hashed under a posix label, sorted by code point, and the list hashed as
- * canonical JSON.
+ * One digest over everything the crate builds from: its manifests, lockfile,
+ * toolchain, `src/`, its path dependencies' manifests and sources all the way
+ * down (the Riptide runtime and macros among them), and the account snapshots
+ * `[[sim.accounts]]` names. Program `.so` bytes and fork snapshots are not
+ * here: the runtime records the bytes it actually loaded, and a fork cache is
+ * written by the run itself. Each file is hashed under a posix label, sorted
+ * by code point, and the list hashed as canonical JSON.
  */
 export async function crateInputsSha256(crateDir: string): Promise<string> {
   return digest(await crateInputs(crateDir));
 }
 
 /**
- * The same digest without what a run may legitimately write or resolve: the
- * fork snapshots the runtime fetches into its cache, and the lockfile the
- * build resolves. Equal before and after a run means no one edited the crate
- * while it was built and run.
+ * The same digest without the lockfile, which the build may resolve. Equal
+ * before and after a run means no one edited the crate while it was built and
+ * run; the lockfile is checked on its own from the end of the build.
  */
 export async function crateSourcesSha256(crateDir: string): Promise<string> {
   const inputs = await crateInputs(crateDir);
-  return digest(new Map([...inputs].filter(([label, input]) => input.kind === "source" && label !== "Cargo.lock")));
+  inputs.delete("Cargo.lock");
+  return digest(inputs);
 }
 
-interface CrateInput {
-  sha256: string;
-  kind: "source" | "fork";
-}
-
-function digest(inputs: Map<string, CrateInput>): string {
-  const entries = [...inputs]
-    .map(([label, input]): [string, string] => [label, input.sha256])
-    .sort(([left], [right]) => compareCodePoints(left, right));
+function digest(inputs: Map<string, string>): string {
+  const entries = [...inputs].sort(([left], [right]) => compareCodePoints(left, right));
   return sha256Hex(canonicalJson({ schema: CRATE_INPUTS_SCHEMA, files: entries }));
 }
 
-async function crateInputs(crateDir: string): Promise<Map<string, CrateInput>> {
-  const files = new Map<string, CrateInput>();
-  const add = async (label: string, file: string, kind: CrateInput["kind"] = "source") => {
+async function crateInputs(crateDir: string): Promise<Map<string, string>> {
+  const files = new Map<string, string>();
+  const add = async (label: string, file: string) => {
     if (files.has(label)) return;
     try {
-      files.set(label, { sha256: sha256Hex(await readFile(file)), kind });
+      files.set(label, sha256Hex(await readFile(file)));
     } catch {
       // Absent inputs are simply not part of the digest.
     }
@@ -99,9 +95,6 @@ async function crateInputs(crateDir: string): Promise<Map<string, CrateInput>> {
   for (const name of ROOT_FILES) await add(name, path.join(crateDir, name));
   for (const file of await listFiles(path.join(crateDir, "src"))) {
     await add(posix(path.relative(crateDir, file)), file);
-  }
-  for (const file of await listFiles(path.join(crateDir, "fork-cache"))) {
-    await add(posix(path.relative(crateDir, file)), file, "fork");
   }
 
   // Path dependencies, and theirs, labelled by the chain of names that reaches
@@ -129,15 +122,6 @@ async function crateInputs(crateDir: string): Promise<Map<string, CrateInput>> {
   for (const entry of tableArray(sim.accounts)) {
     if (typeof entry.filename === "string") await add(`ref:${entry.filename}`, path.resolve(crateDir, entry.filename));
   }
-  for (const entry of tableArray(sim.fork)) {
-    if (typeof entry.filename !== "string") continue;
-    const file = path.resolve(crateDir, entry.filename);
-    await add(`ref:${entry.filename}`, file, "fork");
-    // A forked upgradeable program's program-data snapshot sits beside it.
-    for (const sibling of await listFiles(path.dirname(file), 1)) {
-      if (sibling.endsWith(".json")) await add(`ref:${posix(path.relative(crateDir, sibling))}`, sibling, "fork");
-    }
-  }
   return files;
 }
 
@@ -148,6 +132,27 @@ export interface SummaryProvenance {
   run_sha256: string;
   /** The programs the run loaded; null when the runtime that ran it did not record them. */
   programs: RunProgram[] | null;
+  /** The account snapshot files the run loaded; null when its runtime did not record them. */
+  snapshots: RunFile[] | null;
+}
+
+/** The account snapshot files a run recorded loading, or null from a runtime that did not record them. */
+export function runSnapshots(runDoc: { snapshots?: unknown }): RunFile[] | null {
+  if (!Array.isArray(runDoc.snapshots)) return null;
+  return runDoc.snapshots
+    .map(record)
+    .filter((file): file is Record<string, unknown> & RunFile => typeof file.path === "string" && typeof file.sha256 === "string")
+    .map((file) => ({ path: file.path, sha256: file.sha256 }));
+}
+
+/** The first file a run loaded that no longer hashes as it did (absolute path), or null. */
+export async function changedRunFile(crateDir: string, files: readonly RunFile[]): Promise<string | null> {
+  for (const file of files) {
+    const absolute = path.resolve(crateDir, file.path);
+    const bytes = await readFile(absolute).catch(() => null);
+    if (!bytes || sha256Hex(bytes) !== file.sha256) return absolute;
+  }
+  return null;
 }
 
 /**

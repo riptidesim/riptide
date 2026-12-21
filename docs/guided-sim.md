@@ -191,7 +191,11 @@ from `init`, flow selection, `end`, or regression hashing keep
 non-flow failure to a flow. `programs` lists every program the run
 loaded from a `.so`: its id, its path relative to the sim crate, and the
 sha256 of the bytes loaded. A program whose bytes differ between
-iterations (rebuilt during the run) fails the run. These fields are additive: older
+iterations (rebuilt during the run) fails the run. `snapshots` lists every
+account snapshot file the run loaded, from `[[sim.accounts]]` or a
+`[[sim.fork]]` cache, with its path and the sha256 of its bytes. A cached
+snapshot read with different bytes than an earlier iteration loaded fails
+the run; one `overwrite = true` refetched replaces the record. These fields are additive: older
 `guided-sim-run.json` artifacts that only have `schema_version`,
 `flow_counts`, `tx_outcomes`, `totals`, and `retained_failing_seed`
 remain valid review inputs.

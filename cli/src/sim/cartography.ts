@@ -26,7 +26,7 @@ import {
 } from "./honesty-gates.js";
 import { compareCodePoints } from "../compare.js";
 import { sweepFailures, type SimManifestFinding } from "./manifest.js";
-import type { RunProgram, SummaryProvenance } from "./provenance.js";
+import type { RunFile, RunProgram, SummaryProvenance } from "./provenance.js";
 
 /**
  * Bridge: turn a guided-sim parameter sweep into the three cartography
@@ -230,6 +230,7 @@ interface GuidedSimRunDocument {
   evidence?: { instructions?: boolean; actors?: boolean };
   /** Every program the run loaded from a `.so`; absent in runs from before the runner recorded them. */
   programs?: RunProgram[];
+  snapshots?: RunFile[];
   iterations: GuidedSimIteration[];
 }
 

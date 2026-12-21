@@ -12,7 +12,7 @@ use solana_sdk::pubkey::Pubkey;
 use crate::{
     firing::{FiringCheck, FiringCheckOutcome, FiringCheckReport, FiringResult},
     rng::{seed_from_hex, seed_to_hex},
-    world::LoadedProgram,
+    world::{LoadedProgram, LoadedSnapshot},
     TxOutcome, World,
 };
 
@@ -212,6 +212,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let mut artifact = GuidedSimRunArtifact::new(&self.config);
         let mut first_error: Option<String> = None;
         let mut programs: BTreeMap<String, LoadedProgram> = BTreeMap::new();
+        let mut snapshots: BTreeMap<String, LoadedSnapshot> = BTreeMap::new();
         let mut program_changed = false;
         let mut metrics_artifact_filename: Option<PathBuf> = None;
 
@@ -242,7 +243,9 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             artifact.evidence.instructions |= report.names_instructions;
             // One program id, one set of bytes: a .so rebuilt mid-run would
             // mix results from two programs into one surface.
-            if let Some(changed) = merge_programs(&mut programs, &report.programs) {
+            let changed = merge_programs(&mut programs, &report.programs)
+                .or_else(|| merge_snapshots(&mut snapshots, &report.snapshots));
+            if let Some(changed) = changed {
                 artifact.iterations.push(report.artifact);
                 first_error = Some(changed);
                 program_changed = true;
@@ -278,6 +281,13 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 program_id,
                 path: program.path,
                 sha256: program.sha256,
+            })
+            .collect();
+        artifact.snapshots = snapshots
+            .into_values()
+            .map(|snapshot| GuidedSimSnapshotArtifact {
+                path: snapshot.path,
+                sha256: snapshot.sha256,
             })
             .collect();
         artifact.finalize();
@@ -520,6 +530,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let invariant_fires = world.iteration_invariant_fires().to_vec();
         let skipped = world.iteration_skips().clone();
         let programs = world.loaded_programs().clone();
+        let snapshots = world.loaded_snapshots().clone();
         let tx_log = world.tx_log().to_vec();
         let names_instructions = world.names_instructions();
         let status = if panic {
@@ -536,6 +547,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             metrics_artifact_filename,
             names_instructions,
             programs,
+            snapshots,
             artifact: GuidedSimIterationArtifact {
                 iteration,
                 seed: seed_to_hex(&seed),
@@ -798,6 +810,14 @@ struct IterationRun {
     metrics_artifact_filename: Option<PathBuf>,
     names_instructions: bool,
     programs: BTreeMap<String, LoadedProgram>,
+    snapshots: BTreeMap<String, LoadedSnapshot>,
+}
+
+/// An account snapshot file the run started from, the same in every iteration.
+#[derive(Debug, Serialize)]
+struct GuidedSimSnapshotArtifact {
+    path: String,
+    sha256: String,
 }
 
 /// A program the run executed, the same in every iteration.
@@ -831,6 +851,8 @@ struct GuidedSimRunArtifact {
     evidence: GuidedSimEvidence,
     /// Every program loaded from a `.so`, sorted by program id.
     programs: Vec<GuidedSimProgramArtifact>,
+    /// Every account snapshot file loaded, sorted by path.
+    snapshots: Vec<GuidedSimSnapshotArtifact>,
     iterations: Vec<GuidedSimIterationArtifact>,
     /// True when this artifact came from a parameter sweep. Not serialized:
     /// it only governs the terminal-status rule (a sweep that ran to
@@ -858,6 +880,7 @@ impl GuidedSimRunArtifact {
                 actors: true,
             },
             programs: Vec::new(),
+            snapshots: Vec::new(),
             iterations: Vec::new(),
             swept: config.sweep.is_some(),
         }
@@ -1405,6 +1428,31 @@ fn merge_programs(
     None
 }
 
+/// Add one iteration's snapshots to the run's. A cached snapshot read with
+/// different bytes than an earlier iteration loaded was edited mid-run; one
+/// this iteration fetched (`overwrite = true`) replaces the earlier record,
+/// since the file on disk is now what it wrote.
+fn merge_snapshots(
+    run: &mut BTreeMap<String, LoadedSnapshot>,
+    iteration: &BTreeMap<String, LoadedSnapshot>,
+) -> Option<String> {
+    for (path, snapshot) in iteration {
+        match run.get(path) {
+            Some(earlier) if earlier.sha256 != snapshot.sha256 && !snapshot.fetched => {
+                return Some(format!(
+                    "account snapshot {path} changed during the run: it had sha256 {} in an earlier iteration and {} now; edit snapshots before the run, not during",
+                    earlier.sha256, snapshot.sha256
+                ));
+            }
+            Some(earlier) if earlier.sha256 == snapshot.sha256 => {}
+            _ => {
+                run.insert(path.clone(), snapshot.clone());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1433,6 +1481,32 @@ mod tests {
             "{message}"
         );
         assert_eq!(run["Pool111"].sha256, "aa");
+    }
+
+    #[test]
+    fn a_snapshot_edited_between_iterations_fails_the_run_but_a_refetch_does_not() {
+        let snapshot = |sha256: &str, fetched| LoadedSnapshot {
+            path: "fork-cache/mainnet/Pool.json".to_owned(),
+            sha256: sha256.to_owned(),
+            fetched,
+        };
+        let key = "fork-cache/mainnet/Pool.json".to_owned();
+        let mut run = BTreeMap::new();
+        let first = BTreeMap::from([(key.clone(), snapshot("aa", true))]);
+        assert_eq!(merge_snapshots(&mut run, &first), None);
+        let cached = BTreeMap::from([(key.clone(), snapshot("aa", false))]);
+        assert_eq!(merge_snapshots(&mut run, &cached), None);
+
+        let refetched = BTreeMap::from([(key.clone(), snapshot("bb", true))]);
+        assert_eq!(merge_snapshots(&mut run, &refetched), None);
+        assert_eq!(
+            run[&key].sha256, "bb",
+            "the record follows the file a fetch wrote"
+        );
+
+        let edited = BTreeMap::from([(key.clone(), snapshot("cc", false))]);
+        let message = merge_snapshots(&mut run, &edited).expect("an edited cache is refused");
+        assert!(message.contains("changed during the run"), "{message}");
     }
 
     fn tx(label: &str, ok: bool) -> TxOutcome {
