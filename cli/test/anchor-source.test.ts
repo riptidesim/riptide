@@ -13,6 +13,7 @@ import { GenericIdlSchema } from "../src/sim/idl.js";
 import { validateAdapter } from "../src/schemas/adapter.js";
 
 const REPO_ROOT = path.resolve(process.cwd(), "..");
+const IDL_INSTRUCTIONS = ["initialize", "contribute"];
 
 const LIB_RS = `
 #[program]
@@ -75,13 +76,51 @@ pub struct Contribute<'info> {
 `;
 
 test("init and init_if_needed accounts are read per instruction from Anchor source", () => {
-  const created = accountsCreatedByInstruction(readAnchorFacts([LIB_RS, INSTRUCTIONS_RS]));
+  const created = accountsCreatedByInstruction(readAnchorFacts([LIB_RS, INSTRUCTIONS_RS], IDL_INSTRUCTIONS));
   assert.deepEqual([...(created.get("initialize") ?? [])].sort(), ["fundraiser", "vault"]);
   assert.deepEqual([...(created.get("contribute") ?? [])], ["contributor_account"]);
 });
 
+test("only the IDL's instructions are instructions: a helper sharing their Context is not", () => {
+  // The escrow shape: each instruction delegates to helpers that take its Context.
+  const lib = `
+#[program]
+pub mod escrow {
+    use super::*;
+    pub fn make_offer(context: Context<MakeOffer>, id: u64) -> Result<()> {
+        instructions::make_offer::save_offer(context, id)
+    }
+    pub fn take_offer(context: Context<TakeOffer>) -> Result<()> {
+        instructions::take_offer::withdraw_and_close_vault(context)
+    }
+}`;
+  const helpers = `
+#[derive(Accounts)]
+pub struct MakeOffer<'info> {
+    #[account(mut)]
+    pub maker: Signer<'info>,
+    #[account(init, payer = maker, space = 8)]
+    pub offer: Account<'info, Offer>,
+}
+#[derive(Accounts)]
+pub struct TakeOffer<'info> {
+    #[account(mut)]
+    pub taker: Signer<'info>,
+    #[account(init_if_needed, payer = taker, associated_token::mint = mint, associated_token::authority = taker)]
+    pub taker_token_account_a: Account<'info, TokenAccount>,
+}
+pub fn save_offer(context: Context<MakeOffer>, id: u64) -> Result<()> { Ok(()) }
+pub fn withdraw_and_close_vault(ctx: Context<TakeOffer>) -> Result<()> { Ok(()) }
+pub fn handler(ctx: Context<TakeOffer>) -> Result<()> { Ok(()) }`;
+
+  const created = accountsCreatedByInstruction(readAnchorFacts([lib, helpers], ["makeOffer", "take_offer"]));
+
+  assert.deepEqual([...created.keys()].sort(), ["make_offer", "take_offer"]);
+  assert.deepEqual([...(created.get("take_offer") ?? [])], ["taker_token_account_a"]);
+});
+
 test("source that is not Anchor yields nothing, so setup gaps stay as they are", () => {
-  assert.equal(readAnchorFacts(["fn main() {}"]).instructions.size, 0);
+  assert.equal(readAnchorFacts(["fn main() {}"], IDL_INSTRUCTIONS).instructions.size, 0);
 });
 
 async function fundraiserRepo(): Promise<string> {
@@ -131,7 +170,7 @@ test("an account a mapped instruction creates is no setup gap; one an unmapped i
 });
 
 test("token accounts and mints the program never creates get the runtime helper that creates them", async () => {
-  const facts = readAnchorFacts([LIB_RS, INSTRUCTIONS_RS]);
+  const facts = readAnchorFacts([LIB_RS, INSTRUCTIONS_RS], IDL_INSTRUCTIONS);
   const contribute = facts.instructions.get("contribute")!;
   assert.deepEqual(contribute.find((field) => field.name === "mint_to_raise")?.token, { kind: "mint" });
   assert.deepEqual(contribute.find((field) => field.name === "contributor_ata")?.token, {
@@ -171,7 +210,7 @@ test("a token account a mapped instruction creates empty still needs a funded on
     "#[account(mut, associated_token::mint = mint_to_raise, associated_token::authority = contributor)]",
     "#[account(init_if_needed, payer = contributor, associated_token::mint = mint_to_raise, associated_token::authority = contributor)]"
   );
-  const facts = readAnchorFacts([LIB_RS, source]);
+  const facts = readAnchorFacts([LIB_RS, source], IDL_INSTRUCTIONS);
   assert.deepEqual([...accountsCreatedByInstruction(facts).get("contribute")!].sort(), ["contributor_account", "contributor_ata"]);
 
   const root = await fundraiserRepo();

@@ -32,20 +32,33 @@ export interface AnchorProgramFacts {
 
 export const NO_ANCHOR_FACTS: AnchorProgramFacts = { instructions: new Map() };
 
-export function readAnchorFacts(sources: readonly string[]): AnchorProgramFacts {
+/**
+ * `instructions` are the names the IDL declares: a function taking a
+ * `Context<T>` is an instruction only under one of those names, so a helper
+ * the instruction delegates to (`save_offer(ctx)`, every module's
+ * `handler(ctx)`) is never read as one.
+ */
+export function readAnchorFacts(sources: readonly string[], instructions: readonly string[]): AnchorProgramFacts {
+  const declared = new Set(instructions.map(instructionKey));
   const code = sources.map(stripComments);
   const structs = new Map<string, AnchorAccountField[]>();
   for (const source of code) {
     for (const [name, fields] of accountsStructs(source)) structs.set(name, fields);
   }
-  const instructions = new Map<string, AnchorAccountField[]>();
+  const read = new Map<string, AnchorAccountField[]>();
   for (const source of code) {
     for (const [instruction, struct] of instructionContexts(source)) {
+      if (!declared.has(instructionKey(instruction))) continue;
       const fields = structs.get(struct);
-      if (fields) instructions.set(instruction, fields);
+      if (fields) read.set(instruction, fields);
     }
   }
-  return { instructions };
+  return { instructions: read };
+}
+
+/** `make_offer` in Rust is `make_offer` or `makeOffer` in an IDL. */
+function instructionKey(name: string): string {
+  return name.replace(/[-_]/g, "").toLowerCase();
 }
 
 /** Per instruction, the accounts it creates. */
@@ -65,8 +78,24 @@ export function accountsCreatedByInstruction(facts: AnchorProgramFacts): Map<str
 export async function readAnchorProgramFacts(idlPath: string): Promise<AnchorProgramFacts> {
   const root = anchorRoot(path.dirname(path.resolve(idlPath)));
   if (!root) return NO_ANCHOR_FACTS;
+  const instructions = await idlInstructionNames(idlPath);
+  if (instructions.length === 0) return NO_ANCHOR_FACTS;
   const files = await rustFiles(path.join(root, "programs"));
-  return readAnchorFacts(await Promise.all(files.map((file) => readFile(file, "utf8").catch(() => ""))));
+  return readAnchorFacts(
+    await Promise.all(files.map((file) => readFile(file, "utf8").catch(() => ""))),
+    instructions
+  );
+}
+
+async function idlInstructionNames(idlPath: string): Promise<string[]> {
+  try {
+    const idl = JSON.parse(await readFile(idlPath, "utf8")) as { instructions?: Array<{ name?: unknown }> };
+    return (idl.instructions ?? []).flatMap((instruction) =>
+      typeof instruction.name === "string" ? [instruction.name] : []
+    );
+  } catch {
+    return [];
+  }
 }
 
 function anchorRoot(start: string): string | undefined {
