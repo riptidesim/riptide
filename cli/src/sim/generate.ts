@@ -151,30 +151,32 @@ export async function generateSim(
   await writeFile(path.join(srcDir, "executor.rs"), renderExecutor(resolved.adapter, idl), "utf8");
   await writeFile(path.join(srcDir, "semantics.rs"), renderSemantics(resolved.adapter, idl), "utf8");
 
+  // The rest of the generated set goes with them, refresh included: the
+  // semantics.rs just written calls into main.rs and the runtime, so an older
+  // copy of either would leave a crate that does not build, or never runs a
+  // check the adapter declares.
+  const runtimeSource = resolveRuntimeSource();
+  if (!runtimeSource) {
+    throw new SimGenerateError(
+      "guided simulation runtime crates were not found in the source checkout or packaged CLI runtime",
+      "sim_runtime_missing",
+      "reinstall the pinned Engine; its package ships the guided-sim runtime crates"
+    );
+  }
+  const runtimePaths = await materializeRuntime(outDir, runtimeSource);
+  await writeFile(manifestPath, renderCargoToml(simCrateName(resolved.path), runtimePaths), "utf8");
+  await writeFile(
+    path.join(srcDir, "main.rs"),
+    renderMain(resolved.adapter, {
+      adapterPath: resolved.path,
+      idlProgramId: idl.address,
+      programSoPath
+    }),
+    "utf8"
+  );
+  await copyRuntimeLockfile(outDir, runtimeSource);
+
   if (!options.regenTypesOnly) {
-    const runtimeSource = resolveRuntimeSource();
-    if (!runtimeSource) {
-      throw new SimGenerateError(
-        "guided simulation runtime crates were not found in the source checkout or packaged CLI runtime",
-        "sim_runtime_missing",
-        "reinstall the pinned Engine; its package ships the guided-sim runtime crates"
-      );
-    }
-    const runtimePaths = await materializeRuntime(outDir, runtimeSource);
-    await writeFile(
-      manifestPath,
-      renderCargoToml(simCrateName(resolved.path), runtimePaths),
-      "utf8"
-    );
-    await writeFile(
-      path.join(srcDir, "main.rs"),
-      renderMain(resolved.adapter, {
-        adapterPath: resolved.path,
-        idlProgramId: idl.address,
-        programSoPath
-      }),
-      "utf8"
-    );
     const genesis = planGenesis(resolved.adapter, idl, await readAnchorProgramFacts(idlPath));
     const flowsPath = path.join(srcDir, "flows.rs");
     // The stub written while the adapter mapped no action is not the author's:
@@ -229,7 +231,6 @@ export async function generateSim(
     await writeIfFirst(path.join(servicesDir, "mod.rs"), renderServicesMod(), forceUserOwned);
     await writeIfFirst(path.join(servicesDir, "oracle.rs"), renderOracleService(), forceUserOwned);
     await writeIfFirst(bootstrapManifestPath, renderBootstrapManifest(), forceUserOwned);
-    await copyRuntimeLockfile(outDir, runtimeSource);
   }
 
   return {

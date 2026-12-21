@@ -121,8 +121,9 @@ with only Rust and Cargo present, can be committed alongside the
 program, and survives Engine upgrades.
 
 `riptide sim refresh` replaces only the generated files (`types.rs`,
-`accounts.rs`) after an IDL or account-list change, preserving the
-project-owned files. See [guided simulations](guided-sim.md) for the
+`accounts.rs`, `executor.rs`, `semantics.rs`, `main.rs`, the manifest, the
+lockfile and the vendored runtime) after an IDL or account-list change,
+preserving the project-owned files. See [guided simulations](guided-sim.md) for the
 full ownership rules and the `Riptide.toml` schema.
 
 ## The `riptide-sim` runtime
