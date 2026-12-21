@@ -91,9 +91,12 @@ test("sim generate scaffolds a Firing Check violation for each invariant", async
 
   const mainRs = await readFile(path.join(result.dir, "src", "main.rs"), "utf8");
   const violationsRs = await readFile(path.join(result.dir, "src", "violations.rs"), "utf8");
+  const semanticsRs = await readFile(path.join(result.dir, "src", "semantics.rs"), "utf8");
   assert.match(mainRs, /mod violations;/);
+  assert.match(mainRs, /mod semantics;/);
+  assert.match(violationsRs, /crate::semantics::firing_checks\(sim\)/);
   assert.match(mainRs, /#\[violations\]\s+fn violations\(&mut self\) -> Vec<riptide_sim::FiringCheck> \{\s+violations::declare\(self\)/);
-  const declared = [...violationsRs.matchAll(/FiringCheck::new\(\s+"([^"]+)",\s+Violation::zero_field\(/g)].map(
+  const declared = [...semanticsRs.matchAll(/FiringCheck::new\(\s+"([^"]+)",\s+Violation::zero_field\(/g)].map(
     (match) => match[1]
   );
   assert.deepEqual(declared, [
@@ -119,8 +122,8 @@ test("sim generate declares only the generic Floor Invariant when the adapter de
   const root = await mkdtemp(path.join(os.tmpdir(), "riptide-sim-gen-no-violations-"));
   const result = await generateQuiet(root, derivableAdapter);
 
-  const violationsRs = await readFile(path.join(result.dir, "src", "violations.rs"), "utf8");
-  const declared = [...violationsRs.matchAll(/FiringCheck::new\(\s+"([^"]+)"/g)].map((match) => match[1]);
+  const semanticsRs = await readFile(path.join(result.dir, "src", "semantics.rs"), "utf8");
+  const declared = [...semanticsRs.matchAll(/FiringCheck::new\(\s+"([^"]+)"/g)].map((match) => match[1]);
   assert.deepEqual(declared, ["supply_covers_balances"]);
 });
 

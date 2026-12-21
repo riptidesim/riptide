@@ -116,10 +116,12 @@ This scaffolds `.riptide/sim` with `Riptide.toml`, `src/flows.rs`,
 invariant, see [firing-check.md](./firing-check.md)), generated `types.rs` / `accounts.rs`, a `services/`
 directory and `setup-gaps.json`, which names every tick-0 seam the Engine
 refused to invent. Setup code carries `TODO(setup)` markers where pre-tick-0
-state must exist. `types.rs`, `accounts.rs` and `executor.rs` (the persona
-roster and the executor for every mapped instruction) are rewritten from the
-adapter on every generate: change personas or mappings in the adapter and
-rerun `riptide sim generate`, never by editing them. Put the tick-0 setup,
+state must exist. `types.rs`, `accounts.rs`, `executor.rs` (the persona
+roster and the executor for every mapped instruction) and `semantics.rs` (the
+adapter's `[semantics]` invariants and the family's Floor Invariants, with
+their Firing Checks) are rewritten from the adapter on every generate: change
+personas, mappings or `[semantics]` in the adapter and rerun
+`riptide sim generate`, never by editing them. Put the tick-0 setup,
 authored actions, dynamic account resolution and service models under
 `flows.rs`, `invariants.rs`, `violations.rs` and `services/`, which generate
 writes once and then preserves.
@@ -204,7 +206,9 @@ weight 0 is never drawn. A fired trigger's response is taken outright. Read
 or `.riptide/personas/` in user repos.
 
 `riptide sim generate` wires the family's Floor Invariants into
-`invariants.rs` and `violations.rs` from the adapter's `[semantics].class`,
+`semantics.rs` from the adapter's `[semantics].class`; `invariants.rs` and
+`violations.rs` call it first, then run your own. A `[semantics]` block added
+after you wrote your invariants reaches the sim on the next generate,
 and lists them under `data.floor_invariants` with whether each is `wired`
 (see [family-library.md](./family-library.md)). Keep every one. To fit one to
 the program's units, declare a `[[semantics.invariants]]` entry with its ID as

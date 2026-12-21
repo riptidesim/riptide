@@ -43,6 +43,7 @@ flowchart TB
     subgraph Code["Guided-sim crate — project-owned Rust"]
         F["flows.rs — protocol behavior"]
         I["invariants.rs — checks"]
+        SE["semantics.rs — generated semantic and Floor Invariants"]
         V["violations.rs — Firing Check injections"]
         S["services/ — local oracle/orderbook models"]
         M["Riptide.toml — bootstrap manifest"]
@@ -65,6 +66,8 @@ flowchart TB
    at `.riptide/sim/`. Generated `types.rs` (typed IDL builders),
    `accounts.rs` (address storage) and `executor.rs` (the persona roster and
    the executor that turns each persona action into its mapped instruction)
+   and `semantics.rs` (the adapter's `[semantics]` invariants and the
+   family's Floor Invariants, with their Firing Checks)
    are rewritten from the adapter on every generate, so an adapter change
    always reaches the sim; `flows.rs`,
    `invariants.rs`, `violations.rs`, `types_ext.rs`, and `services/` are
@@ -103,8 +106,9 @@ the adapter and its IDL and writes the crate:
     ├── accounts.rs     — generated address-storage fields
     ├── executor.rs     — generated personas and instruction executor
     ├── flows.rs        — project-owned tick-0 setup and per-flow behavior
-    ├── invariants.rs   — project-owned checks
-    ├── violations.rs   — project-owned Firing Check violations
+    ├── semantics.rs    — generated semantic and Floor Invariants, with their Firing Checks
+    ├── invariants.rs   — project-owned checks, after semantics.rs
+    ├── violations.rs   — project-owned Firing Check violations, after semantics.rs
     └── services/       — project-owned local service models
 ```
 
@@ -409,10 +413,10 @@ text output without it is a debugging aid for contributors.
   each of its Floor Invariants with the expression the sim checks and whether
   it is `wired`. The Floor Invariants live in `cli/src/sim/floor-invariants.ts`,
   one set per family, each reading only the derived observations the
-  family's semantic class requires. `invariants.rs` checks every wired one
+  family's semantic class requires. `semantics.rs` checks every wired one
   the adapter does not already declare (an adapter invariant with a Floor
-  Invariant's ID adapts it), and `violations.rs` declares a Firing Check for
-  every one; an unwired Floor Invariant's check cannot be applied, so it
+  Invariant's ID adapts it) and declares a Firing Check for every one;
+  `invariants.rs` and `violations.rs` call it before the Skill's own; an unwired Floor Invariant's check cannot be applied, so it
   reports `did-not-fire` until the adapter declares its class.
   `data.unchecked_invariants` lists each declared or wired Floor Invariant
   the sim leaves out, with the reason: a role field it reads that neither the

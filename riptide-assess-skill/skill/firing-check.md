@@ -44,8 +44,10 @@ writing a larger amount into the attacker's token account.
    - a conservation invariant: skip one transfer inside a flow;
    - a price or peg invariant: perturb the oracle price outside the band.
 2. Declare it in `.riptide/sim/src/violations.rs`, one `FiringCheck` per
-   invariant. `riptide sim generate` scaffolds one that zeroes the first field
-   the invariant reads; replace it with the violation from step 1:
+   invariant of yours, added to the generated ones `declare` starts from.
+   For a semantic or Floor Invariant, `semantics.rs` scaffolds one that zeroes
+   the first field it reads; to inject the violation from step 1 instead,
+   drop the generated entry by name in `declare` and push yours:
    `Violation::zero_field(account, offset, width)`,
    `Violation::perturb_pyth_price(oracle, drop_bps)`,
    `Violation::skip_transfer(source, destination, amount)`, or

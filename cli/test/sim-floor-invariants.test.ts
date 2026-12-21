@@ -46,12 +46,12 @@ async function generate(adapter: string): Promise<Generated> {
   const src = path.join(cwd, ".riptide", "sim", "src");
   return {
     floors: envelope.data.floor_invariants,
-    invariantsRs: await readFile(path.join(src, "invariants.rs"), "utf8"),
-    violationsRs: await readFile(path.join(src, "violations.rs"), "utf8")
+    invariantsRs: await readFile(path.join(src, "semantics.rs"), "utf8"),
+    violationsRs: await readFile(path.join(src, "semantics.rs"), "utf8")
   };
 }
 
-/** The invariants `invariants.rs` evaluates, by name and expression. */
+/** The invariants `semantics.rs` evaluates, by name and expression. */
 function checked(invariantsRs: string): Map<string, string> {
   return new Map(
     [...invariantsRs.matchAll(/descriptor\.invariant\("([^"]+)", "((?:[^"\\]|\\.)*)"/g)].map((match) => [
@@ -61,7 +61,7 @@ function checked(invariantsRs: string): Map<string, string> {
   );
 }
 
-/** The invariants `violations.rs` declares a Firing Check for. */
+/** The invariants `semantics.rs` declares a Firing Check for. */
 function firingChecks(violationsRs: string): string[] {
   return [...violationsRs.matchAll(/FiringCheck::new\(\s+"([^"]+)"/g)].map((match) => match[1]!);
 }
@@ -144,11 +144,11 @@ test("sim generate --json: each family's Floor Invariants are wired into the gen
     );
     const evaluated = checked(invariantsRs);
     for (const floor of floors.invariants) {
-      assert.equal(evaluated.get(floor.id), floor.expr, `${family}: invariants.rs does not check ${floor.id}`);
+      assert.equal(evaluated.get(floor.id), floor.expr, `${family}: semantics.rs does not check ${floor.id}`);
     }
     const declared = firingChecks(violationsRs);
     for (const id of ids) {
-      assert.ok(declared.includes(id), `${family}: violations.rs declares no Firing Check for ${id}`);
+      assert.ok(declared.includes(id), `${family}: semantics.rs declares no Firing Check for ${id}`);
     }
     assert.match(violationsRs, /\/\/ Floor Invariant: /);
   }
@@ -207,4 +207,38 @@ test("sim generate --json: an adapter with no [semantics] gets the generic Floor
   assert.deepEqual(firingChecks(violationsRs), ["supply_covers_balances"]);
   assert.match(violationsRs, /"Floor Invariant not wired"/);
   assert.match(violationsRs, /declare \[semantics\] with class = \\"token\.v1\\"/);
+});
+
+test("sim generate --json: [semantics] added after the agent wrote its own invariants reaches the sim", async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "riptide-floor-later-"));
+  const drive = async (adapter: string) => {
+    let stdout = "";
+    const exitCode = await runSimGenerate(
+      { adapter, json: true },
+      { cwd, stdoutWrite: (chunk) => void (stdout += chunk), stderrWrite: () => {} } satisfies CommandIO
+    );
+    assert.equal(exitCode, 0, stdout);
+    return JSON.parse(stdout) as { data: { warnings: string[] } };
+  };
+  const src = path.join(cwd, ".riptide", "sim", "src");
+  await drive(path.join(DERIVABLE, "adapter.toml"));
+  const mine = (await readFile(path.join(src, "invariants.rs"), "utf8")).replace(
+    "    Ok(())",
+    '    sim.world.record_invariant_fire("my_conservation_law");\n    Ok(())'
+  );
+  await writeFile(path.join(src, "invariants.rs"), mine, "utf8");
+
+  const again = await drive(await derivableWith(TOKEN_SEMANTICS));
+
+  assert.equal(await readFile(path.join(src, "invariants.rs"), "utf8"), mine, "the agent's invariants are kept");
+  assert.deepEqual(again.data.warnings, []);
+  const semantics = await readFile(path.join(src, "semantics.rs"), "utf8");
+  assert.equal(checked(semantics).get("supply_covers_balances"), "mint_supply >= source_balance + destination_balance");
+
+  // Files from before semantics.rs existed are kept, with a warning naming the two calls to add.
+  await writeFile(path.join(src, "invariants.rs"), "pub fn check() {}\n", "utf8");
+  await writeFile(path.join(src, "violations.rs"), "pub fn declare() {}\n", "utf8");
+  const legacy = await drive(await derivableWith(TOKEN_SEMANTICS));
+  assert.equal(legacy.data.warnings.length, 1);
+  assert.match(legacy.data.warnings[0]!, /crate::semantics::check\(sim\)\?;.*crate::semantics::firing_checks\(sim\)/);
 });

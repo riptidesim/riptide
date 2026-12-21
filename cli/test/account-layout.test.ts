@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 
 import { AccountLayouts } from "../src/sim/account-layout.js";
 import { GenericIdlSchema } from "../src/sim/idl.js";
-import { renderInvariants, uncheckedInvariants } from "../src/sim/render-invariants.js";
+import { renderSemantics, uncheckedInvariants } from "../src/sim/render-invariants.js";
 import { LAYOUT_FIELD_TYPES, SemanticFieldTypeSchema, type Adapter } from "../src/schemas/adapter.js";
 
 /** Anchor 1.x: accounts carry a discriminator, their fields live under `types`. */
@@ -77,19 +77,19 @@ function ammAdapter(fields: Record<string, string>): Adapter {
 }
 
 test("the stored type sets the read width, whatever type the role declares", () => {
-  const rendered = renderInvariants(ammAdapter({ fee: "u64" }), ANCHOR_1);
+  const rendered = renderSemantics(ammAdapter({ fee: "u64" }), ANCHOR_1);
   assert.match(rendered, /sim\.world\.read_uint\(&addr, 72, 2\)/);
 });
 
 test("generated invariants read a u16 field at its Anchor 1.x offset with a 2-byte read", () => {
-  const rendered = renderInvariants(ammAdapter({ fee: "u16" }), ANCHOR_1);
+  const rendered = renderSemantics(ammAdapter({ fee: "u16" }), ANCHOR_1);
   assert.match(rendered, /sim\.world\.read_uint\(&addr, 72, 2\)/);
   assert.doesNotMatch(rendered, /defaulting to 0/);
   assert.match(rendered, /descriptor\.invariant\("fee_bounded"/);
 });
 
 test("an invariant whose field has no layout is not wired, and nothing reads offset 0", () => {
-  const rendered = renderInvariants(ammAdapter({ fee_rate: "u16" }), ANCHOR_1);
+  const rendered = renderSemantics(ammAdapter({ fee_rate: "u16" }), ANCHOR_1);
   assert.doesNotMatch(rendered, /, 0, \d\)/);
   assert.doesNotMatch(rendered, /descriptor\.invariant\("fee_bounded"/);
   assert.match(rendered, /fee_bounded is not checked: it reads amm\.fee_rate/);
@@ -98,7 +98,7 @@ test("an invariant whose field has no layout is not wired, and nothing reads off
 test("an invariant that reads a role field the adapter never declares is not checked", () => {
   const adapter = ammAdapter({ fee: "u16" });
   adapter.semantics!.derived = { fee_bps: "fee_config.fee_rate" };
-  const rendered = renderInvariants(adapter, ANCHOR_1);
+  const rendered = renderSemantics(adapter, ANCHOR_1);
   assert.doesNotMatch(rendered, /descriptor\.invariant\("fee_bounded"/);
   assert.match(rendered, /fee_config\.fee_rate \(no such role field in \[semantics\.roles\]\)/);
 });

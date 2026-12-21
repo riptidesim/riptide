@@ -18,7 +18,7 @@ import {
   type SetupGapsReport
 } from "./setup-gaps.js";
 import { renderBootstrapManifest } from "./render-manifest.js";
-import { renderInvariants, renderViolations, uncheckedInvariants } from "./render-invariants.js";
+import { renderInvariants, renderSemantics, renderViolations, uncheckedInvariants } from "./render-invariants.js";
 import { renderExecutor, renderFlows } from "./render-flows.js";
 import {
   renderMain,
@@ -135,6 +135,7 @@ export async function generateSim(
   await writeFile(path.join(srcDir, "accounts.rs"), renderAccounts(resolved.adapter), "utf8");
   // Derived from the adapter and IDL like the builders, so refresh rewrites it too.
   await writeFile(path.join(srcDir, "executor.rs"), renderExecutor(resolved.adapter, idl), "utf8");
+  await writeFile(path.join(srcDir, "semantics.rs"), renderSemantics(resolved.adapter, idl), "utf8");
 
   if (!options.regenTypesOnly) {
     const runtimeSource = resolveRuntimeSource();
@@ -182,16 +183,26 @@ export async function generateSim(
     setupGapsPath = path.join(outDir, SETUP_GAPS_FILENAME);
     await writeFile(setupGapsPath, renderSetupGapsJson(setupGaps), "utf8");
     writeSummary(renderSetupGapsSummary(setupGaps, setupGapsPath));
-    await writeIfFirst(
-      path.join(srcDir, "invariants.rs"),
-      renderInvariants(resolved.adapter, idl),
-      forceUserOwned
-    );
-    await writeIfFirst(
-      path.join(srcDir, "violations.rs"),
-      renderViolations(resolved.adapter, idl),
-      forceUserOwned
-    );
+    const invariantsPath = path.join(srcDir, "invariants.rs");
+    const violationsPath = path.join(srcDir, "violations.rs");
+    const invariantsAuthored = existsSync(invariantsPath) && !forceUserOwned;
+    await writeIfFirst(invariantsPath, renderInvariants(), forceUserOwned);
+    await writeIfFirst(violationsPath, renderViolations(), forceUserOwned);
+    if (invariantsAuthored) {
+      const unlinked = [
+        ...(!(await readFile(invariantsPath, "utf8")).includes("semantics::check")
+          ? ["`crate::semantics::check(sim)?;` at the start of `check` in src/invariants.rs"]
+          : []),
+        ...(!(await readFile(violationsPath, "utf8")).includes("semantics::firing_checks")
+          ? ["the entries of `crate::semantics::firing_checks(sim)` in what `declare` returns in src/violations.rs"]
+          : [])
+      ];
+      if (unlinked.length > 0) {
+        warnings.push(
+          `src/invariants.rs and src/violations.rs predate src/semantics.rs, so the adapter's [semantics] and Floor Invariants are not checked: add ${unlinked.join(" and ")}. Delete any copy of the generated semantic check those files still hold.`
+        );
+      }
+    }
     // Pin the sim crate's toolchain so a case-study root that pins an older
     // channel (for its own program build) doesn't break the sim's edition2024
     // dependency tree via cargo's upward rust-toolchain.toml resolution.

@@ -48,6 +48,7 @@ adapter. By default it lands at `.riptide/sim/`:
     ├── types.rs
     ├── accounts.rs
     ├── executor.rs
+    ├── semantics.rs
     ├── flows.rs
     ├── invariants.rs
     ├── violations.rs
@@ -216,8 +217,8 @@ is another iteration, and `sim debug` refuses a swept sim without them.
 ## Refresh generated files
 
 After an IDL or adapter account-list change, `sim refresh` regenerates
-only the generated files. It replaces `types.rs` and `accounts.rs` and
-preserves `flows.rs`, `invariants.rs`, `violations.rs`, `types_ext.rs`, and
+only the generated files. It replaces `types.rs`, `accounts.rs`,
+`executor.rs` and `semantics.rs` and preserves `flows.rs`, `invariants.rs`, `violations.rs`, `types_ext.rs`, and
 `services/`. `types_ext.rs` holds hand-written builders or IDL type overrides
 that must survive refresh. `--force-generated` also replaces the
 project-owned files, for a clean slate.
