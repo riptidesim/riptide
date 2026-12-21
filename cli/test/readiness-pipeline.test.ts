@@ -178,6 +178,17 @@ test("a sim crate generated with --dir outside .riptide/sim is found", async () 
   assert.ok(report.evidence.some((e) => e.key === "sim_crate" && e.present && e.paths.includes(".riptide/lending/Riptide.toml")));
 });
 
+test("a crate nested deep under .riptide/ is found with its surface", async () => {
+  const root = await repoAtStage("adapter");
+  const scenario = path.join("experiments", "lending", "v2", "scenarios", "baseline");
+  await putCrate(root, path.join(scenario, "sim"), 1);
+  const runs = path.join(root, ".riptide", scenario, "runs", "first");
+  await put(path.join(runs, "risk-surface.json"), JSON.stringify({ surface_digest: "deep" }), 2);
+  await put(path.join(runs, "campaign-summary.json"), JSON.stringify({ guided_sim_crate: "../../sim" }), 2);
+  const { report } = await inspectAndAnalyzeReadiness(root);
+  assert.equal(report.support.current, "L5", JSON.stringify(report.support.partialReasons));
+});
+
 test("a surface counts only for the sim crate whose sweep built it", async () => {
   const root = await repoAtStage("assessment");
   await putCrate(root, "lending", 1);

@@ -220,8 +220,8 @@ simulation runs:
   `readiness.v2` levels are L0 candidate, L1 local repo, L2 build
   artifacts, L3 a `.riptide` adapter that loads, L4 a generated sim crate
   (`Riptide.toml`), L5 a risk surface (`risk-surface.json`) and L6 an
-  assessment (`assessment.json`); each output is found anywhere under
-  `.riptide/`, and `nextActions[0]` is the command for the first missing
+  assessment (`assessment.json`); each output is found up to 12
+  directories below `.riptide/`, and `nextActions[0]` is the command for the first missing
   stage. A stage counts only when its output is current: a sim crate older
   than its adapter, program `.so` or IDL (the adapter named in its
   `setup-gaps.json`), a risk surface older than the sim crate's sources, or

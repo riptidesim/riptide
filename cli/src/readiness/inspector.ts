@@ -201,9 +201,9 @@ export interface ReadinessRiptideInspection {
   campaignInputs: ReadinessArtifact[];
   /** Sim crates `riptide sim generate` wrote under `.riptide/`, with what they were generated from. */
   simCrates: ReadinessSimCrateInspection[];
-  /** `risk-surface.json` files `riptide sim surface` wrote anywhere under `.riptide/`. */
+  /** `risk-surface.json` files `riptide sim surface` wrote under `.riptide/`, up to {@link PIPELINE_OUTPUT_MAX_DEPTH} directories deep. */
   riskSurfaces: ReadinessRiskSurfaceInspection[];
-  /** `assessment.json` files `riptide assess` wrote anywhere under `.riptide/`. */
+  /** `assessment.json` files `riptide assess` wrote under `.riptide/`, up to {@link PIPELINE_OUTPUT_MAX_DEPTH} directories deep. */
   assessments: ReadinessAssessmentInspection[];
 }
 
@@ -1020,7 +1020,7 @@ async function inspectGuidedSimManifests(
   // Anywhere under .riptide/, so a crate generated with `--dir` is found too;
   // a sim crate is a Riptide.toml beside a Cargo.toml.
   const files = await findFiles(riptidePath, {
-    maxDepth: 12,
+    maxDepth: PIPELINE_OUTPUT_MAX_DEPTH,
     skipDirs: DEFAULT_SKIP_DIRS,
     include: (filePath, basename) =>
       basename === "Riptide.toml" && existsSync(path.join(path.dirname(filePath), "Cargo.toml")),
@@ -1100,6 +1100,13 @@ async function findAcrossDirs(
   for (const entry of found) byPath.set(entry.path, entry);
   return [...byPath.values()].sort((left, right) => compareCodePoints(left.path, right.path));
 }
+
+/**
+ * How many directories below `.riptide/` a sim crate, a risk surface or an
+ * Assessment is looked for. One limit for all three: a crate found where its
+ * surface is not would ask for a sweep that already ran.
+ */
+const PIPELINE_OUTPUT_MAX_DEPTH = 12;
 
 async function findFiles(root: string, options: FileSearchOptions): Promise<FoundPath[]> {
   const rootStats = await safeStat(root);
@@ -1375,7 +1382,7 @@ async function inspectNamedArtifacts(
   kind: ArtifactKind
 ): Promise<ReadinessArtifact[]> {
   const files = await findFiles(riptidePath, {
-    maxDepth: 5,
+    maxDepth: PIPELINE_OUTPUT_MAX_DEPTH,
     skipDirs: DEFAULT_SKIP_DIRS,
     include: (_filePath, name) => name === basename,
   });
