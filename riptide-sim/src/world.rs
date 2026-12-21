@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, path::Path};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use borsh::{to_vec, BorshDeserialize, BorshSerialize};
 use litesvm::LiteSVM;
 use serde::Serialize;
@@ -497,12 +497,12 @@ impl World {
 
         for pubkey in selected_signers {
             if !self.signers.contains_key(pubkey) {
-                anyhow::bail!(
+                bail!(
                     "transaction `{label}` requested signer {pubkey}, but World has no registered keypair"
                 );
             }
             if *pubkey != admin && !required_signers.contains(pubkey) {
-                anyhow::bail!(
+                bail!(
                     "transaction `{label}` requested signer {pubkey}, but no instruction requires that signer"
                 );
             }
@@ -514,7 +514,7 @@ impl World {
                 continue;
             }
             if !self.signers.contains_key(&pubkey) {
-                anyhow::bail!(
+                bail!(
                     "transaction `{label}` requires signer {pubkey}, but World has no registered keypair"
                 );
             }
@@ -776,7 +776,9 @@ impl World {
 
     /// Creates or overwrites an SPL Token account of `mint` holding `amount`, and
     /// moves the mint's supply by the change in this account's balance, so the
-    /// tokens it holds are tokens the mint issued. Create the mint first.
+    /// tokens it holds are tokens the mint issued. Create the mint first. An
+    /// existing token account of another mint is refused: its tokens would
+    /// vanish while that mint's supply still counted them.
     pub fn spl_token_account(
         &mut self,
         pubkey: Pubkey,
@@ -784,21 +786,30 @@ impl World {
         authority: Pubkey,
         amount: u64,
     ) -> Result<Pubkey> {
-        let previous = self
-            .get_account(&pubkey)
-            .filter(|account| {
-                account.owner == token_program_id()
-                    && account.data.len() >= 72
-                    && account.data[0..32] == mint.to_bytes()
-            })
+        let existing = self.get_account(&pubkey).filter(|account| {
+            account.owner == token_program_id() && account.data.len() == SPL_TOKEN_ACCOUNT_LEN
+        });
+        if let Some(account) = &existing {
+            let held_mint = Pubkey::try_from(&account.data[0..32]).expect("32 bytes");
+            if held_mint != mint {
+                bail!(
+                    "{pubkey} is already a token account of mint {held_mint}: funding it as a token account of {mint} would drop tokens {held_mint} still counts in its supply. Use another address"
+                );
+            }
+        }
+        let previous = existing
             .map(|account| u64::from_le_bytes(account.data[64..72].try_into().expect("8 bytes")))
             .unwrap_or(0);
         let mut mint_account = self
             .get_account(&mint)
-            .filter(|account| account.owner == token_program_id() && account.data.len() >= 82)
+            .filter(|account| {
+                account.owner == token_program_id()
+                    && account.data.len() == SPL_MINT_LEN
+                    && account.data[45] == 1
+            })
             .ok_or_else(|| {
                 anyhow!(
-                    "mint {mint} is not an SPL Token mint: create it with `spl_mint` before funding a token account of it"
+                    "mint {mint} is not an initialized SPL Token mint: create it with `spl_mint` before funding a token account of it"
                 )
             })?;
         let supply = u64::from_le_bytes(mint_account.data[36..44].try_into().expect("8 bytes"));
@@ -1021,8 +1032,52 @@ impl Default for World {
     }
 }
 
+/// The byte lengths of an SPL Token mint and token account.
+const SPL_MINT_LEN: usize = 82;
+const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_token_account_is_not_a_mint_and_keeps_its_mint() {
+        let mut world = World::default();
+        let authority = Pubkey::new_unique();
+        let mint_a = world
+            .spl_mint(Pubkey::new_unique(), authority, 0, 6)
+            .unwrap();
+        let mint_b = world
+            .spl_mint(Pubkey::new_unique(), authority, 0, 6)
+            .unwrap();
+        let account = world
+            .spl_token_account(Pubkey::new_unique(), mint_a, authority, 100)
+            .unwrap();
+
+        let error = world
+            .spl_token_account(account, mint_b, authority, 50)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("already a token account of mint"),
+            "{error}"
+        );
+
+        let error = world
+            .spl_token_account(Pubkey::new_unique(), account, authority, 1)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not an initialized SPL Token mint"),
+            "a 165-byte token account is not a mint: {error}"
+        );
+        assert_eq!(
+            world.get_account(&account).unwrap().data[64..72],
+            100u64.to_le_bytes(),
+            "the refused calls left the account as it was"
+        );
+    }
+
     #[test]
     fn funding_a_token_account_issues_its_tokens_from_the_mint() {
         let mut world = World::default();
