@@ -49,6 +49,8 @@ interface ReadinessFacts {
   validAdapters: ReadinessAdapterInspection[];
   invalidAdapters: ReadinessAdapterInspection[];
   simCratePaths: string[];
+  /** Current sim crates no current risk surface was built from (their Riptide.toml paths). */
+  unrunCratePaths: string[];
   riskSurfacePaths: string[];
   assessmentPaths: string[];
   /** Outputs that exist but were made from inputs that have changed since. */
@@ -145,7 +147,19 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
     .filter((file): file is ReadinessTimedFile => file !== undefined)
     .sort((left, right) => right.mtimeMs - left.mtimeMs)[0];
   const surfaces = currentCrates.length > 0 ? inspection.riptide.riskSurfaces : [];
-  const currentSurfaces = surfaces.filter((surface) => !newestSource || surface.mtimeMs >= newestSource.mtimeMs);
+  const crateDir = (crate: { relativePath: string }) => path.posix.dirname(crate.relativePath);
+  // A surface whose summary names its crate is current when that crate is and
+  // the surface is newer than its sources; one from before summaries named the
+  // crate is judged against every crate's sources.
+  const currentSurfaces = surfaces.filter((surface) => {
+    if (surface.simCrateDir === undefined) return !newestSource || surface.mtimeMs >= newestSource.mtimeMs;
+    const crate = currentCrates.find((entry) => crateDir(entry) === surface.simCrateDir);
+    return crate !== undefined && (!crate.newestSource || surface.mtimeMs >= crate.newestSource.mtimeMs);
+  });
+  const unrunCrates = currentCrates.filter(
+    (crate) =>
+      !currentSurfaces.some((surface) => surface.simCrateDir === undefined || surface.simCrateDir === crateDir(crate))
+  );
   if (currentSurfaces.length === 0 && surfaces.length > 0 && newestSource) {
     stale.riskSurface = { output: surfaces[0]!.relativePath, changed: newestSource.relativePath };
   }
@@ -165,6 +179,7 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
   }
 
   const simCratePaths = uniqueSorted(currentCrates.map((entry) => entry.relativePath));
+  const unrunCratePaths = currentSurfaces.length > 0 ? uniqueSorted(unrunCrates.map((entry) => entry.relativePath)) : [];
   const riskSurfacePaths = uniqueSorted(currentSurfaces.map((entry) => entry.relativePath));
   const assessmentPaths = uniqueSorted(currentAssessments.map((entry) => entry.relativePath));
 
@@ -175,7 +190,7 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
       build_or_program_artifacts: buildArtifactPaths.length > 0,
       riptide_workspace: inspection.riptide.present && validAdapters.length > 0,
       sim_crate: simCratePaths.length > 0,
-      risk_surface: riskSurfacePaths.length > 0,
+      risk_surface: riskSurfacePaths.length > 0 && unrunCratePaths.length === 0,
       assessment: assessmentPaths.length > 0,
     },
     buildArtifactPaths,
@@ -183,6 +198,7 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
     validAdapters,
     invalidAdapters,
     simCratePaths,
+    unrunCratePaths,
     riskSurfacePaths,
     assessmentPaths,
     stale,
@@ -332,6 +348,13 @@ function buildReasons(
       message: `${changed} changed after ${output} was built, so the surface does not reflect the current sim.`,
       evidence: [output, changed],
     });
+  } else if (nextLevel === "L5" && facts.unrunCratePaths.length > 0) {
+    partial.push({
+      code: "risk-surface-missing",
+      layer: "surface",
+      message: `No current risk surface was built from ${facts.unrunCratePaths.join(", ")}: every sim crate needs a sweep of its own.`,
+      evidence: facts.unrunCratePaths,
+    });
   } else if (nextLevel === "L5") {
     partial.push({
       code: "risk-surface-missing",
@@ -387,7 +410,7 @@ function buildNextActions(facts: ReadinessFacts, reasons: ReadinessReason[]): Re
   };
   const adapter =
     facts.stale.simCrate?.adapter ?? facts.validAdapters[0]?.relativePath ?? ".riptide/adapters/<protocol>.toml";
-  const simManifest = facts.simCratePaths[0] ?? facts.stale.simCrate?.output;
+  const simManifest = facts.unrunCratePaths[0] ?? facts.simCratePaths[0] ?? facts.stale.simCrate?.output;
   const simDir = simManifest ? path.posix.dirname(simManifest) : ".riptide/sim";
   const runDir = `${simDir}/artifacts/sweep`;
   const surfaceDir = facts.riskSurfacePaths[0] ? path.posix.dirname(facts.riskSurfacePaths[0]) : runDir;

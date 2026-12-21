@@ -227,6 +227,8 @@ export interface ReadinessRiskSurfaceInspection extends ReadinessArtifact {
   sha256: string;
   /** sha256 of the `campaign-summary.json` beside it, when there is one. */
   summarySha256?: string;
+  /** Root-relative directory of the sim crate whose sweep built it, when its summary names one. */
+  simCrateDir?: string;
 }
 
 export interface ReadinessAssessmentInspection extends ReadinessArtifact {
@@ -1014,10 +1016,13 @@ async function inspectGuidedSimManifests(
   rootPath: string,
   riptidePath: string
 ): Promise<ReadinessArtifact[]> {
-  const files = await findFiles(path.join(riptidePath, "sim"), {
-    maxDepth: 2,
+  // Anywhere under .riptide/, so a crate generated with `--dir` is found too;
+  // a sim crate is a Riptide.toml beside a Cargo.toml.
+  const files = await findFiles(riptidePath, {
+    maxDepth: 4,
     skipDirs: DEFAULT_SKIP_DIRS,
-    include: (_filePath, basename) => basename === "Riptide.toml",
+    include: (filePath, basename) =>
+      basename === "Riptide.toml" && existsSync(path.join(path.dirname(filePath), "Cargo.toml")),
   });
   return files.map((entry) => artifact("guided-sim-manifest", entry.path, rootPath));
 }
@@ -1318,17 +1323,30 @@ async function inspectRiskSurfaces(rootPath: string, riptidePath: string): Promi
     try {
       const [bytes, stats] = await Promise.all([readFile(found.path), stat(found.path)]);
       const summary = await readFile(path.join(path.dirname(found.path), "campaign-summary.json")).catch(() => null);
+      const crate = summary ? summarySimCrate(summary.toString("utf8")) : undefined;
       surfaces.push({
         ...found,
         mtimeMs: stats.mtimeMs,
         sha256: createHash("sha256").update(bytes).digest("hex"),
         ...(summary ? { summarySha256: createHash("sha256").update(summary).digest("hex") } : {}),
+        ...(crate !== undefined
+          ? { simCrateDir: relativeToRoot(rootPath, path.resolve(path.dirname(found.path), crate)) }
+          : {}),
       });
     } catch {
       // Vanished between the walk and the read: not a surface.
     }
   }
   return surfaces;
+}
+
+function summarySimCrate(text: string): string | undefined {
+  try {
+    const crate = (JSON.parse(text) as { guided_sim_crate?: unknown }).guided_sim_crate;
+    return typeof crate === "string" ? crate : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function inspectAssessments(rootPath: string, riptidePath: string): Promise<ReadinessAssessmentInspection[]> {

@@ -297,6 +297,8 @@ export interface EmitCartographyInput {
   positiveControl?: PositiveControlConfig | null;
   /** Declared lifecycle flows; drives the lifecycle-executed gate. */
   lifecycle?: LifecycleConfig | null;
+  /** The sim crate the sweep ran, relative to the output directory, so readiness ties the surface to it. */
+  simCrate?: string;
 }
 
 export interface CartographyArtifacts {
@@ -395,7 +397,8 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     sweep,
     runs,
     runDoc,
-    executionHonesty
+    executionHonesty,
+    ...(input.simCrate !== undefined ? { simCrate: input.simCrate } : {})
   });
 
   const retentionManifest: CampaignRetentionManifest = {
@@ -426,6 +429,7 @@ interface SynthesizeSummaryInput {
   runs: RiskSurfaceRunInput[];
   runDoc: GuidedSimRunDocument;
   executionHonesty: ExecutionHonestyReport;
+  simCrate?: string;
 }
 
 /** Collect the recorded values of one metric key across all iterations. */
@@ -676,6 +680,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     warnings: [],
     claim_boundary: CARTOGRAPHY_CLAIM_BOUNDARY,
     guided_sim_flows: exercisedFlows(input.runDoc),
+    ...(input.simCrate !== undefined ? { guided_sim_crate: input.simCrate } : {}),
     ...withDefined("guided_sim_instructions", exercisedInstructions(input.runDoc)),
     ...withDefined("guided_sim_actors", exercisedActors(input.runDoc)),
     ...refusalsField(refusedTransactions(input.runDoc)),

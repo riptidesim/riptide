@@ -510,14 +510,15 @@ export async function runSimSurface(
     const positiveControl = await readPositiveControlConfig(manifestPath, sweep.name);
     const lifecycle = await readLifecycleConfig(manifestPath);
 
+    const outDir = options.out ? path.resolve(baseCwd, options.out) : path.dirname(simDir);
     const artifacts = buildCartographyArtifacts({
       runDoc,
       sweep,
       cartography,
       positiveControl,
-      lifecycle
+      lifecycle,
+      simCrate: path.relative(outDir, simDir).split(path.sep).join("/") || "."
     });
-    const outDir = options.out ? path.resolve(baseCwd, options.out) : path.dirname(simDir);
     await emitCartographyRoot(artifacts, outDir);
 
     const honesty = artifacts.campaignSummary.execution_honesty;

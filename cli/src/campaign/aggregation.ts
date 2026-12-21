@@ -85,6 +85,11 @@ export interface CampaignSummaryJson {
    * runtime recorded them.
    */
   guided_sim_instructions?: string[];
+  /**
+   * Additive, optional: the sim crate the sweep ran, relative to the directory
+   * holding this summary (`/`-separated). Absent in summaries written before.
+   */
+  guided_sim_crate?: string;
   /** Additive, optional: the actors a successful guided-sim transaction was sent as. */
   guided_sim_actors?: string[];
   /**

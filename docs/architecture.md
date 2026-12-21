@@ -227,8 +227,12 @@ simulation runs:
   `setup-gaps.json`), a risk surface older than the sim crate's sources, or
   an assessment whose `reproduction.hashes.surface_sha256` matches no
   surface on disk, or whose `summary_sha256` no longer matches the
-  `campaign-summary.json` beside that surface, is reported as `sim-crate-stale`, `risk-surface-stale` or
-  `assessment-stale`, and the level drops to the last current stage.
+  `campaign-summary.json` beside that surface, is reported as
+  `sim-crate-stale`, `risk-surface-stale` or `assessment-stale`, and the
+  level drops to the last current stage. A surface's summary names the
+  sim crate whose sweep built it (`guided_sim_crate`), so with several
+  crates each needs a surface of its own, and one never swept is reported
+  as `risk-surface-missing`.
   The health check probes the documented
   toolchain surface (`node`, `npm`, `rustc`, `cargo`, `solana`,
   `cargo-build-sbf`) via `execFile` without spawning a shell, and walks
