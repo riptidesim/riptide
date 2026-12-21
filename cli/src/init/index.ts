@@ -11,6 +11,7 @@ import path from "node:path";
 import type { Protocol } from "./personas-catalog.js";
 import { planDefaultAdapter, renderDefaultAdapter } from "./defaults.js";
 import { readIdlFacts } from "./idl-facts.js";
+import { compareCodePoints } from "../compare.js";
 
 export interface ScaffoldOptions {
   cwd: string;
@@ -183,7 +184,7 @@ function detectProgramsFromArtifacts(cwd: string): ProgramDetection[] {
       source: "artifacts" as const,
       warnings: [] as string[]
     }))
-    .sort((a, b) => a.programName.localeCompare(b.programName, "en-US"));
+    .sort((a, b) => compareCodePoints(a.programName, b.programName));
 }
 
 function safeReaddir(dir: string): string[] {
@@ -259,7 +260,7 @@ function parseAnchorTomlForProgramNames(raw: string): string[] {
 
 function toProgramNames(keys: string[]): string[] {
   return uniqueStrings(keys.map((key) => key.replace(/_/g, "-"))).sort((a, b) =>
-    a.localeCompare(b, "en-US")
+    compareCodePoints(a, b)
   );
 }
 

@@ -12,6 +12,7 @@ import {
   isSupportedSemanticClass,
   validateAdapter,
 } from "../schemas/adapter.js";
+import { compareCodePoints } from "../compare.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -600,7 +601,7 @@ async function inspectAdapters(
   const adapters = await Promise.all(
     files.map((entry) => inspectAdapter(rootPath, entry.path, options))
   );
-  return adapters.sort((left, right) => compareStrings(left.relativePath, right.relativePath));
+  return adapters.sort((left, right) => compareCodePoints(left.relativePath, right.relativePath));
 }
 
 async function inspectAdapter(
@@ -720,10 +721,10 @@ function summarizeAdapter(
 
   const expressionInvariantNames = semanticInvariantRows
     .map((value, index) => readString(asRecord(value)?.["name"]) ?? `semantic-invariant-${index}`)
-    .sort(compareStrings);
+    .sort(compareCodePoints);
   const legacyInvariantNames = legacyInvariantRows
     .map((value, index) => readString(asRecord(value)?.["name"]) ?? `invariant-${index}`)
-    .sort(compareStrings);
+    .sort(compareCodePoints);
 
   return {
     name,
@@ -748,17 +749,17 @@ function summarizeAdapter(
       inferredAssumptionCount: readArray(lineage["inferred_assumptions"]).length,
       unsupportedFieldCount: readArray(lineage["unsupported_fields"]).length,
     },
-    instructions: Object.keys(instructions).sort(compareStrings),
+    instructions: Object.keys(instructions).sort(compareCodePoints),
     actions: uniqueSorted([...Object.keys(actionsTable), ...instructionActions]),
-    accounts: Object.keys(accounts).sort(compareStrings),
+    accounts: Object.keys(accounts).sort(compareCodePoints),
     observations: uniqueSorted([...Object.keys(observations), ...stateMappingObservations]),
     invariants: uniqueSorted([...legacyInvariantNames, ...expressionInvariantNames]),
     ...(semanticClass ? { semanticClass } : {}),
     semanticClassSupported: semanticClass !== undefined && isSupportedSemanticClass(semanticClass),
-    semanticRoles: Object.keys(semanticRoles).sort(compareStrings),
-    derivedObservations: Object.keys(derived).sort(compareStrings),
+    semanticRoles: Object.keys(semanticRoles).sort(compareCodePoints),
+    derivedObservations: Object.keys(derived).sort(compareCodePoints),
     expressionInvariants: expressionInvariantNames,
-    collections: Object.keys(collections).sort(compareStrings),
+    collections: Object.keys(collections).sort(compareCodePoints),
     ...(readString(replay["state_source"]) ? { replayStateSource: readString(replay["state_source"]) } : {}),
     ...(readString(replay["pack_path"]) ? { replayPackPath: readString(replay["pack_path"]) } : {}),
     errorRegistry: {
@@ -834,7 +835,7 @@ async function inspectRunCollections(
   const collections = await Promise.all(
     candidates.map((candidate) => inspectRunCollection(rootPath, candidate))
   );
-  return collections.sort((left, right) => compareStrings(left.relativePath, right.relativePath));
+  return collections.sort((left, right) => compareCodePoints(left.relativePath, right.relativePath));
 }
 
 async function inspectRunCollection(
@@ -893,7 +894,7 @@ async function inspectRunCollection(
     totalsByStatus: readNumberRecord(root["totals_by_status"]),
     totalsByVerdict: readNumberRecord(root["totals_by_verdict"]),
     totalsByCoverage: readNumberRecord(root["totals_by_coverage"]),
-    scenarios: scenarios.sort((left, right) => compareStrings(left.name, right.name)),
+    scenarios: scenarios.sort((left, right) => compareCodePoints(left.name, right.name)),
     evidencePaths,
     hasArtifactReadability: scenarios.some((scenario) => scenario.artifactReadability === "pass"),
     hasStateMovement: scenarios.some((scenario) => scenario.stateMovement === "pass"),
@@ -1085,7 +1086,7 @@ function stackMarkers(
   if (riptide.adapters.length > 0) markers.add("riptide-adapters");
   if (riptide.runCollections.length > 0) markers.add("riptide-run-evidence");
   if (riptide.guidedSimManifests.length > 0) markers.add("riptide-sim-crate");
-  return [...markers].sort(compareStrings);
+  return [...markers].sort(compareCodePoints);
 }
 
 async function findAcrossDirs(
@@ -1097,7 +1098,7 @@ async function findAcrossDirs(
   ).flat();
   const byPath = new Map<string, FoundPath>();
   for (const entry of found) byPath.set(entry.path, entry);
-  return [...byPath.values()].sort((left, right) => compareStrings(left.path, right.path));
+  return [...byPath.values()].sort((left, right) => compareCodePoints(left.path, right.path));
 }
 
 async function findFiles(root: string, options: FileSearchOptions): Promise<FoundPath[]> {
@@ -1113,7 +1114,7 @@ async function findFiles(root: string, options: FileSearchOptions): Promise<Foun
     } catch {
       return;
     }
-    entries.sort((left, right) => compareStrings(left.name, right.name));
+    entries.sort((left, right) => compareCodePoints(left.name, right.name));
     for (const entry of entries) {
       const child = path.join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -1126,7 +1127,7 @@ async function findFiles(root: string, options: FileSearchOptions): Promise<Foun
   }
 
   await walk(root, options.maxDepth);
-  return found.sort((left, right) => compareStrings(left.path, right.path));
+  return found.sort((left, right) => compareCodePoints(left.path, right.path));
 }
 
 async function safeStat(filePath: string): Promise<import("node:fs").Stats | null> {
@@ -1220,16 +1221,13 @@ function isString(value: unknown): value is string {
 }
 
 function uniqueSorted(values: string[]): string[] {
-  return [...new Set(values)].sort(compareStrings);
+  return [...new Set(values)].sort(compareCodePoints);
 }
 
 function compareEntries(left: [string, unknown], right: [string, unknown]): number {
-  return compareStrings(left[0], right[0]);
+  return compareCodePoints(left[0], right[0]);
 }
 
-function compareStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);

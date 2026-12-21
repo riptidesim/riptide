@@ -27,6 +27,7 @@ import {
   type CommandIO
 } from "../contract/index.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
+import { compareCodePoints } from "../compare.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -771,7 +772,7 @@ function aggregateGuidedSimFlows(artifact: JsonRecord): Record<string, number> {
       totals[name] = (totals[name] ?? 0) + count;
     }
   }
-  return Object.fromEntries(Object.entries(totals).sort(([a], [b]) => a.localeCompare(b)));
+  return Object.fromEntries(Object.entries(totals).sort(([a], [b]) => compareCodePoints(a, b)));
 }
 
 function guidedSimTxOutcomes(artifact: JsonRecord): Array<{
@@ -1223,7 +1224,7 @@ function renderRetainedCaseReviewMarkdown(
     "| Parameter | Value |",
     "|---|---|"
   ];
-  const parameterEntries = sampledParameters ? Object.entries(sampledParameters).sort(([a], [b]) => a.localeCompare(b)) : [];
+  const parameterEntries = sampledParameters ? Object.entries(sampledParameters).sort(([a], [b]) => compareCodePoints(a, b)) : [];
   if (parameterEntries.length === 0) {
     lines.push("| (none recorded) | - |");
   } else {
@@ -1411,7 +1412,7 @@ function campaignParameterRows(summary: JsonRecord): CampaignParameterRow[] {
   const parameters = objectValue(summary.parameters);
   if (!parameters) return [];
   return Object.entries(parameters)
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => compareCodePoints(a, b))
     .map(([name, raw]) => {
       const row = objectValue(raw) ?? {};
       return {
@@ -1534,7 +1535,7 @@ function stripCampaignRootPrefix(campaignRoot: string, raw: string): string | nu
 function sampledParametersDisplay(value: JsonRecord | null): string {
   if (!value || Object.keys(value).length === 0) return "(none)";
   return Object.entries(value)
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => compareCodePoints(a, b))
     .map(([key, raw]) => `${key}=${String(raw)}`)
     .join(", ");
 }

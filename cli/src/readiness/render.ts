@@ -12,6 +12,7 @@ import type {
   ReadinessGateDefinition,
   ReadinessVerdictDefinition,
 } from "./corpus.js";
+import { compareCodePoints } from "../compare.js";
 
 export interface RenderReadinessMarkdownOptions {
   title?: string;
@@ -313,7 +314,7 @@ function countSummary(values: string[]): string {
   const counts = new Map<string, number>();
   for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
   return [...counts.entries()]
-    .sort(([left], [right]) => compareStrings(left, right))
+    .sort(([left], [right]) => compareCodePoints(left, right))
     .map(([value, count]) => `${value}=${count}`)
     .join(", ");
 }
@@ -329,6 +330,3 @@ function summarizeList(values: string[], max = 4): string {
   return remaining > 0 ? `${head}, ... (+${remaining} more)` : head;
 }
 
-function compareStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}

@@ -20,6 +20,7 @@ import {
 import { ASSESSMENT_SCHEMA_VERSION, type AssessmentModel } from "./model.js";
 import { canonicalJson, type JsonValue } from "../state-pack/json.js";
 import type { CommandError } from "../contract/index.js";
+import { compareCodePoints } from "../compare.js";
 
 export type MetricValue = string | number | boolean | null;
 
@@ -92,7 +93,7 @@ export function computeDelta(previous: LoadedAssessment, current: LoadedAssessme
   const before = metricsOf(previous);
   const after = metricsOf(current);
   const metric_moves = [...new Set([...before.keys(), ...after.keys()])]
-    .sort(byCodePoint)
+    .sort(compareCodePoints)
     .map((metric) => ({ metric, previous: before.get(metric) ?? null, current: after.get(metric) ?? null }))
     .filter((move) => move.previous !== move.current);
 
@@ -104,11 +105,11 @@ export function computeDelta(previous: LoadedAssessment, current: LoadedAssessme
   return {
     previous: previous.name,
     metric_moves,
-    gaps_opened: [...gapsAfter].filter((subject) => !gapsBefore.has(subject)).sort(byCodePoint),
-    gaps_closed: [...gapsBefore].filter((subject) => !gapsAfter.has(subject)).sort(byCodePoint),
+    gaps_opened: [...gapsAfter].filter((subject) => !gapsBefore.has(subject)).sort(compareCodePoints),
+    gaps_closed: [...gapsBefore].filter((subject) => !gapsAfter.has(subject)).sort(compareCodePoints),
     new_instructions: instructionsOf(current.context)
       .filter((instruction) => !known.has(instruction))
-      .sort(byCodePoint)
+      .sort(compareCodePoints)
       .map((instruction) => ({ instruction, exercised: exercised.has(instruction) }))
   };
 }
@@ -151,9 +152,6 @@ function instructionsOf(context: AssessmentContext): string[] {
   return [...context.coverage.instructions.exercised, ...context.coverage.instructions.not_exercised];
 }
 
-function byCodePoint(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 /**
  * The rerun half of the gate. Assessments in one Workspace sit side by side
@@ -217,7 +215,7 @@ async function previousOverSameRegion(
   const earlier = (await readdir(parent, { withFileTypes: true }))
     .filter((entry) => entry.isDirectory() && entry.name < current.name)
     .map((entry) => entry.name)
-    .sort(byCodePoint)
+    .sort(compareCodePoints)
     .reverse();
   for (const name of earlier) {
     if ((await readOptional(path.join(parent, name, ASSESSMENT_CONTEXT_FILE))) === null) continue;

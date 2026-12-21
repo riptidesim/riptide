@@ -28,6 +28,7 @@ import {
   type ReadinessTimedFile,
 } from "./inspector.js";
 import { FAMILIES, FAMILY_CLASS, FLOOR_INVARIANTS } from "../sim/floor-invariants.js";
+import { compareCodePoints } from "../compare.js";
 
 export interface AnalyzeReadinessGapsOptions {
   candidate?: string;
@@ -615,9 +616,6 @@ function relativeToRoot(inspection: ReadinessInspection, filePath: string): stri
 }
 
 function uniqueSorted(values: string[]): string[] {
-  return [...new Set(values)].sort(compareStrings);
+  return [...new Set(values)].sort(compareCodePoints);
 }
 
-function compareStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}

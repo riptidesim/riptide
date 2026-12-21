@@ -1,3 +1,5 @@
+import { compareCodePoints } from "../compare.js";
+
 export const READINESS_SCHEMA_VERSION = "readiness.v2" as const;
 
 export const SUPPORT_LEVEL_IDS = [
@@ -320,7 +322,7 @@ function sortEvidence(values: ReadinessEvidence[]): ReadinessEvidence[] {
       paths: [...entry.paths].sort(),
       notes: [...entry.notes].sort(),
     }))
-    .sort((left, right) => compareStrings(evidenceSortKey(left), evidenceSortKey(right)));
+    .sort((left, right) => compareCodePoints(evidenceSortKey(left), evidenceSortKey(right)));
 }
 
 function sortReasons(values: ReadinessReason[]): ReadinessReason[] {
@@ -329,7 +331,7 @@ function sortReasons(values: ReadinessReason[]): ReadinessReason[] {
       ...entry,
       evidence: entry.evidence ? [...entry.evidence].sort() : undefined,
     }))
-    .sort((left, right) => compareStrings(reasonSortKey(left), reasonSortKey(right)));
+    .sort((left, right) => compareCodePoints(reasonSortKey(left), reasonSortKey(right)));
 }
 
 function sortNextActions(values: ReadinessNextAction[]): ReadinessNextAction[] {
@@ -339,7 +341,7 @@ function sortNextActions(values: ReadinessNextAction[]): ReadinessNextAction[] {
 
 function sortBoundaries(values: ReadinessBoundary[]): ReadinessBoundary[] {
   return [...values].sort((left, right) =>
-    compareStrings(`${left.scope}\u0000${left.description}`, `${right.scope}\u0000${right.description}`)
+    compareCodePoints(`${left.scope}\u0000${left.description}`, `${right.scope}\u0000${right.description}`)
   );
 }
 
@@ -347,7 +349,7 @@ function sortHygieneFindings(
   values: ReadinessSemanticHygieneFinding[]
 ): ReadinessSemanticHygieneFinding[] {
   return [...values].sort((left, right) =>
-    compareStrings(
+    compareCodePoints(
       `${left.severity}\u0000${left.concept}\u0000${left.classification}`,
       `${right.severity}\u0000${right.concept}\u0000${right.classification}`
     )
@@ -362,9 +364,6 @@ function reasonSortKey(entry: ReadinessReason): string {
   return `${entry.layer}\u0000${entry.code}\u0000${entry.message}`;
 }
 
-function compareStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
 
 function sortJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortJsonValue);

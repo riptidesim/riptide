@@ -1,5 +1,6 @@
 import type { SimulationResult } from "../compiler/schema.js";
 import { formatProgramError } from "./events.js";
+import { compareCodePoints } from "../compare.js";
 
 /**
  * Renders a markdown narrative report from a simulation result.
@@ -123,7 +124,7 @@ export function renderNarrative(
 
   const summaryEntries = Object.entries(result.summary as Record<string, SummaryValue>)
     .filter(([key]) => !LIFECYCLE_KEYS.has(key) && !STRUCTURED_SUMMARY_KEYS.has(key))
-    .sort(([a], [b]) => a.localeCompare(b));
+    .sort(([a], [b]) => compareCodePoints(a, b));
 
   if (summaryEntries.length > 0) {
     lines.push("| Metric | Value |");

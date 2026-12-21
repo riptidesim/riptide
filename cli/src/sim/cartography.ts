@@ -24,6 +24,7 @@ import {
   type LifecycleConfig,
   type PositiveControlConfig
 } from "./honesty-gates.js";
+import { compareCodePoints } from "../compare.js";
 
 /**
  * Bridge: turn a guided-sim parameter sweep into the three cartography
@@ -465,7 +466,7 @@ export function exercisedFlows(runDoc: GuidedSimRunDocument): string[] {
       labels.add(label);
     }
   }
-  return [...labels].sort((a, b) => a.localeCompare(b));
+  return [...labels].sort((a, b) => compareCodePoints(a, b));
 }
 
 /**
@@ -486,7 +487,7 @@ export function exercisedInstructions(runDoc: GuidedSimRunDocument): string[] | 
       for (const name of tx.instructions) exercised.add(name);
     }
   }
-  return named ? [...exercised].sort((a, b) => a.localeCompare(b)) : undefined;
+  return named ? [...exercised].sort((a, b) => compareCodePoints(a, b)) : undefined;
 }
 
 /**
@@ -504,7 +505,7 @@ export function exercisedActors(runDoc: GuidedSimRunDocument): string[] | undefi
       if (tx.ok === true && tx.expected_error !== true) exercised.add(tx.actor);
     }
   }
-  return named ? [...exercised].sort((a, b) => a.localeCompare(b)) : undefined;
+  return named ? [...exercised].sort((a, b) => compareCodePoints(a, b)) : undefined;
 }
 
 /**
@@ -527,7 +528,7 @@ export function skippedActions(runDoc: GuidedSimRunDocument): GuidedSimSkip[] {
   }
   return [...counts]
     .map(([instruction, count]) => ({ instruction, count }))
-    .sort((a, b) => b.count - a.count || a.instruction.localeCompare(b.instruction));
+    .sort((a, b) => b.count - a.count || compareCodePoints(a.instruction, b.instruction));
 }
 
 export function refusedTransactions(runDoc: GuidedSimRunDocument): GuidedSimRefusal[] {
@@ -545,10 +546,10 @@ export function refusedTransactions(runDoc: GuidedSimRunDocument): GuidedSimRefu
     }
   }
   return [...groups.values()]
-    .map(({ refusal, actors }) => ({ ...refusal, actors: [...actors].sort((a, b) => a.localeCompare(b)) }))
+    .map(({ refusal, actors }) => ({ ...refusal, actors: [...actors].sort((a, b) => compareCodePoints(a, b)) }))
     .sort(
       (a, b) =>
-        b.count - a.count || a.instruction.localeCompare(b.instruction) || a.error.localeCompare(b.error)
+        b.count - a.count || compareCodePoints(a.instruction, b.instruction) || compareCodePoints(a.error, b.error)
     );
 }
 
@@ -565,7 +566,7 @@ export function firedInvariants(runDoc: GuidedSimRunDocument): string[] {
       if (typeof name === "string" && name.trim().length > 0) fires.add(name.trim());
     }
   }
-  return [...fires].sort((a, b) => a.localeCompare(b));
+  return [...fires].sort((a, b) => compareCodePoints(a, b));
 }
 
 function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSummaryJson {

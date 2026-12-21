@@ -1,6 +1,7 @@
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 
 import type { AxisControl, JsonScalar, ParameterDistribution } from "./schema.js";
+import { compareCodePoints } from "../compare.js";
 
 /**
  * risk-surface.v1 — quantitative risk-surface contract (Phase 1: types only).
@@ -47,7 +48,7 @@ import type { AxisControl, JsonScalar, ParameterDistribution } from "./schema.js
  * order, filesystem order, or `Map`/`Object` insertion order:
  *
  * 1. **Axis order** — swept axes are sorted ascending by `name`
- *    (`localeCompare`), matching `campaign-summary.v1`'s `parameters` ordering.
+ *    (`compareCodePoints`), matching `campaign-summary.v1`'s `parameters` ordering.
  * 2. **Bin order** — `bins[].index` is 0-based in the canonical bin order
  *    described per {@link RiskSurfaceBinningPolicy} below.
  * 3. **Cell order** — `cells[]` is sorted by the tuple of `coords[].bin_index`
@@ -603,7 +604,7 @@ function buildAxes(
   defaultContinuousBinCount: number
 ): RiskSurfaceAxis[] {
   const axes: RiskSurfaceAxis[] = [];
-  for (const name of Object.keys(parameters).sort((a, b) => a.localeCompare(b))) {
+  for (const name of Object.keys(parameters).sort((a, b) => compareCodePoints(a, b))) {
     const distribution = parameters[name]!;
     const axis = buildAxis(name, distribution, defaultContinuousBinCount);
     if (axis && axis.bins.length >= 2) axes.push(axis);
@@ -797,7 +798,7 @@ function buildSensitivity(
   entries.sort(
     (a, b) =>
       compareNumbersDesc(a.failure_rate_spread, b.failure_rate_spread) ||
-      a.axis.localeCompare(b.axis)
+      compareCodePoints(a.axis, b.axis)
   );
   const ranking = entries.map((entry, index) => ({ ...entry, rank: index + 1 }));
   return { method: SENSITIVITY_METHOD, ranking };

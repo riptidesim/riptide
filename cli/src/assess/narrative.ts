@@ -15,6 +15,7 @@ import {
   type CartographyAssessmentModel,
   type NarrativeProvider
 } from "./model.js";
+import { compareCodePoints } from "../compare.js";
 
 /**
  * narrative.ts — the deterministic auto-narrative generator (R3).
@@ -548,7 +549,7 @@ function buildMainLimit(model: AssessmentModel): string {
     .sort(
       (a, b) =>
         (LIMIT_STATUS_RANK[a.status] ?? 9) - (LIMIT_STATUS_RANK[b.status] ?? 9) ||
-        a.flow.localeCompare(b.flow)
+        compareCodePoints(a.flow, b.flow)
     );
   const top = candidates[0];
   if (top) {

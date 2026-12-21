@@ -21,6 +21,7 @@ import type { JsonScalar } from "../campaign/schema.js";
 import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
 import { RISK_SURFACE_HASH_PREFIX } from "../campaign/surface.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
+import { compareCodePoints } from "../compare.js";
 
 /**
  * assessment.v1 — the deterministic protocol-assessment model + ingestion.
@@ -982,7 +983,7 @@ async function ingestGuidedSimEvidence(root: string): Promise<AssessmentGuidedSi
     return null;
   }
   const candidates: Array<{ label: string; relPath: string; doc: GuidedSimRunDocument; sha256: string }> = [];
-  for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of [...entries].sort((a, b) => compareCodePoints(a.name, b.name))) {
     if (!entry.isDirectory()) continue;
     const filePath = path.join(artifactsDir, entry.name, GUIDED_SIM_FILE);
     let raw: string;
@@ -1001,7 +1002,7 @@ async function ingestGuidedSimEvidence(root: string): Promise<AssessmentGuidedSi
     });
   }
   if (candidates.length === 0) return null;
-  candidates.sort((a, b) => b.doc.totals.flows - a.doc.totals.flows || a.label.localeCompare(b.label));
+  candidates.sort((a, b) => b.doc.totals.flows - a.doc.totals.flows || compareCodePoints(a.label, b.label));
   const chosen = candidates[0]!;
   return summarizeGuidedSimRun(chosen.doc, {
     label: chosen.label,
@@ -1119,7 +1120,7 @@ async function readGuidedSimSeedDate(root: string): Promise<string | null> {
     return null;
   }
   const candidates: Array<{ label: string; flows: number; date: string }> = [];
-  for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of [...entries].sort((a, b) => compareCodePoints(a.name, b.name))) {
     if (!entry.isDirectory()) continue;
     let raw: string;
     try {
@@ -1136,7 +1137,7 @@ async function readGuidedSimSeedDate(root: string): Promise<string | null> {
       continue;
     }
   }
-  candidates.sort((a, b) => b.flows - a.flows || a.label.localeCompare(b.label));
+  candidates.sort((a, b) => b.flows - a.flows || compareCodePoints(a.label, b.label));
   return candidates[0]?.date ?? null;
 }
 
@@ -1427,7 +1428,7 @@ export function summarizeGuidedSimRun(
         unexpected_errors: stats?.unexpected_errors ?? null
       };
     })
-    .sort((a, b) => a.flow.localeCompare(b.flow));
+    .sort((a, b) => compareCodePoints(a.flow, b.flow));
   const totals = doc.totals;
   return {
     label: ref.label,
@@ -1506,8 +1507,8 @@ function normalizeCorrectnessEvidence(
 ): AssessmentCorrectnessEvidence {
   return {
     guided_sim: evidence.guided_sim,
-    runs: [...evidence.runs].sort((a, b) => a.label.localeCompare(b.label)),
-    packs: [...evidence.packs].sort((a, b) => a.label.localeCompare(b.label))
+    runs: [...evidence.runs].sort((a, b) => compareCodePoints(a.label, b.label)),
+    packs: [...evidence.packs].sort((a, b) => compareCodePoints(a.label, b.label))
   };
 }
 
@@ -1948,7 +1949,7 @@ function surfaceHotRegions(surface: RiskSurfaceDocument): AssessmentSurfaceHotRe
       compareNumbersDesc(a.invariant_failure_rate, b.invariant_failure_rate) ||
       compareNumbersDesc(a.failed_runs, b.failed_runs) ||
       compareNumbersDesc(a.run_count, b.run_count) ||
-      coordKey(a.coords).localeCompare(coordKey(b.coords))
+      compareCodePoints(coordKey(a.coords), coordKey(b.coords))
   );
   return hot;
 }
@@ -2023,7 +2024,7 @@ function surfaceNoSignalRegions(surface: RiskSurfaceDocument): AssessmentFlatNoS
   regions.sort(
     (a, b) =>
       noSignalKindRank(a.kind) - noSignalKindRank(b.kind) ||
-      noSignalSortKey(a).localeCompare(noSignalSortKey(b))
+      compareCodePoints(noSignalSortKey(a), noSignalSortKey(b))
   );
   return regions;
 }
@@ -2146,7 +2147,7 @@ function guidedSimFlowMatch(
     const entryWords = guidedSimWords(entry.flow);
     const score = [...entryWords].filter((word) => rowWords.has(word)).length;
     if (score < 2) continue;
-    if (!best || score > best.score || (score === best.score && entry.flow.localeCompare(best.entry.flow) < 0)) {
+    if (!best || score > best.score || (score === best.score && compareCodePoints(entry.flow, best.entry.flow) < 0)) {
       best = { entry, score };
     }
   }
@@ -2463,8 +2464,8 @@ function resolveRiskPlan(
   const sweptAxes = Object.entries(summary.parameters)
     .filter(([name, parameter]) => name !== "fixed_one" && parameter.values.length > 1)
     .map(([name]) => name)
-    .sort((a, b) => a.localeCompare(b));
-  const families = Object.keys(summary.scenario_families).sort((a, b) => a.localeCompare(b));
+    .sort((a, b) => compareCodePoints(a, b));
+  const families = Object.keys(summary.scenario_families).sort((a, b) => compareCodePoints(a, b));
   const invariantNames = summary.lending?.liquidation_safety_failures.invariant_names ?? [];
 
   const guidedSim = isGuidedSimDerived(summary);
@@ -2501,7 +2502,7 @@ function resolveScope(
 ): AssessmentScope {
   const axes = surface.axes.map((axis) => `parameter axis \`${axis.name}\` (${axis.distribution})`);
   const families = Object.keys(summary.scenario_families)
-    .sort((a, b) => a.localeCompare(b))
+    .sort((a, b) => compareCodePoints(a, b))
     .map((family) => `scenario family \`${family}\``);
   // Guided-sim-derived cartography names the real protocol flows it exercised
   // (read from recorded transaction labels) so the report does not read as an
@@ -2511,7 +2512,7 @@ function resolveScope(
     isGuidedSimDerived(summary) && summary.guided_sim_flows
       ? summary.guided_sim_flows
           .slice()
-          .sort((a, b) => a.localeCompare(b))
+          .sort((a, b) => compareCodePoints(a, b))
           .map((flow) => `guided-sim flow \`${flow}\``)
       : [];
   const inScope = dedupeStable([
@@ -2531,10 +2532,10 @@ function resolveScope(
     out_of_scope: outOfScope,
     claim_boundary: ASSESSMENT_CLAIM_BOUNDARY,
     ...(isGuidedSimDerived(summary) && summary.guided_sim_instructions
-      ? { instructions_exercised: [...summary.guided_sim_instructions].sort((a, b) => a.localeCompare(b)) }
+      ? { instructions_exercised: [...summary.guided_sim_instructions].sort((a, b) => compareCodePoints(a, b)) }
       : {}),
     ...(isGuidedSimDerived(summary) && summary.guided_sim_actors
-      ? { actors_exercised: [...summary.guided_sim_actors].sort((a, b) => a.localeCompare(b)) }
+      ? { actors_exercised: [...summary.guided_sim_actors].sort((a, b) => compareCodePoints(a, b)) }
       : {}),
     ...(isGuidedSimDerived(summary) && summary.guided_sim_refusals?.length
       ? { refusals: summary.guided_sim_refusals }
@@ -2549,8 +2550,8 @@ function sortCoverageRows(rows: AssessmentCoverageRow[]): AssessmentCoverageRow[
   return [...rows].sort(
     (a, b) =>
       (PRIORITY_RANK[a.priority] ?? 9) - (PRIORITY_RANK[b.priority] ?? 9) ||
-      a.priority.localeCompare(b.priority) ||
-      a.flow.localeCompare(b.flow)
+      compareCodePoints(a.priority, b.priority) ||
+      compareCodePoints(a.flow, b.flow)
   );
 }
 
@@ -2568,7 +2569,7 @@ function deriveCoverageRows(
   const artifacts = [`${campaignRootLabel}/risk-surface.json`];
   const rows: AssessmentCoverageRow[] = [];
   for (const [family, row] of Object.entries(summary.scenario_families).sort(([a], [b]) =>
-    a.localeCompare(b)
+    compareCodePoints(a, b)
   )) {
     const failed = row.invariant_failed_runs;
     const status: CoverageStatus = row.completed_runs > 0 ? "covered" : "not assessed";
@@ -2669,7 +2670,7 @@ function distillRiskSignals(signals: CampaignRetentionRiskSignals): AssessmentRe
   return {
     status: signals.status,
     first_failure_tick: signals.first_failure_tick,
-    invariant_names: [...signals.invariant_names].sort((a, b) => a.localeCompare(b)),
+    invariant_names: [...signals.invariant_names].sort((a, b) => compareCodePoints(a, b)),
     total_bad_debt: signals.total_bad_debt,
     total_liquidations: signals.total_liquidations,
     max_utilization: signals.max_utilization,
@@ -3167,7 +3168,7 @@ function nonEmpty(value: string | null | undefined): string | null {
 }
 
 function dedupeSorted(values: string[]): string[] {
-  return [...new Set(values)].sort((a, b) => a.localeCompare(b));
+  return [...new Set(values)].sort((a, b) => compareCodePoints(a, b));
 }
 
 function dedupeStable(values: string[]): string[] {
