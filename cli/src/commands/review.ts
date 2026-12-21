@@ -227,7 +227,7 @@ async function runGuidedSimReview(
     stdout(
       renderEnvelope(
         successEnvelope("review", {
-          schema_version: "guided-sim-review.v1",
+          schema_version: "guided-sim-review.v2",
           artifact_root: artifactRoot,
           artifact_path: artifactPath,
           status: stringValue(artifact.status) ?? "unknown",
@@ -240,7 +240,9 @@ async function runGuidedSimReview(
           tx_outcomes: guidedSimTxOutcomes(artifact),
           rerun_command: rerunCommand,
           validation: validationResults,
-          artifact
+          // The run itself stays in its file (artifact_path): a sweep's run
+          // document is megabytes an agent reading this envelope never needs.
+          totals: objectValue(artifact.totals) ?? {}
         })
       )
     );

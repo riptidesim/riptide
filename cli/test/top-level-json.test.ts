@@ -277,7 +277,7 @@ async function review(cwd: string, target: string): Promise<Driven> {
 test("review --json: a guided-sim artifact review is a success envelope", async () => {
   const cwd = await guidedSimWorkspace();
   const data = assertSuccess(await review(cwd, ".riptide/sim/artifacts/smoke"), "review");
-  assert.equal(data.schema_version, "guided-sim-review.v1");
+  assert.equal(data.schema_version, "guided-sim-review.v2");
   assert.equal(data.status, "passed");
 });
 
