@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use rand::{rngs::StdRng, SeedableRng};
+use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 
 use crate::kernel::types::ObservationValue;
 
@@ -88,6 +88,15 @@ impl AgentRuntime {
     /// The persona runtime of one iteration, seeded from the iteration's seed:
     /// every seed draws its own persona choices, and replaying the seed draws
     /// the same ones.
+    /// The order `agents` roster members act in this step, drawn from the
+    /// runtime's seed: who reaches a contested account first (one offer, one
+    /// unhealthy position) is not fixed by the order personas were declared.
+    pub fn acting_order(&mut self, agents: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..agents).collect();
+        order.shuffle(&mut self.rng);
+        order
+    }
+
     pub fn for_iteration(seed: [u8; 32]) -> Self {
         Self {
             rng: StdRng::from_seed(seed),

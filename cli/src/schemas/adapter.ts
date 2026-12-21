@@ -654,6 +654,13 @@ function validateAdapterIdentifiers(adapter: Adapter, path: string): void {
   }
 }
 
+/**
+ * The weight key for doing nothing: a persona draws it against its actions'
+ * weights, so `{ refund_offer = 1, no_op = 3 }` acts in about a quarter of
+ * flows. Without it a persona acts nearly every flow.
+ */
+export const NO_OP_ACTION = "no_op";
+
 export function validateAdapter(raw: unknown, path: string): Adapter {
   const parsed = AdapterSchema.safeParse(raw);
   if (!parsed.success) {
@@ -1825,7 +1832,7 @@ function validateGeneric(adapter: Adapter, path: string): void {
 
   for (const [personaName, persona] of Object.entries(adapter.personas)) {
     for (const actionName of Object.keys(persona.action_weights)) {
-      if (!(actionName in adapter.actions)) {
+      if (actionName !== NO_OP_ACTION && !(actionName in adapter.actions)) {
         throw new Error(
           `${path}: \`[personas].${personaName}.action_weights.${actionName}\`: unknown generic action \`${actionName}\`; expected one of ${JSON.stringify(Object.keys(adapter.actions))}`
         );

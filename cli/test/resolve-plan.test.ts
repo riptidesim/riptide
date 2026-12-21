@@ -234,6 +234,14 @@ test("generated types: each resolvable instruction gets a Free struct and a reso
   assert.doesNotMatch(rust, /pub struct GroupedFree/);
 });
 
+test("generated resolve reports a gone account as AccountGone, which a persona step skips", () => {
+  const rust = renderTypes(IDL);
+  assert.match(
+    rust,
+    /\.ok_or_else\(\|\| riptide_sim::AccountGone \{\n\s+instruction: instruction\.to_string\(\),\n\s+account: \*account,\n\s+slot: slot\.to_string\(\),\n\s+\}\)\?/
+  );
+});
+
 test("generated builders expose the accounts they hold by name", () => {
   const rust = renderTypes(IDL);
   assert.match(

@@ -346,8 +346,8 @@ idl_path = "target/idl/${soName}.json"
 # TODO: declare personas intentionally. For generic adapters, personas
 # live inline here and scenario run-configs usually leave their
 # \`personas\` array empty so the engine reads this roster. Each flow a
-# persona draws one action in proportion to its action_weights; a fired
-# trigger's response is taken outright.
+# persona draws one action in proportion to its action_weights, where
+# \`no_op\` weighs doing nothing; a fired trigger's response is taken outright.
 [personas]
 # [personas.example]
 # label = "Example persona"

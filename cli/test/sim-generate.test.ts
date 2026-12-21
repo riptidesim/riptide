@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -829,4 +829,22 @@ test("the generated crate names every instruction a transaction sends, by discri
   assert.match(types, /pub fn instruction_name\(data: &\[u8\]\) -> Option<&'static str> \{/);
   assert.match(types, /\(&\[0\], "contribute"\),\n\s+\(&\[1\], "withdraw"\),/);
   assert.match(main, /self\.world\.name_instructions_with\(types::instruction_name\);\n.*flows::init\(self\)/s);
+});
+
+test("a no_op weight is accepted and reaches the persona: it sets how often the persona does nothing", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-no-op-weight-"));
+  const fixture = path.join(root, "fixture");
+  await cp(path.dirname(derivableAdapter), fixture, { recursive: true });
+  const adapter = path.join(fixture, path.basename(derivableAdapter));
+  const source = await readFile(adapter, "utf8");
+  const idle = source.replace(
+    "action_weights = { contribute = 1.0, withdraw = 0.2 }",
+    "action_weights = { contribute = 1.0, withdraw = 0.2, no_op = 3.0 }"
+  );
+  assert.notEqual(idle, source);
+  await writeFile(adapter, idle);
+
+  const result = await generateQuiet(root, adapter);
+  const executor = await readFile(path.join(result.dir, "src", "executor.rs"), "utf8");
+  assert.match(executor, /\("no_op"\.to_string\(\), 3f64\)/);
 });

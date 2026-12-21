@@ -32,6 +32,34 @@ pub fn eval_expr(source: &str, context: &Context) -> Result<Value> {
 /// real transaction against the program. Implementors (typically a generated or
 /// hand-authored `flows.rs`) build the instruction from generated builders and,
 /// for actor-operates-on-target instructions, [`crate::dispatch::ThirdPartyDispatch`].
+/// A persona action that cannot be built because an account it reads is gone:
+/// the generated `resolve` needed `account`'s data to derive `slot` of
+/// `instruction`, and the account does not exist (an offer already taken, a
+/// position already closed). [`step_personas`] skips such an action rather
+/// than failing the iteration; anywhere else it is an error like any other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountGone {
+    pub instruction: String,
+    pub account: Pubkey,
+    pub slot: String,
+}
+
+impl std::fmt::Display for AccountGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "resolve {}: account {} must exist before `{}` can be derived from it",
+            self.instruction, self.account, self.slot
+        )
+    }
+}
+
+impl std::error::Error for AccountGone {}
+
+/// The iteration metric counting persona actions skipped because an account
+/// they read was gone.
+pub const PERSONA_ACTIONS_SKIPPED: &str = "persona_actions_skipped";
+
 pub trait ActionExecutor {
     /// The actions personas may choose among this step. The brain always also
     /// considers `NoOp`, so this need not include it.
@@ -194,20 +222,26 @@ pub fn step_personas(
     // across flows does not dedup to `AlreadyProcessed` in LiteSVM.
     world.expire_blockhash();
     let action_space = executor.action_space().to_vec();
-    let mut decisions = Vec::with_capacity(agents.len());
-    for (idx, agent) in agents.iter_mut().enumerate() {
+    let mut decisions: Vec<Option<Decision>> = vec![None; agents.len()];
+    for idx in runtime.acting_order(agents.len()) {
+        let agent = &mut agents[idx];
         let observation = observe(world, agent);
         let decision = runtime.decide(agent, &observation, &action_space);
         if !matches!(decision.chosen, RuntimeAction::NoOp) {
             let ambient = world.act_as(Some(agent.policy.persona_id.clone()));
             let executed = executor.execute(world, &actors[idx], &decision.chosen, decision.amount);
             world.act_as(ambient);
-            executed?;
-            agent.total_actions += 1;
+            match executed {
+                Ok(_) => agent.total_actions += 1,
+                Err(err) if err.downcast_ref::<AccountGone>().is_some() => {
+                    world.count_metric(PERSONA_ACTIONS_SKIPPED);
+                }
+                Err(err) => return Err(err),
+            }
         }
-        decisions.push(decision);
+        decisions[idx] = Some(decision);
     }
-    Ok(decisions)
+    Ok(decisions.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
@@ -328,6 +362,45 @@ mod tests {
     }
 
     #[test]
+    fn who_acts_first_in_a_step_is_drawn_from_the_seed_not_the_roster() {
+        let mut world = World::new(Pubkey::new_unique());
+        let mut runtime = AgentRuntime::for_iteration([3; 32]);
+        let mut second = policy("open_swap");
+        second.persona_id = "second".into();
+        let mut agents = vec![
+            Agent::new("a", policy("open_swap"), 1_000.0),
+            Agent::new("b", second, 1_000.0),
+        ];
+        let actors = [Pubkey::new_unique(), Pubkey::new_unique()];
+        let mut executor = SendingExecutor {
+            space: vec![RuntimeAction::Custom("open_swap".into())],
+        };
+
+        let mut firsts = Vec::new();
+        for _ in 0..40 {
+            let before = world.tx_log().len();
+            let decisions = step_personas(
+                &mut world,
+                &mut runtime,
+                &mut agents,
+                &actors,
+                |_world, _agent| ObservationBuilder::new(1).build(),
+                &mut executor,
+            )
+            .unwrap();
+            assert_eq!(
+                decisions.len(),
+                2,
+                "one decision per agent, in roster order"
+            );
+            firsts.push(world.tx_log()[before].actor.clone().unwrap());
+        }
+
+        assert!(firsts.iter().any(|actor| actor == "test"));
+        assert!(firsts.iter().any(|actor| actor == "second"));
+    }
+
+    #[test]
     fn a_persona_s_transactions_are_sent_as_that_persona() {
         let mut world = World::new(Pubkey::new_unique());
         let mut runtime = AgentRuntime::new(7);
@@ -354,6 +427,72 @@ mod tests {
         );
         let after = world.act_as(None);
         assert_eq!(after, None, "the persona step leaves no actor behind");
+    }
+
+    /// Fails every action the way the generated `resolve` does when the
+    /// account it reads is gone, or with an ordinary error.
+    struct FailingExecutor {
+        space: Vec<RuntimeAction>,
+        gone: bool,
+    }
+
+    impl ActionExecutor for FailingExecutor {
+        fn action_space(&self) -> &[RuntimeAction] {
+            &self.space
+        }
+
+        fn execute(
+            &mut self,
+            _world: &mut World,
+            _actor: &Pubkey,
+            _action: &RuntimeAction,
+            _amount: f64,
+        ) -> Result<TxOutcome> {
+            if self.gone {
+                Err(AccountGone {
+                    instruction: "take_offer".into(),
+                    account: Pubkey::new_unique(),
+                    slot: "maker".into(),
+                }
+                .into())
+            } else {
+                bail!("resolve take_offer: account is too short")
+            }
+        }
+    }
+
+    #[test]
+    fn an_action_whose_account_is_gone_is_skipped_and_counted_not_fatal() {
+        let step = |gone: bool| {
+            let mut world = World::new(Pubkey::new_unique());
+            let mut agents = vec![Agent::new("a", policy("take_offer"), 1_000.0)];
+            let result = step_personas(
+                &mut world,
+                &mut AgentRuntime::new(7),
+                &mut agents,
+                &[Pubkey::new_unique()],
+                |_world, _agent| ObservationBuilder::new(1).build(),
+                &mut FailingExecutor {
+                    space: vec![RuntimeAction::Custom("take_offer".into())],
+                    gone,
+                },
+            );
+            (result.map(|_| ()), agents[0].total_actions, world)
+        };
+
+        let (result, actions, world) = step(true);
+        assert!(result.is_ok());
+        assert_eq!(actions, 0, "a skipped action is not an action taken");
+        assert_eq!(
+            world.iteration_metrics().get(PERSONA_ACTIONS_SKIPPED),
+            Some(&1.0)
+        );
+
+        let (result, _, _) = step(false);
+        assert!(
+            result.unwrap_err().to_string().contains("too short"),
+            "any other error still fails the step"
+        );
     }
 
     #[test]

@@ -143,6 +143,11 @@ impl World {
         self.iteration_metrics.insert(name.to_owned(), value);
     }
 
+    /// Add one to an outcome metric for this iteration, starting from 0.
+    pub fn count_metric(&mut self, name: &str) {
+        *self.iteration_metrics.entry(name.to_owned()).or_insert(0.0) += 1.0;
+    }
+
     /// Record an error-severity invariant fire for this iteration. A non-empty
     /// set marks the iteration as a risk-surface `fail`. Deduplicated and kept
     /// sorted for deterministic serialization.

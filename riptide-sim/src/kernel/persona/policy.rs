@@ -298,6 +298,28 @@ mod tests {
     }
 
     #[test]
+    fn a_no_op_weight_is_how_often_a_persona_does_nothing() {
+        let mut policy = sample_policy();
+        policy.action_weights = BTreeMap::from([("refund".into(), 1.0), ("no_op".into(), 3.0)]);
+        let agent = Agent::new("maker", policy.clone(), 1_000.0);
+        let observation = AgentObservation::new(1, 100.0, 0.3, 0.0, 0.0, 1_000.0);
+        let mut rng = rand::SeedableRng::seed_from_u64(7);
+        let scores = score_actions(
+            &policy,
+            &[RuntimeAction::Custom("refund".into())],
+            &agent,
+            &observation,
+            &[],
+            &mut rng,
+        );
+
+        let idle = (0..4_000)
+            .filter(|_| choose(&scores, Vec::new(), &mut rng).chosen == RuntimeAction::NoOp)
+            .count();
+        assert!((2_850..3_150).contains(&idle), "idle {idle} of 4000");
+    }
+
+    #[test]
     fn choose_with_nothing_drawable_is_a_no_op() {
         let mut rng = rand::SeedableRng::seed_from_u64(1);
         let decision = choose(&[score(RuntimeAction::Deposit, 0.0)], Vec::new(), &mut rng);

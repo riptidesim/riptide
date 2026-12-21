@@ -17,8 +17,10 @@ fn read_bytes(
 ) -> Result<Vec<u8>> {
     let data = world
         .get_account(account)
-        .ok_or_else(|| {
-            anyhow!("resolve {instruction}: account {account} must exist before \`{slot}\` can be derived from it")
+        .ok_or_else(|| riptide_sim::AccountGone {
+            instruction: instruction.to_string(),
+            account: *account,
+            slot: slot.to_string(),
         })?
         .data;
     data.get(offset..offset + len)

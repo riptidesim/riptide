@@ -27,8 +27,8 @@ pub use oracle::{
     PRICE_UPDATE_V2_LEN, PYTH_RECEIVER_PROGRAM,
 };
 pub use reseat::{
-    eval_expr, run_expression_invariants, step_personas, ActionExecutor, ContextBuilder,
-    ObservationBuilder,
+    eval_expr, run_expression_invariants, step_personas, AccountGone, ActionExecutor,
+    ContextBuilder, ObservationBuilder, PERSONA_ACTIONS_SKIPPED,
 };
 pub use rng::RiptideRng;
 pub use runner::{run, FlowSpec, IntoSimResult, RiptideSimulation, RunnerConfig, SimulationRunner};

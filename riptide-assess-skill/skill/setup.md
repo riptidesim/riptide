@@ -201,7 +201,16 @@ adapter; the sweep and flows in the crate drive them. Each flow, every persona
 draws one action at random in proportion to its `action_weights`, from the
 seed, so `contribute = 3, refund = 1` contributes about three times in four.
 Weight every action you want the persona to take at some point: an action at
-weight 0 is never drawn. A fired trigger's response is taken outright. Read
+weight 0 is never drawn. Doing nothing is drawn the same way under the key
+`no_op`: `refund_offer = 1, no_op = 3` refunds in about one flow in four.
+Without a `no_op` weight a persona acts nearly every flow, so give one to any
+persona that should act only now and then (a maker that rarely cancels, a
+whale that rarely moves). A fired trigger's response is taken outright.
+The order personas act in within a flow is drawn from the seed too, so
+whoever reaches a contested offer or position first changes from seed to seed.
+A persona action whose account is already gone (an offer taken, a position
+closed) is skipped and counted in the `persona_actions_skipped` metric rather
+than failing the iteration. Read
 `data.ticks` from `sim debug` to check the mix you get. Do not write fixture `manifest.json`, `policies.json`,
 or `.riptide/personas/` in user repos.
 
