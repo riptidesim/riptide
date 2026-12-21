@@ -234,35 +234,89 @@ export async function readRunProvenance(runDir: string): Promise<RunProvenance |
  * Every file the compiler read to build the crate's binary in release, from
  * the dep-info cargo writes beside it: the sources of the crate and of its
  * path dependencies, including files pulled in by `include!`, `include_str!`
- * or `#[path]` from anywhere. Registry and git dependencies are pinned by
- * Cargo.lock and not listed. Each is hashed now, its path relative to the
- * crate's real directory. Null with the reason when the dep-info is not found.
+ * or `#[path]` from anywhere, and the files under a directory a build script
+ * watches. Registry and git dependencies are pinned by Cargo.lock and not
+ * listed. Cargo itself names the binary (an already-fresh build reports it),
+ * so a configured target triple, target directory or default workspace
+ * member is the one it used. Each file is hashed now, its path relative to
+ * the crate's real directory; the reason instead when the list would be
+ * incomplete or describe another build.
  */
 export async function compiledSources(crateDir: string): Promise<{ files: RunFile[] } | { missing: string }> {
-  const metadata = await cargoMetadata(crateDir);
-  if (!metadata) return { missing: "`cargo metadata` did not describe the crate" };
-  const realCrate = await realpath(crateDir).catch(() => crateDir);
-  const manifest = path.join(realCrate, "Cargo.toml");
-  const pkg = metadata.packages.find((candidate) => path.resolve(candidate.manifest_path) === manifest)
-    ?? (metadata.packages.length === 1 ? metadata.packages[0] : undefined);
-  const bins = (pkg?.targets ?? []).filter((target) => target.kind.includes("bin"));
-  const bin = bins.find((target) => target.name === pkg?.default_run) ?? (bins.length === 1 ? bins[0] : undefined);
-  if (!bin) return { missing: "the crate has no single binary target to run" };
-  const depInfo = path.join(metadata.target_directory, "release", `${bin.name}.d`);
+  const artifacts = await freshBinaries(crateDir);
+  if (!artifacts) return { missing: "`cargo build --release --message-format=json` did not report the build" };
+  if (artifacts.length !== 1) {
+    return { missing: `cargo built ${artifacts.length} binaries, not the single one \`cargo run\` would pick` };
+  }
+  const { executable, srcPath } = artifacts[0]!;
+  const depInfo = `${executable.replace(/\.exe$/i, "")}.d`;
   let text: string;
   try {
     text = await readFile(depInfo, "utf8");
   } catch {
     return { missing: `cargo wrote no dep-info at ${depInfo}` };
   }
+  const prerequisites = parseDepInfo(text);
+  const relative = prerequisites.find((prerequisite) => !path.isAbsolute(prerequisite));
+  if (relative !== undefined) {
+    return { missing: `${depInfo} lists ${relative} relative to a base directory (build.dep-info-basedir), not as an absolute path` };
+  }
+  const entry = await realpath(srcPath).catch(() => srcPath);
+  const real = await Promise.all(prerequisites.map((prerequisite) => realpath(prerequisite).catch(() => prerequisite)));
+  if (!real.includes(entry)) {
+    // A same-named crate built into a shared target directory: cargo took
+    // its binary as fresh, and the dep-info describes that crate.
+    return { missing: `${depInfo} does not list ${srcPath}, so it describes another crate's build (a target directory shared with a same-named crate?)` };
+  }
+  const realCrate = await realpath(crateDir).catch(() => crateDir);
   const files: RunFile[] = [];
-  for (const absolute of parseDepInfo(text)) {
-    const bytes = await readFile(absolute).catch(() => null);
-    if (!bytes) continue;
-    files.push({ path: posix(path.relative(realCrate, absolute)), sha256: sha256Hex(bytes) });
+  for (const prerequisite of prerequisites) {
+    const kind = await stat(prerequisite).catch(() => null);
+    if (!kind) return { missing: `${prerequisite}, which the build read, is gone` };
+    // A directory a build script watches stands for every file under it.
+    const found = kind.isDirectory() ? await listFiles(prerequisite) : [prerequisite];
+    for (const file of found) {
+      const bytes = await readFile(file).catch(() => null);
+      if (!bytes) return { missing: `${file}, which the build read, cannot be read` };
+      files.push({ path: posix(path.relative(realCrate, file)), sha256: sha256Hex(bytes) });
+    }
   }
   files.sort((left, right) => compareCodePoints(left.path, right.path));
-  return { files };
+  return { files: files.filter((file, index) => index === 0 || file.path !== files[index - 1]!.path) };
+}
+
+/** The binaries an already-fresh release build of the crate reports, with each one's entry point. */
+function freshBinaries(crateDir: string): Promise<Array<{ executable: string; srcPath: string }> | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "cargo",
+      ["build", "--release", "--quiet", "--message-format=json"],
+      { cwd: crateDir, maxBuffer: 256 * 1024 * 1024 },
+      (error, stdout) => {
+        if (error) return resolve(null);
+        const binaries: Array<{ executable: string; srcPath: string }> = [];
+        for (const line of stdout.split("\n")) {
+          let message: Record<string, unknown>;
+          try {
+            message = record(JSON.parse(line));
+          } catch {
+            continue;
+          }
+          const target = record(message.target);
+          if (
+            message.reason === "compiler-artifact" &&
+            typeof message.executable === "string" &&
+            Array.isArray(target.kind) &&
+            target.kind.includes("bin") &&
+            typeof target.src_path === "string"
+          ) {
+            binaries.push({ executable: message.executable, srcPath: target.src_path });
+          }
+        }
+        resolve(binaries);
+      }
+    );
+  });
 }
 
 /** The prerequisites of a make-style dep-info file's first rule, unescaped. */
@@ -289,29 +343,6 @@ export function parseDepInfo(text: string): string[] {
   return prerequisites;
 }
 
-interface CargoMetadata {
-  target_directory: string;
-  packages: Array<{ manifest_path: string; default_run?: string | null; targets: Array<{ name: string; kind: string[] }> }>;
-}
-
-function cargoMetadata(crateDir: string): Promise<CargoMetadata | null> {
-  return new Promise((resolve) => {
-    execFile(
-      "cargo",
-      ["metadata", "--no-deps", "--format-version", "1", "--offline"],
-      { cwd: crateDir, maxBuffer: 64 * 1024 * 1024 },
-      (error, stdout) => {
-        if (error) return resolve(null);
-        try {
-          const parsed = JSON.parse(stdout) as CargoMetadata;
-          resolve(typeof parsed.target_directory === "string" && Array.isArray(parsed.packages) ? parsed : null);
-        } catch {
-          resolve(null);
-        }
-      }
-    );
-  });
-}
 
 export function posix(relative: string): string {
   return relative.split(path.sep).join("/");
