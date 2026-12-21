@@ -405,6 +405,37 @@ test("sim surface --json: a missing run or a missing sweep is a setup failure wi
   );
 });
 
+test("sim run and sim surface refuse a sweep that sim lint rejects, instead of ignoring part of it", async () => {
+  const cwd = await tempRepo("sweep-invalid");
+  await writeGuidedSimWorkspace(cwd);
+  // A sweep-level control beside axes: lint fails it; read in part, the donation would lose its adversary control.
+  await writeFile(
+    path.join(cwd, ".riptide", "sim", "Riptide.toml"),
+    [
+      "[sim.sweep]",
+      'control = "adversary"',
+      "seeds_per_value = 2",
+      "",
+      "[[sim.sweep.axes]]",
+      'name = "donation"',
+      "values = [0, 10]",
+      ""
+    ].join("\n"),
+    "utf8"
+  );
+  await writeFile(path.join(cwd, ".riptide", "sim", "Cargo.toml"), '[package]\nname = "sim"\n', "utf8");
+
+  for (const [command, run] of [
+    ["sim surface", (io: Parameters<typeof runSimSurface>[2]) =>
+      runSimSurface(".riptide/sim/artifacts/smoke", { sim: ".riptide/sim", json: true }, io)],
+    ["sim run", (io: Parameters<typeof runSimRun>[2]) => runSimRun(".riptide/sim", { json: true }, io)]
+  ] as const) {
+    const failure = assertFailure(await drive(cwd, run), command, "sim_sweep_invalid", 2);
+    assert.match(failure.error!.message, /sim\.sweep\.control: sim\.sweep\.control applies only to a flat name\/values sweep/);
+    assert.match(failure.error!.next, /riptide sim lint/);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // fork / review
 // ---------------------------------------------------------------------------

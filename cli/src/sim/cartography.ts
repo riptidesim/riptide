@@ -25,6 +25,7 @@ import {
   type PositiveControlConfig
 } from "./honesty-gates.js";
 import { compareCodePoints } from "../compare.js";
+import { sweepFailures, type SimManifestFinding } from "./manifest.js";
 
 /**
  * Bridge: turn a guided-sim parameter sweep into the three cartography
@@ -73,9 +74,29 @@ export interface CartographyConfig {
 }
 
 /** Read `[sim.sweep]` from a sim manifest. Returns null when absent. */
+/** A `[sim.sweep]` block that `sim lint` rejects: running it would ignore part of what it declares. */
+export class SweepConfigError extends Error {
+  readonly code = "sim_sweep_invalid";
+  readonly next: string;
+  constructor(manifestPath: string, failures: SimManifestFinding[]) {
+    super(
+      `[sim.sweep] in ${manifestPath} is invalid: ` +
+        failures.map((failure) => `${failure.path}: ${failure.message}`).join("; ")
+    );
+    this.name = "SweepConfigError";
+    this.next = `fix [sim.sweep] in ${manifestPath}; \`riptide sim lint ${path.dirname(manifestPath)}\` lists every problem`;
+  }
+}
+
+/**
+ * Read `[sim.sweep]` from a sim manifest. Null when absent; a block `sim lint`
+ * rejects throws {@link SweepConfigError} instead of being read in part.
+ */
 export async function readSweepConfig(manifestPath: string): Promise<SweepConfig | null> {
   const block = await readSimBlock(manifestPath, "sweep");
   if (!block) return null;
+  const failures = sweepFailures(block);
+  if (failures.length > 0) throw new SweepConfigError(manifestPath, failures);
   const seedsPerValue =
     typeof block.seeds_per_value === "number" && Number.isInteger(block.seeds_per_value)
       ? Math.max(1, block.seeds_per_value)

@@ -450,7 +450,8 @@ text output without it is a debugging aid for contributors.
   `metrics` and `invariant_fires`, its transactions grouped by tick as
   `ticks` (`init`, each flow step with its index and flow, `between` steps,
   `end`), and the verbose `log`; a failing seed is a successful replay.
-  Failures: `sim_crate_not_found`, `sim_build_failed` (compiler output as
+  Failures: `sim_crate_not_found`, `sim_sweep_invalid` (a `[sim.sweep]`
+  block `sim lint` rejects), `sim_build_failed` (compiler output as
   `data.diagnostics`, cargo's exit code), `sim_run_failed` (the seed to
   replay as `data.failing_seed`), `sim_runner_failed` (the runner stopped
   before any iteration failed), `sim_cargo_unavailable`.
@@ -468,7 +469,7 @@ text output without it is a debugging aid for contributors.
   the files written and the execution-honesty gate report. The files are
   byte-identical to the ones the human path writes. Failures:
   `sim_surface_run_not_found`, `sim_surface_run_malformed`,
-  `sim_surface_sweep_missing`, `sim_surface_failed`.
+  `sim_surface_sweep_missing`, `sim_sweep_invalid`, `sim_surface_failed`.
 - **`sim fork`**: `data` names the address, cluster, snapshot path and
   whether the cache was reused. Failures: `sim_fork_cache_invalid`,
   `sim_fork_fetch_failed`, `sim_fork_account_not_found`, `sim_fork_failed`.

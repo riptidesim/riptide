@@ -40,6 +40,7 @@ import {
 import type { SetupGapsReport } from "../sim/setup-gaps.js";
 import {
   readSweepConfig,
+  SweepConfigError,
   readCartographyConfig,
   formatSweepFlags,
   sweepAxes,
@@ -188,7 +189,7 @@ class SimCommandError extends Error {
 }
 
 function commandFailure(err: unknown, fallback: Omit<CommandError, "message">): CommandError {
-  if (err instanceof SimCommandError || err instanceof SimGenerateError) {
+  if (err instanceof SimCommandError || err instanceof SimGenerateError || err instanceof SweepConfigError) {
     return { code: err.code, message: oneLineMessage(err.message), next: err.next };
   }
   return { ...fallback, message: oneLineMessage(errMessage(err)) };
@@ -635,8 +636,17 @@ async function runCargoSim(
   // A sweep iteration is a seed at a coordinate: a debug replay of a sweep
   // runs its one seed as a one-value sweep at the coordinate `--at` names, so
   // the flows read the same `sweep_value` they read in the run.
+  let declaredSweep: SweepConfig | null;
+  try {
+    declaredSweep = await readSweepConfig(path.join(cwd, "Riptide.toml"));
+  } catch (err) {
+    if (!(err instanceof SweepConfigError)) throw err;
+    if (json) return fail({ code: err.code, message: oneLineMessage(err.message), next: err.next }, 2);
+    stderr(chalk.red(`riptide sim: ${err.message}\n`));
+    return 2;
+  }
   if (options.debug) {
-    const declared = await readSweepConfig(path.join(cwd, "Riptide.toml"));
+    const declared = declaredSweep;
     const coordinate = resolveReplayCoordinate(declared, options.at ?? []);
     if ("error" in coordinate) return fail(coordinate.error, 2);
     for (const [name, value] of coordinate.axes) args.push("--sweep", `${name}=${value}`);
@@ -646,7 +656,7 @@ async function runCargoSim(
   // Manifest-primary parameter sweep: if Riptide.toml declares [sim.sweep],
   // forward it to the runner.
   const sweep =
-    options.debug || firingCheck ? null : await readSweepConfig(path.join(cwd, "Riptide.toml"));
+    options.debug || firingCheck ? null : declaredSweep;
   if (sweep) {
     for (const flag of formatSweepFlags(sweep)) args.push("--sweep", flag);
     args.push("--seeds-per-value", String(sweep.seedsPerValue));

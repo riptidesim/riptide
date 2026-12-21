@@ -230,6 +230,13 @@ function validateManifestObject(
   validateDuplicateBootstrapAddresses(addresses, findings);
 }
 
+/** The failures `sim lint` reports for a `[sim.sweep]` block, so running a sweep refuses what lint refuses. */
+export function sweepFailures(value: unknown): SimManifestFinding[] {
+  const findings: SimManifestFinding[] = [];
+  validateSweep(value, findings);
+  return findings.filter((finding) => finding.level === "fail");
+}
+
 function validateSweep(value: unknown, findings: SimManifestFinding[]): void {
   if (value === undefined) return;
   if (!isRecord(value)) {
