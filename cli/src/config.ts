@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
-import TOML from "toml";
+import { parseToml } from "./toml.js";
 import { z } from "zod";
 
 import {
@@ -91,12 +91,11 @@ export function buildSimulateOptions(raw: Record<string, unknown>): { config: Si
     }
     let parsedToml: unknown;
     try {
-      parsedToml = TOML.parse(rawToml);
+      parsedToml = parseToml(rawToml, adapterPath);
     } catch (err) {
-      const parseErr = err as Error;
       throw new Error(
-        `${adapterPath}: TOML parse failed: ${parseErr.message}\n` +
-          `Check for an unclosed bracket, a missing quote, or a stray comma near the reported line/column.`
+        `${(err as Error).message}\n` +
+          `Check for an unclosed bracket, a missing quote, or a stray comma at that line and column.`
       );
     }
     // Throws on validation failure. Message includes file + key.

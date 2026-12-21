@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
-import TOML from "toml";
+import { parseToml } from "../toml.js";
 
 import { AXIS_CONTROLS } from "../campaign/schema.js";
 
@@ -102,7 +102,7 @@ export async function lintSimManifest(targetPath: string, cwd = process.cwd()): 
 
   let parsed: unknown;
   try {
-    parsed = TOML.parse(raw);
+    parsed = parseToml(raw, manifestPath);
   } catch (err) {
     findings.push({
       level: "fail",

@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
-import TOML from "toml";
+import { parseToml } from "../toml.js";
 
 import { canonicalJson, sha256Hex } from "../state-pack/json.js";
 import {
@@ -152,7 +152,7 @@ async function readSimBlock(
   if (!existsSync(manifestPath)) return null;
   let parsed: unknown;
   try {
-    parsed = TOML.parse(await readFile(manifestPath, "utf8"));
+    parsed = parseToml(await readFile(manifestPath, "utf8"), manifestPath);
   } catch {
     return null;
   }

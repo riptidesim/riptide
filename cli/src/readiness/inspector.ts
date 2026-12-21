@@ -5,7 +5,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import TOML from "toml";
+import { parseToml } from "../toml.js";
 
 import {
   AdapterSchema,
@@ -463,7 +463,7 @@ async function inspectBuildArtifacts(
 async function readAnchorProgramIds(anchorTomlPath: string): Promise<ReadinessProgramId[]> {
   if (!existsSync(anchorTomlPath)) return [];
   try {
-    const parsed = TOML.parse(await readFile(anchorTomlPath, "utf8"));
+    const parsed = parseToml(await readFile(anchorTomlPath, "utf8"), anchorTomlPath);
     const root = asRecord(parsed);
     const programs = root ? asRecord(root["programs"]) : null;
     if (!programs) return [];
@@ -491,7 +491,7 @@ async function readAnchorProgramIds(anchorTomlPath: string): Promise<ReadinessPr
 async function cargoTomlHasWorkspace(cargoTomlPath: string): Promise<boolean> {
   if (!existsSync(cargoTomlPath)) return false;
   try {
-    const parsed = TOML.parse(await readFile(cargoTomlPath, "utf8"));
+    const parsed = parseToml(await readFile(cargoTomlPath, "utf8"), cargoTomlPath);
     const root = asRecord(parsed);
     return root !== null && asRecord(root["workspace"]) !== null;
   } catch {
@@ -632,7 +632,7 @@ async function inspectAdapter(
   let validationStatus: AdapterValidationStatus = "valid";
   let validationError: string | undefined;
   try {
-    parsed = TOML.parse(raw);
+    parsed = parseToml(raw, adapterPath);
     validateAdapterForInspection(parsed, adapterPath, options);
   } catch (err) {
     validationStatus = "invalid";
@@ -1279,7 +1279,7 @@ async function readSetupGapsAdapter(setupGapsPath: string): Promise<string | und
 async function generatorInputPaths(rootPath: string, adapterPath: string): Promise<string[]> {
   const paths = [adapterPath];
   try {
-    const root = asRecord(TOML.parse(await readFile(adapterPath, "utf8"))) ?? {};
+    const root = asRecord(parseToml(await readFile(adapterPath, "utf8"), adapterPath)) ?? {};
     for (const key of ["program_so", "idl_path"]) {
       const declared = readString(root[key]);
       if (declared && shouldResolveDeclaredPath(declared, {})) {

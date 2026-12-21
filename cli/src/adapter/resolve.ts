@@ -9,7 +9,7 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import TOML from "toml";
+import { parseToml } from "../toml.js";
 
 import { monorepoRootFromModule } from "../orchestrator/index.js";
 import { validateAdapter, type Adapter } from "../schemas/adapter.js";
@@ -113,7 +113,7 @@ export async function loadAdapter(
   }
 
   try {
-    const parsed = TOML.parse(raw);
+    const parsed = parseToml(raw, resolved.path);
     const adapter = validateAdapter(parsed, resolved.path);
     return { ok: true, value: { resolved, adapter, raw } };
   } catch (err) {

@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 
-import TOML from "toml";
+import { parseToml } from "../toml.js";
 
 import type { GuidedSimRunDocument } from "./cartography.js";
 
@@ -111,7 +111,7 @@ async function readSimBlock(
   if (!existsSync(manifestPath)) return null;
   let parsed: unknown;
   try {
-    parsed = TOML.parse(await readFile(manifestPath, "utf8"));
+    parsed = parseToml(await readFile(manifestPath, "utf8"), manifestPath);
   } catch {
     return null;
   }

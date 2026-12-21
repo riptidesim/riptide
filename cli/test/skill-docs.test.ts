@@ -776,3 +776,11 @@ test("the reuse stage refreshes, repairs and reruns the previous region, and req
     cursor = index;
   }
 });
+
+test("a TOML syntax error names the file, line and column", async () => {
+  const { parseToml } = await import("../src/toml.js");
+  assert.throws(
+    () => parseToml('protocol = "generic"\n\n[lineage] rather than a comment\n', "adapters/escrow.toml"),
+    /^Error: adapters\/escrow\.toml:3:11: TOML syntax error: /
+  );
+});
