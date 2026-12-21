@@ -171,6 +171,8 @@ interface GuidedSimTxOutcome {
   expected_error?: boolean;
   /** The program-under-test instructions the transaction sent, by IDL name. */
   instructions?: string[];
+  /** Who the transaction was sent as: a persona id, or an author-given name. */
+  actor?: string;
 }
 
 interface GuidedSimIteration {
@@ -470,6 +472,24 @@ export function exercisedInstructions(runDoc: GuidedSimRunDocument): string[] | 
 }
 
 /**
+ * The actors the run exercised: those a successful transaction was sent as.
+ * `undefined` when no outcome records an actor (a run from before the runtime
+ * recorded them), so actor claims go unchecked.
+ */
+export function exercisedActors(runDoc: GuidedSimRunDocument): string[] | undefined {
+  let named = false;
+  const exercised = new Set<string>();
+  for (const iteration of runDoc.iterations) {
+    for (const tx of iteration.tx_outcomes ?? []) {
+      if (typeof tx.actor !== "string" || tx.actor.length === 0) continue;
+      named = true;
+      if (tx.ok === true && tx.expected_error !== true) exercised.add(tx.actor);
+    }
+  }
+  return named ? [...exercised].sort((a, b) => a.localeCompare(b)) : undefined;
+}
+
+/**
  * Distinct error-severity invariants that actually fired across the sweep, read
  * from the recorded `invariant_fires`. Sorted for determinism. Lets the report
  * name the invariant that really fired (e.g. `lp_outflow_material`) instead of a
@@ -598,6 +618,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     claim_boundary: CARTOGRAPHY_CLAIM_BOUNDARY,
     guided_sim_flows: exercisedFlows(input.runDoc),
     ...withDefined("guided_sim_instructions", exercisedInstructions(input.runDoc)),
+    ...withDefined("guided_sim_actors", exercisedActors(input.runDoc)),
     ...(input.runDoc.flows_per_iteration !== undefined
       ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
       : {}),

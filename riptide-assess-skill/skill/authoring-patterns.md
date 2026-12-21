@@ -21,10 +21,14 @@ let deposit = types::deposit_liquidity(program_id)
     .args(DepositLiquidityInstructionData { amount_a, amount_b })
     .resolve(&sim.world, DepositLiquidityFree { pool, depositor, payer: depositor })?;
 let vault_a = deposit.resolved_accounts()?.pool_account_a.pubkey;
-sim.world.transaction().instruction(deposit.instruction()).signer(depositor).label("deposit_liquidity").send()?;
+sim.world.transaction().instruction(deposit.instruction()).signer(depositor).actor("lp").label("deposit_liquidity").send()?;
 ```
 
-Set the args before `resolve` (seeds may read them). An account whose
+`.actor("lp")` names who the transaction is sent as. A persona's actions are
+sent as its id already; tag the transactions you send yourself (in `init` or a
+flow) with the actor name the Assessment's Coverage will use, because
+`riptide validate` counts an actor as exercised only when a successful
+transaction was sent as it. Set the args before `resolve` (seeds may read them). An account whose
 derivation `resolve` cannot reproduce exactly is a field of the `Free` struct
 rather than a guess. An instruction with nested account groups gets no
 `resolve`: set its accounts with `.accounts(...)`.

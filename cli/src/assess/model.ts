@@ -292,6 +292,8 @@ export interface AssessmentScope {
    * Assessment Context's coverage against. Absent when the run predates it.
    */
   instructions_exercised?: string[];
+  /** The actors a successful transaction of the run was sent as; absent when the run predates it. */
+  actors_exercised?: string[];
 }
 
 /** One coverage-matrix row. */
@@ -2467,6 +2469,9 @@ function resolveScope(
     claim_boundary: ASSESSMENT_CLAIM_BOUNDARY,
     ...(isGuidedSimDerived(summary) && summary.guided_sim_instructions
       ? { instructions_exercised: [...summary.guided_sim_instructions].sort((a, b) => a.localeCompare(b)) }
+      : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_actors
+      ? { actors_exercised: [...summary.guided_sim_actors].sort((a, b) => a.localeCompare(b)) }
       : {})
   };
 }

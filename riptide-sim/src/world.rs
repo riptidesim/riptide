@@ -40,6 +40,11 @@ pub struct TxOutcome {
     /// exercised. Empty when no namer is registered.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub instructions: Vec<String>,
+    /// Who the transaction was sent as: the persona acting when the executor
+    /// sent it, or the name an author gave with `.actor(..)`. The evidence for
+    /// which actors a run exercised.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 /// Names a program-under-test instruction from its data, by discriminator.
@@ -52,6 +57,7 @@ pub struct World {
     signers: BTreeMap<Pubkey, Keypair>,
     tx_log: Vec<TxOutcome>,
     instruction_namer: Option<InstructionNamer>,
+    acting_as: Option<String>,
     services: Vec<Box<dyn Service>>,
     service_tick_count: u64,
     rng: RiptideRng,
@@ -74,6 +80,7 @@ pub struct WorldTransactionBuilder<'world> {
     world: &'world mut World,
     instructions: Vec<Instruction>,
     label: Option<String>,
+    actor: Option<String>,
     signer_pubkeys: Vec<Pubkey>,
     expectation: TxExpectation,
 }
@@ -103,6 +110,7 @@ impl World {
             signers,
             tx_log: Vec::new(),
             instruction_namer: None,
+            acting_as: None,
             services: Vec::new(),
             service_tick_count: 0,
             rng: RiptideRng::default(),
@@ -190,6 +198,13 @@ impl World {
 
     pub fn rng(&mut self) -> &mut RiptideRng {
         &mut self.rng
+    }
+
+    /// Send every transaction until the next call as `actor` (`None`: as no
+    /// one), and return who they were sent as before. The persona step sets
+    /// it around each persona's action.
+    pub fn act_as(&mut self, actor: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.acting_as, actor)
     }
 
     /// Record, on every transaction outcome, which program-under-test
@@ -362,6 +377,7 @@ impl World {
         signer_pubkeys: &[Pubkey],
     ) -> Result<TxOutcome> {
         let instructions = self.instruction_names(ixs);
+        let actor = self.acting_as.clone();
         let blockhash = self.svm.latest_blockhash();
         let signers = signer_pubkeys
             .iter()
@@ -389,6 +405,7 @@ impl World {
                 logs: meta.logs,
                 compute_units_consumed: meta.compute_units_consumed,
                 instructions,
+                actor,
             },
             Err(failed) => TxOutcome {
                 label: label.map(str::to_owned),
@@ -399,6 +416,7 @@ impl World {
                 logs: failed.meta.logs,
                 compute_units_consumed: failed.meta.compute_units_consumed,
                 instructions,
+                actor,
             },
         };
         self.tx_log.push(outcome.clone());
@@ -820,6 +838,7 @@ impl<'world> WorldTransactionBuilder<'world> {
             world,
             instructions: Vec::new(),
             label: None,
+            actor: None,
             signer_pubkeys: Vec::new(),
             expectation: TxExpectation::Success,
         }
@@ -827,6 +846,13 @@ impl<'world> WorldTransactionBuilder<'world> {
 
     pub fn instruction(mut self, instruction: Instruction) -> Self {
         self.instructions.push(instruction);
+        self
+    }
+
+    /// Who this transaction is sent as (`"maker"`, `"keeper"`): what an
+    /// Assessment's Coverage names as an exercised actor.
+    pub fn actor(mut self, actor: impl Into<String>) -> Self {
+        self.actor = Some(actor.into());
         self
     }
 
@@ -872,14 +898,20 @@ impl<'world> WorldTransactionBuilder<'world> {
             world,
             instructions,
             label,
+            actor,
             signer_pubkeys,
             expectation,
         } = self;
+        let ambient = actor.map(|actor| world.act_as(Some(actor)));
         let outcome = world.process_transaction_outcome_with_selected_signers(
             &instructions,
             label.as_deref(),
             &signer_pubkeys,
-        )?;
+        );
+        if let Some(ambient) = ambient {
+            world.act_as(ambient);
+        }
+        let outcome = outcome?;
         match expectation {
             TxExpectation::Outcome => Ok(outcome),
             TxExpectation::Success => enforce_expected_success(outcome, label.as_deref()),
@@ -1006,6 +1038,35 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome.instructions, vec!["deposit".to_string()]);
+    }
+
+    #[test]
+    fn an_outcome_records_who_it_was_sent_as() {
+        let mut world = World::default();
+        let admin = world.admin_pubkey();
+        let send = |world: &mut World, actor: Option<&str>| {
+            let builder = world
+                .transaction()
+                .instruction(transfer(&admin, &Pubkey::new_unique(), 1_000_000))
+                .record_outcome();
+            match actor {
+                Some(actor) => builder.actor(actor).send(),
+                None => builder.send(),
+            }
+            .unwrap()
+            .actor
+        };
+
+        assert_eq!(send(&mut world, None), None);
+        assert_eq!(send(&mut world, Some("maker")).as_deref(), Some("maker"));
+        world.act_as(Some("backer_a".into()));
+        assert_eq!(send(&mut world, None).as_deref(), Some("backer_a"));
+        assert_eq!(send(&mut world, Some("maker")).as_deref(), Some("maker"));
+        assert_eq!(
+            send(&mut world, None).as_deref(),
+            Some("backer_a"),
+            "an explicit actor is restored after"
+        );
     }
 
     fn world_with_data(data: Vec<u8>) -> (World, Pubkey) {

@@ -610,6 +610,53 @@ test("validate --json: Coverage claims only the instructions a successful transa
   assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
 });
 
+test("validate --json: Coverage claims only the actors a successful transaction was sent as", async () => {
+  // The example context claims borrower and keeper exercised, admin not.
+  const sentAs = (actors: Array<{ actor: string; ok: boolean }>) =>
+    iterationsSending([]).map((iteration) => ({
+      ...iteration,
+      tx_outcomes: [
+        ...(iteration as { tx_outcomes: object[] }).tx_outcomes,
+        ...actors.map(({ actor, ok }) => ({ label: "step", ok, actor }))
+      ]
+    }));
+
+  const keeperNeverLanded = await validWorkspace(undefined, {
+    iterations: sentAs([
+      { actor: "borrower", ok: true },
+      { actor: "keeper", ok: false }
+    ])
+  });
+  const { message, next } = problemOf(
+    await assertRejected(keeperNeverLanded, "validate_coverage_unevidenced"),
+    "validate_coverage_unevidenced"
+  );
+  assert.match(message, /lists `keeper` as exercised, but no successful transaction of the run was sent as it \(sent as: borrower\)/);
+  assert.match(next, /coverage\.actors\.not_exercised/);
+  assert.match(next, /\.actor\("<name>"\)/);
+
+  const adminActed = await validWorkspace(undefined, {
+    iterations: sentAs([
+      { actor: "borrower", ok: true },
+      { actor: "keeper", ok: true },
+      { actor: "admin", ok: true }
+    ])
+  });
+  assert.match(
+    problemOf(await assertRejected(adminActed, "validate_coverage_understated"), "validate_coverage_understated").message,
+    /`admin` as not exercised, but a successful transaction of the run was sent as it/
+  );
+
+  const honest = await validWorkspace(undefined, {
+    iterations: sentAs([
+      { actor: "borrower", ok: true },
+      { actor: "keeper", ok: true }
+    ])
+  });
+  const passed = await validate(honest);
+  assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
+});
+
 test("validate --json: a breached invariant needs a Breach, and a Breach needs a breached invariant", async () => {
   const cwd = await validWorkspace();
   await editContext(cwd, (context) => (context.breaches = []));

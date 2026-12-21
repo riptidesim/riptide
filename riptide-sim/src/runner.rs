@@ -1302,6 +1302,7 @@ mod tests {
             logs: Vec::new(),
             compute_units_consumed: 100,
             instructions: Vec::new(),
+            actor: None,
         }
     }
 

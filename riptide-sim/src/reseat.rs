@@ -199,7 +199,10 @@ pub fn step_personas(
         let observation = observe(world, agent);
         let decision = runtime.decide(agent, &observation, &action_space);
         if !matches!(decision.chosen, RuntimeAction::NoOp) {
-            executor.execute(world, &actors[idx], &decision.chosen, decision.amount)?;
+            let ambient = world.act_as(Some(agent.policy.persona_id.clone()));
+            let executed = executor.execute(world, &actors[idx], &decision.chosen, decision.amount);
+            world.act_as(ambient);
+            executed?;
             agent.total_actions += 1;
         }
         decisions.push(decision);
@@ -258,6 +261,7 @@ mod tests {
                 logs: Vec::new(),
                 compute_units_consumed: 0,
                 instructions: Vec::new(),
+                actor: None,
             })
         }
     }
@@ -290,6 +294,66 @@ mod tests {
         );
         assert_eq!(executor.executed, vec![("open_swap".to_string(), 10.0)]);
         assert_eq!(agents[0].total_actions, 1);
+    }
+
+    /// Sends one real transfer per action, as the generated executor sends instructions.
+    struct SendingExecutor {
+        space: Vec<RuntimeAction>,
+    }
+
+    impl ActionExecutor for SendingExecutor {
+        fn action_space(&self) -> &[RuntimeAction] {
+            &self.space
+        }
+
+        fn execute(
+            &mut self,
+            world: &mut World,
+            _actor: &Pubkey,
+            action: &RuntimeAction,
+            _amount: f64,
+        ) -> Result<TxOutcome> {
+            let admin = world.admin_pubkey();
+            world
+                .transaction()
+                .instruction(solana_system_interface::instruction::transfer(
+                    &admin,
+                    &Pubkey::new_unique(),
+                    1_000_000,
+                ))
+                .label(action.as_str())
+                .record_outcome()
+                .send()
+        }
+    }
+
+    #[test]
+    fn a_persona_s_transactions_are_sent_as_that_persona() {
+        let mut world = World::new(Pubkey::new_unique());
+        let mut runtime = AgentRuntime::new(7);
+        let mut agents = vec![Agent::new("a", policy("open_swap"), 1_000.0)];
+        let mut executor = SendingExecutor {
+            space: vec![RuntimeAction::Custom("open_swap".into())],
+        };
+
+        step_personas(
+            &mut world,
+            &mut runtime,
+            &mut agents,
+            &[Pubkey::new_unique()],
+            |_world, _agent| ObservationBuilder::new(1).build(),
+            &mut executor,
+        )
+        .unwrap();
+
+        let sent = world.tx_log().last().unwrap();
+        assert_eq!(
+            sent.actor.as_deref(),
+            Some("test"),
+            "the persona id of policy(..)"
+        );
+        let after = world.act_as(None);
+        assert_eq!(after, None, "the persona step leaves no actor behind");
     }
 
     #[test]

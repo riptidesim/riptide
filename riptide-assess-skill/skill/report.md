@@ -233,7 +233,11 @@ shape is versioned by `schema_version`; every string is non-empty:
 - `scope_declaration` holds every assumption made in place of user input,
   each with its reason and the overriding Steering Hint.
 - `coverage` names the instructions and actors the simulation exercised and
-  those it did not. A name is never in both lists.
+  those it did not. A name is never in both lists. An instruction is
+  exercised when a successful transaction sent it; an actor when a successful
+  transaction was sent as it: a persona's id for its actions, the name given
+  with `.actor("<name>")` for your own. The Engine Output lists both under
+  Scope, and the gate holds the lists to them.
 - Every instruction or actor under `not_exercised` has a Gap whose `subject`
   is that exact name. Other Gaps (an invariant with no Firing Check, a sweep
   axis left out) sit beside them.
@@ -325,7 +329,8 @@ It checks that `assessment.json` still matches its digest, that
 instruction and actor, that the instructions it lists as exercised are exactly
 those a successful transaction of the run sent (the runtime names each
 instruction a transaction sends from its discriminator, whatever its label,
-and the Engine Output lists them under Scope), that it reports every Floor Invariant of its family
+and the Engine Output lists them under Scope), and likewise the actors those
+transactions were sent as, that it reports every Floor Invariant of its family
 with `floor` provenance and no other invariant as `floor`, that no invariant
 is `held` or `breached` without a `fired` Firing Check, that every
 `breached` invariant has a Breach carrying its exact pinned replay command and

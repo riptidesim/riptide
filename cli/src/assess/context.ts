@@ -440,22 +440,50 @@ function checkCoverageEvidence(
   rerun: string,
   problems: CommandError[]
 ): void {
-  const evidence = model.scope.instructions_exercised;
+  checkCoverageKind(
+    "instructions",
+    model.scope.instructions_exercised,
+    context.coverage.instructions,
+    { ran: "a successful transaction of the run sent it", seen: "sent", fix: "make a flow send it successfully" },
+    rerun,
+    problems
+  );
+  checkCoverageKind(
+    "actors",
+    model.scope.actors_exercised,
+    context.coverage.actors,
+    {
+      ran: "a successful transaction of the run was sent as it",
+      seen: "sent as",
+      fix: "send a transaction as it (a persona's actions are sent as its id; tag your own with `.actor(\"<name>\")`)"
+    },
+    rerun,
+    problems
+  );
+}
+
+function checkCoverageKind(
+  kind: "instructions" | "actors",
+  evidence: string[] | undefined,
+  claimed: { exercised: string[]; not_exercised: string[] },
+  words: { ran: string; seen: string; fix: string },
+  rerun: string,
+  problems: CommandError[]
+): void {
   if (evidence === undefined) return;
   const ran = new Set(evidence);
-  const { exercised, not_exercised } = context.coverage.instructions;
-  for (const name of exercised.filter((instruction) => !ran.has(instruction))) {
+  for (const name of claimed.exercised.filter((entry) => !ran.has(entry))) {
     problems.push({
       code: "validate_coverage_unevidenced",
-      message: `${ASSESSMENT_CONTEXT_FILE} lists \`${name}\` as exercised, but no successful transaction of the run sent it (sent: ${evidence.join(", ") || "none"})`,
-      next: `move \`${name}\` to coverage.instructions.not_exercised with a Gap saying why it never ran, or make a flow send it successfully and rerun the sweep, ${rerun}`
+      message: `${ASSESSMENT_CONTEXT_FILE} lists \`${name}\` as exercised, but no ${words.ran.replace(/^a /, "")} (${words.seen}: ${evidence.join(", ") || "none"})`,
+      next: `move \`${name}\` to coverage.${kind}.not_exercised with a Gap saying why it never ran, or ${words.fix} and rerun the sweep, ${rerun}`
     });
   }
-  for (const name of not_exercised.filter((instruction) => ran.has(instruction))) {
+  for (const name of claimed.not_exercised.filter((entry) => ran.has(entry))) {
     problems.push({
       code: "validate_coverage_understated",
-      message: `${ASSESSMENT_CONTEXT_FILE} lists \`${name}\` as not exercised, but a successful transaction of the run sent it`,
-      next: `move \`${name}\` to coverage.instructions.exercised and drop its Gap, ${rerun}`
+      message: `${ASSESSMENT_CONTEXT_FILE} lists \`${name}\` as not exercised, but ${words.ran}`,
+      next: `move \`${name}\` to coverage.${kind}.exercised and drop its Gap, ${rerun}`
     });
   }
 }

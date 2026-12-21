@@ -69,6 +69,8 @@ export interface CampaignSummaryJson {
    * runtime recorded them.
    */
   guided_sim_instructions?: string[];
+  /** Additive, optional: the actors a successful guided-sim transaction was sent as. */
+  guided_sim_actors?: string[];
   /**
    * Additive, optional: the execution-honesty gate report for a guided-sim
    * sweep (positive control / lifecycle-executed / determinism). Set only by the
