@@ -226,7 +226,8 @@ simulation runs:
   than its adapter, program `.so` or IDL (the adapter named in its
   `setup-gaps.json`), a risk surface older than the sim crate's sources, or
   an assessment whose `reproduction.hashes.surface_sha256` matches no
-  surface on disk is reported as `sim-crate-stale`, `risk-surface-stale` or
+  surface on disk, or whose `summary_sha256` no longer matches the
+  `campaign-summary.json` beside that surface, is reported as `sim-crate-stale`, `risk-surface-stale` or
   `assessment-stale`, and the level drops to the last current stage.
   The health check probes the documented
   toolchain surface (`node`, `npm`, `rustc`, `cargo`, `solana`,

@@ -225,11 +225,15 @@ export interface ReadinessSimCrateInspection extends ReadinessArtifact {
 export interface ReadinessRiskSurfaceInspection extends ReadinessArtifact {
   mtimeMs: number;
   sha256: string;
+  /** sha256 of the `campaign-summary.json` beside it, when there is one. */
+  summarySha256?: string;
 }
 
 export interface ReadinessAssessmentInspection extends ReadinessArtifact {
   /** `reproduction.hashes.surface_sha256`: the bytes of the surface it was built from. */
   surfaceSha256?: string;
+  /** `reproduction.hashes.summary_sha256`: the bytes of the summary beside that surface. */
+  summarySha256?: string;
 }
 
 export interface ReadinessInspection {
@@ -1313,7 +1317,13 @@ async function inspectRiskSurfaces(rootPath: string, riptidePath: string): Promi
   for (const found of await inspectNamedArtifacts(rootPath, riptidePath, "risk-surface.json", "risk-surface")) {
     try {
       const [bytes, stats] = await Promise.all([readFile(found.path), stat(found.path)]);
-      surfaces.push({ ...found, mtimeMs: stats.mtimeMs, sha256: createHash("sha256").update(bytes).digest("hex") });
+      const summary = await readFile(path.join(path.dirname(found.path), "campaign-summary.json")).catch(() => null);
+      surfaces.push({
+        ...found,
+        mtimeMs: stats.mtimeMs,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        ...(summary ? { summarySha256: createHash("sha256").update(summary).digest("hex") } : {}),
+      });
     } catch {
       // Vanished between the walk and the read: not a surface.
     }
@@ -1325,16 +1335,18 @@ async function inspectAssessments(rootPath: string, riptidePath: string): Promis
   const assessments: ReadinessAssessmentInspection[] = [];
   for (const found of await inspectNamedArtifacts(rootPath, riptidePath, "assessment.json", "assessment")) {
     let surfaceSha256: string | undefined;
+    let summarySha256: string | undefined;
     try {
       const parsed = JSON.parse(await readFile(found.path, "utf8")) as {
-        reproduction?: { hashes?: { surface_sha256?: unknown } };
+        reproduction?: { hashes?: { surface_sha256?: unknown; summary_sha256?: unknown } };
       };
-      const value = parsed.reproduction?.hashes?.surface_sha256;
-      if (typeof value === "string") surfaceSha256 = value;
+      const hashes = parsed.reproduction?.hashes;
+      if (typeof hashes?.surface_sha256 === "string") surfaceSha256 = hashes.surface_sha256;
+      if (typeof hashes?.summary_sha256 === "string") summarySha256 = hashes.summary_sha256;
     } catch {
       // Unreadable: kept, with no surface it can be matched to.
     }
-    assessments.push({ ...found, ...(surfaceSha256 ? { surfaceSha256 } : {}) });
+    assessments.push({ ...found, ...(surfaceSha256 ? { surfaceSha256 } : {}), ...(summarySha256 ? { summarySha256 } : {}) });
   }
   return assessments;
 }

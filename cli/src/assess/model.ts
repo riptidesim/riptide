@@ -574,6 +574,12 @@ export interface AssessmentReproductionHashes {
   surface_digest: string | null;
   /** `sha256sum risk-surface.json` of the on-disk bytes; `null` when there is no surface. */
   surface_sha256: string | null;
+  /**
+   * `sha256sum campaign-summary.json`: two sweeps with the same surface can
+   * differ in what they sent and what the program refused. Absent when the
+   * summary was not read from disk.
+   */
+  summary_sha256?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -793,6 +799,12 @@ export interface BuildAssessmentInput {
   surface: RiskSurfaceDocument;
   /** Raw on-disk bytes of `risk-surface.json`, hashed for the reproduction block. */
   surfaceRawBytes: string;
+  /**
+   * Raw on-disk bytes of `campaign-summary.json`, hashed for the reproduction
+   * block: the evidence the surface does not carry (instructions sent,
+   * refusals, skips). Absent when the caller built the summary in memory.
+   */
+  summaryRawBytes?: string;
   retentionManifest: CampaignRetentionManifest;
   inputs?: AssessmentInputs;
 }
@@ -858,6 +870,7 @@ export async function ingestAssessment(options: IngestAssessmentOptions): Promis
       "assess_artifact_schema_mismatch"
     );
   }
+  const summaryRawBytes = await readFile(path.join(root, CAMPAIGN_SUMMARY_FILE), "utf8");
   const surfaceRawBytes = await readRaw(
     path.join(root, RISK_SURFACE_FILE),
     RISK_SURFACE_FILE,
@@ -876,6 +889,7 @@ export async function ingestAssessment(options: IngestAssessmentOptions): Promis
     summary,
     surface,
     surfaceRawBytes,
+    summaryRawBytes,
     retentionManifest,
     inputs: options.inputs
   });
@@ -1261,7 +1275,8 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
     surface,
     surfaceSha256,
     inputs.reproductionCommands,
-    summary.guided_sim_flows_per_iteration
+    summary.guided_sim_flows_per_iteration,
+    input.summaryRawBytes === undefined ? undefined : sha256Hex(input.summaryRawBytes)
   );
 
   // NOTE: this literal must NOT gain a `shape` or `correctness` key — the
@@ -2669,7 +2684,8 @@ function resolveReproduction(
   surface: RiskSurfaceDocument,
   surfaceSha256: string,
   commandOverride: string[] | undefined,
-  flowsPerIteration: number | undefined
+  flowsPerIteration: number | undefined,
+  summarySha256: string | undefined
 ): AssessmentReproduction {
   const commands = commandOverride ?? [`riptide assess ${shellQuote(campaignRootLabel)}`];
   return {
@@ -2677,14 +2693,15 @@ function resolveReproduction(
     campaign_root: campaignRootLabel,
     commands,
     artifacts: [
-      { path: `${campaignRootLabel}/campaign-summary.json`, hash: null },
+      { path: `${campaignRootLabel}/campaign-summary.json`, hash: summarySha256 ?? null },
       { path: `${campaignRootLabel}/risk-surface.json`, hash: surfaceSha256 },
       { path: `${campaignRootLabel}/retention-manifest.json`, hash: null }
     ],
     hashes: {
       campaign_digest: campaign.campaign_digest,
       surface_digest: surface.surface_digest,
-      surface_sha256: surfaceSha256
+      surface_sha256: surfaceSha256,
+      ...(summarySha256 ? { summary_sha256: summarySha256 } : {})
     }
   };
 }

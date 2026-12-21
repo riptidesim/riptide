@@ -149,10 +149,16 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
   if (currentSurfaces.length === 0 && surfaces.length > 0 && newestSource) {
     stale.riskSurface = { output: surfaces[0]!.relativePath, changed: newestSource.relativePath };
   }
-  const currentSurfaceHashes = new Set(currentSurfaces.map((surface) => surface.sha256));
   const assessments = currentSurfaces.length > 0 ? inspection.riptide.assessments : [];
-  const currentAssessments = assessments.filter(
-    (assessment) => assessment.surfaceSha256 !== undefined && currentSurfaceHashes.has(assessment.surfaceSha256)
+  // An Assessment is current when it was built from a current surface and,
+  // when it recorded one, the summary beside it: the summary carries what the
+  // sweep sent and what the program refused, which the surface does not.
+  const currentAssessments = assessments.filter((assessment) =>
+    currentSurfaces.some(
+      (surface) =>
+        assessment.surfaceSha256 === surface.sha256 &&
+        (assessment.summarySha256 === undefined || assessment.summarySha256 === surface.summarySha256)
+    )
   );
   if (currentAssessments.length === 0 && assessments.length > 0) {
     stale.assessment = { output: assessments[0]!.relativePath };
@@ -338,7 +344,7 @@ function buildReasons(
     partial.push({
       code: "assessment-stale",
       layer: "assessment",
-      message: `${facts.stale.assessment.output} was built from a risk surface no longer on disk (its surface_sha256 matches no current risk-surface.json).`,
+      message: `${facts.stale.assessment.output} was built from a risk surface no longer on disk (its surface_sha256 and summary_sha256 match no current risk-surface.json and the campaign-summary.json beside it).`,
       evidence: [facts.stale.assessment.output, ...facts.riskSurfacePaths],
     });
   } else if (nextLevel === "L6") {

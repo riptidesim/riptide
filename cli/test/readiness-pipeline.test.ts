@@ -162,6 +162,25 @@ test("an assessment built from a different surface is stale", async () => {
   assert.match(report.nextActions[0]!.action, /riptide assess/);
 });
 
+test("an assessment whose surface still matches but whose summary changed is stale", async () => {
+  // Same surface, different refusals: the summary carries them, the surface does not.
+  const root = await repoAtStage("assessment");
+  const sweep = path.join(root, ".riptide", "runs", "sweep");
+  const assessmentFile = path.join(root, ".riptide", "assessments", "001", "assessment.json");
+  const summaryAt = (refusals: number) => JSON.stringify({ guided_sim_refusals: [{ instruction: "swap", count: refusals }] });
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+  const assessment = JSON.parse(await readFile(assessmentFile, "utf8")) as { reproduction: { hashes: Record<string, string> } };
+  assessment.reproduction.hashes.summary_sha256 = sha(summaryAt(4));
+  await put(assessmentFile, JSON.stringify(assessment), 3);
+
+  await put(path.join(sweep, "campaign-summary.json"), summaryAt(4), 2);
+  assert.equal((await inspectAndAnalyzeReadiness(root)).report.support.partialReasons.some((r) => r.code === "assessment-stale"), false);
+
+  await put(path.join(sweep, "campaign-summary.json"), summaryAt(9), 2);
+  const { report } = await inspectAndAnalyzeReadiness(root);
+  assert.ok(report.support.partialReasons.some((r) => r.code === "assessment-stale"), "a summary that changed under the same surface");
+});
+
 test("a sim crate names its adapter relative to itself, and readiness still sees an edit to it", async () => {
   const root = await repoAtStage("assessment");
   await put(
