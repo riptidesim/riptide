@@ -2305,7 +2305,7 @@ function resolveVerdict(
   }
   if (summary.totals.invariant_failed_runs > 0) {
     const rate = formatRate(summary.totals.invariant_failure_rate);
-    const reach = adversaryReach(surface);
+    const reach = protocolSettingSurvivesAdversary(surface) ? null : adversaryReach(surface);
     if (reach) {
       return {
         value: "needs_fix",
@@ -2355,10 +2355,46 @@ function adversaryReach(surface: RiskSurfaceDocument): { axis: string; value: st
       .map((cell) => cell.coords.find((coord) => coord.axis === axis.name)?.bin_index)
       .filter((index): index is number => index !== undefined);
     if (failing.length === 0) continue;
-    const bin = axis.bins[Math.min(...failing)];
+    // Bins keep the sweep's declared order, so the lowest is by value, not index.
+    const bin = failing
+      .map((index) => axis.bins[index])
+      .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== undefined)
+      .sort((a, b) => binMagnitude(a) - binMagnitude(b))[0];
     if (bin) return { axis: axis.name, value: bin.label };
   }
   return null;
+}
+
+/**
+ * Whether some setting of the protocol-controlled axes stays under the
+ * safe-region threshold at every adversary and market value it was swept at:
+ * then the operator can tune into it, and an adversary reaching a failure
+ * elsewhere is not proof that no protocol setting holds. A setting counts only
+ * when every one of its cells ran. Without protocol-controlled axes there is
+ * no setting to choose, so this is false.
+ */
+function protocolSettingSurvivesAdversary(surface: RiskSurfaceDocument): boolean {
+  const protocolAxes = surface.axes.filter((axis) => axis.control === "protocol").map((axis) => axis.name);
+  if (protocolAxes.length === 0) return false;
+  const threshold = surface.safe_region.threshold;
+  const settings = new Map<string, { ran: boolean; held: boolean }>();
+  for (const cell of surface.cells) {
+    const key = protocolAxes
+      .map((axis) => String(cell.coords.find((coord) => coord.axis === axis)?.bin_index))
+      .join("|");
+    const setting = settings.get(key) ?? { ran: true, held: true };
+    if (cell.run_count === 0) setting.ran = false;
+    else if (cell.invariant_failure_rate > threshold) setting.held = false;
+    settings.set(key, setting);
+  }
+  return [...settings.values()].some((setting) => setting.ran && setting.held);
+}
+
+/** A bin's numeric position for ordering: its value, or its lower edge, or its index. */
+function binMagnitude(bin: RiskSurfaceDocument["axes"][number]["bins"][number]): number {
+  if ("value" in bin && typeof bin.value === "number") return bin.value;
+  if ("lower" in bin && typeof bin.lower === "number") return bin.lower;
+  return bin.index;
 }
 
 function declaredRationale(verdict: AssessmentVerdict): string {

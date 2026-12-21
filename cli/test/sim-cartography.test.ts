@@ -386,6 +386,79 @@ test("sim cartography: the surface records a declared axis control, and only whe
   assert.equal(surface.axes[0]!.control, "adversary");
 });
 
+/** A full fee x donation sweep, one seed per cell, failing where `fails` says. */
+function feeDonationDoc(fees: number[], donations: number[], fails: (fee: number, donation: number) => boolean): GuidedSimRunDocument {
+  const iterations = [];
+  let idx = 0;
+  for (const fee of fees) {
+    for (const donation of donations) {
+      iterations.push({
+        iteration: idx,
+        seed: idx.toString(16).padStart(64, "0"),
+        status: "passed",
+        panic: false,
+        parameters: { fee_bps: fee, donation },
+        metrics: { bad_debt: fails(fee, donation) ? 1 : 0 },
+        tx_outcomes: [{ label: "deposit", ok: true }],
+        ...(fails(fee, donation) ? { invariant_fires: ["solvency"] } : {})
+      });
+      idx += 1;
+    }
+  }
+  return { status: "passed", base_seed: "52".repeat(32), retained_failing_seed: null, iterations };
+}
+
+async function verdictOf(doc: GuidedSimRunDocument, sweep: Parameters<typeof buildCartographyArtifacts>[0]["sweep"]) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-verdict-"));
+  try {
+    await emitCartographyRoot(
+      buildCartographyArtifacts({
+        runDoc: doc,
+        sweep,
+        cartography: CARTO,
+        positiveControl: { parameter: "donation", value: 0 },
+        lifecycle: { required_flows: ["deposit"] }
+      }),
+      root
+    );
+    let output = "";
+    const capture = (chunk: string) => {
+      output += chunk;
+    };
+    const exitCode = await runAssess(root, {}, { stdoutWrite: capture, stderrWrite: capture, color: false });
+    assert.equal(exitCode, 0, output);
+    return (JSON.parse(await readFile(path.join(root, "assessment.json"), "utf8")) as {
+      verdict: { value: string; rationale: string };
+    }).verdict;
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("sim cartography: a protocol setting that holds at every adversary value is tuning, not needs_fix", async () => {
+  const fees = [1, 5];
+  const donations = [100, 10, 0];
+  const sweep = {
+    name: "fee_bps",
+    values: fees,
+    seedsPerValue: 1,
+    axes: [
+      { name: "fee_bps", values: fees, control: "protocol" as const },
+      { name: "donation", values: donations, control: "adversary" as const }
+    ]
+  };
+
+  // Only fee=1 breaks, at donations 100 and 10: fee=5 holds against every donation.
+  const tunable = await verdictOf(feeDonationDoc(fees, donations, (fee, donation) => fee === 1 && donation >= 10), sweep);
+  assert.equal(tunable.value, "needs_campaign_tuning", tunable.rationale);
+
+  // Both fees break: no setting holds, and the lowest breaking donation is 10,
+  // though the sweep declared 100 first.
+  const broken = await verdictOf(feeDonationDoc(fees, donations, (_fee, donation) => donation >= 10), sweep);
+  assert.equal(broken.value, "needs_fix", broken.rationale);
+  assert.match(broken.rationale, /`donation` reaches 10;/);
+});
+
 test("sim cartography: invariant failures along an adversary axis are needs_fix, not tuning", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "carto-needs-fix-"));
   try {
