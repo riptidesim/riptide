@@ -497,8 +497,18 @@ export function buildRiskSurfaceDocument(input: BuildRiskSurfaceInput): RiskSurf
   // Place each run onto the grid. Runs missing a swept-axis coordinate cannot
   // be positioned and are excluded (never silently — a warning is emitted).
   const placements = new Map<string, RiskSurfaceRunInput[]>();
+  // Only completed runs are evidence about the protocol. A run that errored or
+  // was skipped says nothing about whether the invariants hold, so counting it
+  // in a cell's denominator would make a cell of errors look safe.
+  const evidence = input.runs.filter((run) => run.status === "pass" || run.status === "fail");
+  const withheld = input.runs.length - evidence.length;
+  if (withheld > 0) {
+    warnings.push(
+      `${withheld} run(s) errored or were skipped and are left off the surface: a cell's run count and failure rate cover completed runs only`
+    );
+  }
   let unplaceable = 0;
-  for (const run of input.runs) {
+  for (const run of evidence) {
     const coord = placeRun(run, axes);
     if (!coord) {
       unplaceable += 1;
@@ -551,7 +561,7 @@ export function buildRiskSurfaceDocument(input: BuildRiskSurfaceInput): RiskSurf
     );
   }
 
-  const sensitivity = buildSensitivity(axes, input.runs);
+  const sensitivity = buildSensitivity(axes, evidence);
   const safeRegion = buildSafeRegion(axes, cells, config.safe_region_failure_rate_threshold);
 
   const document: Omit<RiskSurfaceDocument, "surface_digest"> = {

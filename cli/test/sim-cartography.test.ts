@@ -213,9 +213,25 @@ test("sim cartography: risk-surface.json bytes are stable for a fixed sweep (R6.
   assert.equal(digest, SURFACE_SHA256, "guided-sim cartography surface bytes drifted from the recorded pin");
 });
 
+test("sim cartography: a cell is judged on its completed runs, so a cell of errored runs is empty, not safe", () => {
+  const doc = syntheticSweepDoc();
+  // Every run at 0 bps errors: before, the cell read 3 runs at a 0% failure rate.
+  for (const iteration of doc.iterations) {
+    if ((iteration.parameters as Record<string, number>).rate_shock_bps === 0) iteration.status = "failed";
+  }
+  const surface = JSON.parse(buildCartographyArtifacts({ runDoc: doc, sweep: SWEEP, cartography: CARTO }).riskSurfaceJson) as {
+    cells: Array<{ coords: Array<{ bin_index: number }>; run_count: number; invariant_failure_rate: number }>;
+    warnings: string[];
+  };
+  const cell = (bin: number) => surface.cells.find((candidate) => candidate.coords[0]!.bin_index === bin)!;
+  assert.equal(cell(0).run_count, 0);
+  assert.equal(cell(1).run_count, 2, "the 100-bps cell keeps its two completed runs, not the errored third");
+  assert.ok(surface.warnings.some((warning) => /4 run\(s\) errored or were skipped and are left off the surface/.test(warning)), surface.warnings.join(" | "));
+});
+
 // Recorded gate hash for the synthetic sweep above. Regenerate intentionally if
 // the surface schema or this fixture changes.
-const SURFACE_SHA256 = "c6f363ad604426e3bb5af4d8c9d00bb376b805ea21332094ceed8cf6e2ea238e";
+const SURFACE_SHA256 = "e655d3afea7b67ffae902ac3f95c7925fa8ca674d90c0cd7d19bd0056a31d30b";
 
 /**
  * A synthetic 2-D guided-sim sweep over `rate_shock_bps` x `collateral_ratio`
