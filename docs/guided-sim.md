@@ -188,7 +188,10 @@ message. When the failure happened inside a flow step,
 `first_failing_flow_step` copies that non-passed trace entry; failures
 from `init`, flow selection, `end`, or regression hashing keep
 `first_failing_flow_step` null so the artifact does not misattribute a
-non-flow failure to a flow. These fields are additive: older
+non-flow failure to a flow. `programs` lists every program the run
+loaded from a `.so`: its id, its path relative to the sim crate, and the
+sha256 of the bytes loaded. A program whose bytes differ between
+iterations (rebuilt during the run) fails the run. These fields are additive: older
 `guided-sim-run.json` artifacts that only have `schema_version`,
 `flow_counts`, `tx_outcomes`, `totals`, and `retained_failing_seed`
 remain valid review inputs.

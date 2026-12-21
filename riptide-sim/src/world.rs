@@ -84,6 +84,17 @@ pub struct World {
     /// Per-iteration persona actions skipped before sending, by the
     /// instruction they would have sent: an account they read was gone.
     iteration_skips: BTreeMap<String, u64>,
+    /// Every program loaded from a `.so`, by program id: what the run executed.
+    loaded_programs: BTreeMap<String, LoadedProgram>,
+}
+
+/// A program the world loaded from a `.so`: the path it was read from,
+/// relative to the working directory when it is below a common ancestor, and
+/// the sha256 of the bytes loaded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LoadedProgram {
+    pub path: String,
+    pub sha256: String,
 }
 
 pub struct WorldTransactionBuilder<'world> {
@@ -131,6 +142,7 @@ impl World {
             iteration_metrics: BTreeMap::new(),
             iteration_invariant_fires: Vec::new(),
             iteration_skips: BTreeMap::new(),
+            loaded_programs: BTreeMap::new(),
         }
     }
 
@@ -191,6 +203,11 @@ impl World {
 
     pub fn iteration_skips(&self) -> &BTreeMap<String, u64> {
         &self.iteration_skips
+    }
+
+    /// Every program loaded from a `.so` so far, by program id.
+    pub fn loaded_programs(&self) -> &BTreeMap<String, LoadedProgram> {
+        &self.loaded_programs
     }
 
     pub fn iteration_invariant_fires(&self) -> &[String] {
@@ -350,6 +367,13 @@ impl World {
                     so_path.display()
                 )
             })?;
+        self.loaded_programs.insert(
+            program_id.to_string(),
+            LoadedProgram {
+                path: relative_to_cwd(so_path),
+                sha256: format!("{:x}", Sha256::digest(&program_bytes)),
+            },
+        );
         Ok(program_id)
     }
 
@@ -1049,6 +1073,36 @@ impl Default for World {
 const SPL_MINT_LEN: usize = 82;
 const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
 
+/// `path` relative to the working directory (the sim crate, under `cargo run`),
+/// with `/` separators, so a run records it the same on every machine; the
+/// path as given when there is no common ancestor.
+fn relative_to_cwd(path: &Path) -> String {
+    let given = path.to_string_lossy().replace('\\', "/");
+    let (Ok(cwd), Ok(target)) = (
+        std::env::current_dir().and_then(|dir| dir.canonicalize()),
+        path.canonicalize(),
+    ) else {
+        return given;
+    };
+    let base: Vec<_> = cwd.components().collect();
+    let parts: Vec<_> = target.components().collect();
+    let common = base
+        .iter()
+        .zip(&parts)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common == 0 {
+        return given;
+    }
+    let mut segments: Vec<String> = vec!["..".to_owned(); base.len() - common];
+    segments.extend(
+        parts[common..]
+            .iter()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+    );
+    segments.join("/")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1144,6 +1198,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_loaded_program_is_recorded_with_its_bytes_hash_and_a_portable_path() {
+        let so = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/programs/sbpf_v3_noop.so"
+        );
+        let bytes = std::fs::read(so).expect("fixture program");
+        let mut world = World::default();
+        let program_id = Pubkey::new_unique();
+        world.add_program_from_so(program_id, so).expect("loads");
+        let program = &world.loaded_programs()[&program_id.to_string()];
+        assert_eq!(program.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert!(!program.path.starts_with('/'), "{}", program.path);
+        assert!(
+            program.path.ends_with("fixtures/programs/sbpf_v3_noop.so"),
+            "{}",
+            program.path
+        );
+    }
     use borsh::{BorshDeserialize, BorshSerialize};
     use solana_system_interface::instruction::transfer;
 

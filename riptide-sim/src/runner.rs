@@ -12,6 +12,7 @@ use solana_sdk::pubkey::Pubkey;
 use crate::{
     firing::{FiringCheck, FiringCheckOutcome, FiringCheckReport, FiringResult},
     rng::{seed_from_hex, seed_to_hex},
+    world::LoadedProgram,
     TxOutcome, World,
 };
 
@@ -210,6 +211,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
     pub fn run(&self) -> Result<()> {
         let mut artifact = GuidedSimRunArtifact::new(&self.config);
         let mut first_error: Option<String> = None;
+        let mut programs: BTreeMap<String, LoadedProgram> = BTreeMap::new();
         let mut metrics_artifact_filename: Option<PathBuf> = None;
 
         let sweeping = self.config.sweep.is_some();
@@ -237,6 +239,13 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 .collect::<String>();
             let report = self.run_iteration(iteration, seed, sweep_point);
             artifact.evidence.instructions |= report.names_instructions;
+            // One program id, one set of bytes: a .so rebuilt mid-run would
+            // mix results from two programs into one surface.
+            if let Some(changed) = merge_programs(&mut programs, &report.programs) {
+                artifact.iterations.push(report.artifact);
+                first_error = Some(changed);
+                break;
+            }
             if metrics_artifact_filename.is_none() {
                 metrics_artifact_filename = report.metrics_artifact_filename.clone();
             }
@@ -261,6 +270,14 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             artifact.iterations.push(report.artifact);
         }
 
+        artifact.programs = programs
+            .into_iter()
+            .map(|(program_id, program)| GuidedSimProgramArtifact {
+                program_id,
+                path: program.path,
+                sha256: program.sha256,
+            })
+            .collect();
         artifact.finalize();
         if let Some(out_dir) = &self.config.out_dir {
             write_run_artifact(out_dir, &artifact)?;
@@ -496,6 +513,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let metrics = world.iteration_metrics().clone();
         let invariant_fires = world.iteration_invariant_fires().to_vec();
         let skipped = world.iteration_skips().clone();
+        let programs = world.loaded_programs().clone();
         let tx_log = world.tx_log().to_vec();
         let names_instructions = world.names_instructions();
         let status = if panic {
@@ -511,6 +529,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             error: error.clone(),
             metrics_artifact_filename,
             names_instructions,
+            programs,
             artifact: GuidedSimIterationArtifact {
                 iteration,
                 seed: seed_to_hex(&seed),
@@ -772,6 +791,15 @@ struct IterationRun {
     error: Option<String>,
     metrics_artifact_filename: Option<PathBuf>,
     names_instructions: bool,
+    programs: BTreeMap<String, LoadedProgram>,
+}
+
+/// A program the run executed, the same in every iteration.
+#[derive(Debug, Serialize)]
+struct GuidedSimProgramArtifact {
+    program_id: String,
+    path: String,
+    sha256: String,
 }
 
 /// What a run's transaction outcomes can evidence, so a reader tells "nothing
@@ -795,6 +823,8 @@ struct GuidedSimRunArtifact {
     retained_failing_seed: Option<String>,
     totals: GuidedSimTotals,
     evidence: GuidedSimEvidence,
+    /// Every program loaded from a `.so`, sorted by program id.
+    programs: Vec<GuidedSimProgramArtifact>,
     iterations: Vec<GuidedSimIterationArtifact>,
     /// True when this artifact came from a parameter sweep. Not serialized:
     /// it only governs the terminal-status rule (a sweep that ran to
@@ -821,6 +851,7 @@ impl GuidedSimRunArtifact {
                 instructions: false,
                 actors: true,
             },
+            programs: Vec::new(),
             iterations: Vec::new(),
             swept: config.sweep.is_some(),
         }
@@ -1345,6 +1376,29 @@ fn parse_sweep_axis(spec: &str) -> Result<SweepAxis> {
     })
 }
 
+/// Add one iteration's loaded programs to the run's; the message naming the
+/// program whose bytes differ from an earlier iteration's, if one does.
+fn merge_programs(
+    run: &mut BTreeMap<String, LoadedProgram>,
+    iteration: &BTreeMap<String, LoadedProgram>,
+) -> Option<String> {
+    for (program_id, program) in iteration {
+        match run.get(program_id) {
+            Some(earlier) if earlier.sha256 != program.sha256 => {
+                return Some(format!(
+                    "program {program_id} changed during the run: {} had sha256 {} in an earlier iteration and {} now; rebuild it before the run, not during",
+                    program.path, earlier.sha256, program.sha256
+                ));
+            }
+            Some(_) => {}
+            None => {
+                run.insert(program_id.clone(), program.clone());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1352,6 +1406,28 @@ mod tests {
     use serde_json::Value;
     use solana_account::Account;
     use solana_system_interface::instruction::transfer;
+
+    fn loaded(sha256: &str) -> LoadedProgram {
+        LoadedProgram {
+            path: "../../target/deploy/pool.so".to_owned(),
+            sha256: sha256.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_program_rebuilt_between_iterations_fails_the_run() {
+        let mut run = BTreeMap::new();
+        let first = BTreeMap::from([("Pool111".to_owned(), loaded("aa"))]);
+        assert_eq!(merge_programs(&mut run, &first), None);
+        assert_eq!(merge_programs(&mut run, &first), None);
+        let rebuilt = BTreeMap::from([("Pool111".to_owned(), loaded("bb"))]);
+        let message = merge_programs(&mut run, &rebuilt).expect("a changed program is refused");
+        assert!(
+            message.contains("program Pool111 changed during the run"),
+            "{message}"
+        );
+        assert_eq!(run["Pool111"].sha256, "aa");
+    }
 
     fn tx(label: &str, ok: bool) -> TxOutcome {
         TxOutcome {
