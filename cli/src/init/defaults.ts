@@ -227,7 +227,7 @@ function planInstructions(
       unsupported.push(
         `instruction \`${instruction.name}\` — takes ${instruction.args.length} args (${instruction.args
           .map((arg) => `\`${arg.name}\``)
-          .join(", ")}); Riptide would have to invent the non-runtime values`
+          .join(", ")}); map it with \`amount = "<arg>"\` and the other args under \`args\`, as literals or \`"@persona.<name>"\` values`
       );
       continue;
     }

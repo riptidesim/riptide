@@ -242,3 +242,10 @@ test("sim generate --json: [semantics] added after the agent wrote its own invar
   assert.equal(legacy.data.warnings.length, 1);
   assert.match(legacy.data.warnings[0]!, /crate::semantics::check\(sim\)\?;.*crate::semantics::firing_checks\(sim\)/);
 });
+
+test("the invariants stub says when check runs: once, at the end of the run", async () => {
+  const { renderInvariants } = await import("../src/sim/render-invariants.js");
+  const stub = renderInvariants();
+  assert.doesNotMatch(stub, /after every flow/);
+  assert.match(stub, /`check` runs at the end of the run, not between flows/);
+});

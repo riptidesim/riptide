@@ -77,6 +77,23 @@ crate.
   state), a well-known program/sysvar alias, or an IDL literal `address`. A
   signer with a `has_one` relation (an admin, a manager) must be that stored
   key: setup reports it as an `additional_signer` gap.
+- An instruction with several args is still a persona action. `amount` names
+  the arg the persona's sized amount fills; give every other arg under `args`,
+  either a literal or a per-persona value the persona declares in
+  `persona_args`, so one instruction serves different personas (a buyer of A
+  and a buyer of B):
+
+  ```toml
+  [instructions]
+  swap_exact_tokens_for_tokens = { action = "swap", amount = "input_amount", args = { swap_a = "@persona.swap_a", min_output_amount = 0 } }
+
+  [personas.buys_b]
+  action_weights = { swap = 1 }
+  persona_args = { swap_a = true }
+  ```
+
+  `[lineage].unsupported_fields` lists every such instruction `init` left
+  unmapped; map it this way rather than leaving it out of the persona model.
 - Do not omit setup-heavy accounts just because generated setup fills their
   bytes later. Declare bindings for accounts like `price_update_v2`,
   `receipt_mint`, reserve vault/token accounts and per-agent token accounts.
