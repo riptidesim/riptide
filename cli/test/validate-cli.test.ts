@@ -15,6 +15,7 @@ import type { CommandIO } from "../src/contract/index.js";
 import { runAssess } from "../src/commands/assess.js";
 import { runSimSurface } from "../src/commands/sim.js";
 import { runValidate } from "../src/commands/validate.js";
+import { proveRun } from "./proven-run.js";
 
 const EXAMPLES = path.resolve(process.cwd(), "..", "riptide-assess-skill", "skill", "examples");
 const { version: VERSION_PIN } = JSON.parse(readFileSync(path.resolve(process.cwd(), "package.json"), "utf8")) as {
@@ -141,6 +142,7 @@ async function renderedWorkspace(input: object = PINNED_INPUT, run: object = {})
     }),
     "utf8"
   );
+  await proveRun(runDir, simDir);
 
   const surfaced = await drive(cwd, (io) =>
     runSimSurface(".riptide/sim/artifacts/smoke", { sim: ".riptide/sim", json: true }, io)

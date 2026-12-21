@@ -26,6 +26,7 @@ import {
 } from "./honesty-gates.js";
 import { compareCodePoints } from "../compare.js";
 import { sweepFailures, type SimManifestFinding } from "./manifest.js";
+import type { RunProgram, SummaryProvenance } from "./provenance.js";
 
 /**
  * Bridge: turn a guided-sim parameter sweep into the three cartography
@@ -227,6 +228,8 @@ interface GuidedSimRunDocument {
    * unchecked. Absent in run documents written before the runner recorded it.
    */
   evidence?: { instructions?: boolean; actors?: boolean };
+  /** Every program the run loaded from a `.so`; absent in runs from before the runner recorded them. */
+  programs?: RunProgram[];
   iterations: GuidedSimIteration[];
 }
 
@@ -321,6 +324,8 @@ export interface EmitCartographyInput {
   lifecycle?: LifecycleConfig | null;
   /** The sim crate the sweep ran, relative to the output directory, so readiness ties the surface to it. */
   simCrate?: string;
+  /** What the run was verified to come from, so readiness can tell whether the crate still matches it. */
+  provenance?: SummaryProvenance;
 }
 
 export interface CartographyArtifacts {
@@ -420,7 +425,8 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     runs,
     runDoc,
     executionHonesty,
-    ...(input.simCrate !== undefined ? { simCrate: input.simCrate } : {})
+    ...(input.simCrate !== undefined ? { simCrate: input.simCrate } : {}),
+    ...(input.provenance !== undefined ? { provenance: input.provenance } : {})
   });
 
   const retentionManifest: CampaignRetentionManifest = {
@@ -452,6 +458,7 @@ interface SynthesizeSummaryInput {
   runDoc: GuidedSimRunDocument;
   executionHonesty: ExecutionHonestyReport;
   simCrate?: string;
+  provenance?: SummaryProvenance;
 }
 
 /** Collect the recorded values of one metric key across all iterations. */
@@ -703,6 +710,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     claim_boundary: CARTOGRAPHY_CLAIM_BOUNDARY,
     guided_sim_flows: exercisedFlows(input.runDoc),
     ...(input.simCrate !== undefined ? { guided_sim_crate: input.simCrate } : {}),
+    ...(input.provenance !== undefined ? { guided_sim_provenance: input.provenance } : {}),
     ...withDefined("guided_sim_instructions", exercisedInstructions(input.runDoc)),
     ...withDefined("guided_sim_actors", exercisedActors(input.runDoc)),
     ...refusalsField(refusedTransactions(input.runDoc)),

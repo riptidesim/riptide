@@ -481,9 +481,17 @@ text output without it is a debugging aid for contributors.
   the build and cargo codes of `sim run`.
 - **`sim surface`**: `data` names the output directory, the campaign ID,
   the files written and the execution-honesty gate report. The files are
-  byte-identical to the ones the human path writes. Failures:
+  byte-identical to the ones the human path writes. The run must carry the
+  `run-provenance.json` `sim run --out` wrote: the surface is attributed to
+  the crate it names (`--sim` is optional and, when given, must be that
+  crate), only while the run file and the crate's inputs still hash as
+  recorded. The summary carries that provenance as `guided_sim_provenance`
+  (the inputs digest, the run's sha256 and the programs it loaded). Failures:
   `sim_surface_run_not_found`, `sim_surface_run_malformed`,
-  `sim_surface_sweep_missing`, `sim_sweep_invalid`, `sim_surface_failed`.
+  `sim_surface_run_unverified` (no provenance, or the run changed after it
+  was written), `sim_surface_crate_mismatch`, `sim_surface_sweep_missing`,
+  `sim_sweep_invalid`, `sim_surface_run_stale` (the crate changed since the
+  run), `sim_surface_failed`.
 - **`sim fork`**: `data` names the address, cluster, snapshot path and
   whether the cache was reused. Failures: `sim_fork_cache_invalid`,
   `sim_fork_fetch_failed`, `sim_fork_account_not_found`, `sim_fork_failed`.

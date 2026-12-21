@@ -8,7 +8,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import chalk from "chalk";
@@ -42,6 +42,8 @@ import {
   cratePackageName,
   crateInputsSha256,
   posix,
+  readRunProvenance,
+  runPrograms,
   RUN_PROVENANCE_FILE,
   RUN_PROVENANCE_SCHEMA,
   type RunProvenance
@@ -137,7 +139,7 @@ export function createSimCommand(deps: SimCommandDeps = {}): Command {
       "Guided-sim artifact directory or guided-sim-run.json",
       ".riptide/sim/artifacts/smoke"
     )
-    .option("--sim <path>", "Simulation crate directory holding Riptide.toml", ".riptide/sim")
+    .option("--sim <path>", "Simulation crate directory holding Riptide.toml (default: the crate the run's provenance names; must match it when given)")
     .option("--out <dir>", "Directory to write the cartography artifacts (default: the assess root that contains the run)")
     .option("--json", "Emit the result as a command envelope", false)
     .action(async (runPath: string, options: SurfaceOptions) => {
@@ -469,7 +471,7 @@ export interface ForkOptions extends JsonOption {
 }
 
 export interface SurfaceOptions extends JsonOption {
-  sim: string;
+  sim?: string;
   out?: string;
 }
 
@@ -484,8 +486,13 @@ export async function runSimSurface(
     const runFile = resolvedRun.endsWith(".json")
       ? resolvedRun
       : path.join(resolvedRun, "guided-sim-run.json");
-    const simDir = path.resolve(baseCwd, options.sim);
+    const runDir = path.dirname(runFile);
+    const runArg = path.relative(baseCwd, runDir) || ".";
+    const provenance = await readRunProvenance(runDir);
+    const provenCrate = provenance ? path.resolve(runDir, provenance.crate) : null;
+    const simDir = options.sim ? path.resolve(baseCwd, options.sim) : (provenCrate ?? path.resolve(baseCwd, ".riptide/sim"));
     const simArg = path.relative(baseCwd, simDir) || ".";
+    const rerunSweep = `rerun the sweep with \`riptide sim run ${simArg} --out ${runArg} --json\`, then rerun sim surface`;
     if (!existsSync(runFile)) {
       throw new SimCommandError(
         `guided-sim run artifact not found at ${runFile}`,
@@ -494,13 +501,39 @@ export async function runSimSurface(
       );
     }
     let runDoc: GuidedSimRunDocument;
+    let runBytes: Buffer;
     try {
-      runDoc = JSON.parse(await readFile(runFile, "utf8")) as GuidedSimRunDocument;
+      runBytes = await readFile(runFile);
+      runDoc = JSON.parse(runBytes.toString("utf8")) as GuidedSimRunDocument;
     } catch (err) {
       throw new SimCommandError(
         errMessage(err),
         "sim_surface_run_malformed",
         `rerun the sweep to rewrite ${runFile}: \`riptide sim run ${simArg} --out ${runPath} --json\``
+      );
+    }
+
+    // The surface is attributed to the crate the run came from, never to a
+    // crate named on the command line, and only while that crate is unchanged.
+    if (!provenance || !provenCrate) {
+      throw new SimCommandError(
+        `${runFile} has no ${RUN_PROVENANCE_FILE} beside it, so nothing says which sim crate produced it`,
+        "sim_surface_run_unverified",
+        rerunSweep
+      );
+    }
+    if (sha256Hex(runBytes) !== provenance.run_sha256) {
+      throw new SimCommandError(
+        `${runFile} changed after the run wrote it: its sha256 no longer matches ${RUN_PROVENANCE_FILE}`,
+        "sim_surface_run_unverified",
+        rerunSweep
+      );
+    }
+    if (options.sim && (await realPath(simDir)) !== (await realPath(provenCrate))) {
+      throw new SimCommandError(
+        `the run came from the sim crate at ${provenCrate}, not --sim ${simDir}`,
+        "sim_surface_crate_mismatch",
+        `drop --sim, or run the sweep of ${simArg} itself: \`riptide sim run ${simArg} --out <its own run dir> --json\``
       );
     }
 
@@ -519,6 +552,14 @@ export async function runSimSurface(
 
     const positiveControl = await readPositiveControlConfig(manifestPath, sweep.name);
     const lifecycle = await readLifecycleConfig(manifestPath);
+    // After the sweep checks: a sweep that no longer reads is the first thing to fix.
+    if ((await crateInputsSha256(simDir)) !== provenance.inputs_sha256) {
+      throw new SimCommandError(
+        `the sim crate at ${simDir} changed after this run, so the run no longer reflects it`,
+        "sim_surface_run_stale",
+        rerunSweep
+      );
+    }
 
     const outDir = options.out ? path.resolve(baseCwd, options.out) : path.dirname(simDir);
     const artifacts = buildCartographyArtifacts({
@@ -527,7 +568,13 @@ export async function runSimSurface(
       cartography,
       positiveControl,
       lifecycle,
-      simCrate: path.relative(outDir, simDir).split(path.sep).join("/") || "."
+      simCrate: path.relative(outDir, simDir).split(path.sep).join("/") || ".",
+      provenance: {
+        schema_version: RUN_PROVENANCE_SCHEMA,
+        inputs_sha256: provenance.inputs_sha256,
+        run_sha256: provenance.run_sha256,
+        programs: runPrograms(runDoc)
+      }
     });
     await emitCartographyRoot(artifacts, outDir);
 
@@ -1171,6 +1218,14 @@ function headLines(text: string, count: number): string[] {
 
 function tailLines(text: string, count: number): string[] {
   return lines(text).slice(-count);
+}
+
+async function realPath(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch {
+    return path.resolve(target);
+  }
 }
 
 /**

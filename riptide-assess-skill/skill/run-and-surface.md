@@ -48,6 +48,11 @@ This writes `campaign-summary.json`, `risk-surface.json` and
 `retention-manifest.json`, and records the execution-honesty gate report (see
 [honesty.md](./honesty.md)). Note the root path in `data.out_dir`; Report reads it.
 
+The surface is built only from a run `sim run --out` wrote, of the crate as it
+is now. After any edit to the crate (flows, invariants, `Riptide.toml`, the
+runtime), `sim surface` fails `sim_surface_run_stale`: rerun `sim run` first.
+Never edit `guided-sim-run.json` or `run-provenance.json` by hand.
+
 The root's `coverage_statement` block is the run's Region Coverage: the swept
 axes, bins and hot or no-signal cells. It says nothing about which
 instructions ran, so never cite it as Coverage.

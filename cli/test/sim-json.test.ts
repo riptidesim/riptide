@@ -8,7 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -23,6 +23,7 @@ import {
   runSimRun,
   runSimSurface,
 } from "../src/commands/sim.js";
+import { proveRun } from "./proven-run.js";
 
 const execFileAsync = promisify(execFile);
 const cliEntrypoint = path.resolve(process.cwd(), "dist/src/index.js");
@@ -405,6 +406,66 @@ test("sim surface --json: a missing run or a missing sweep is a setup failure wi
   );
 });
 
+test("sim surface attributes a run only to the unchanged crate that produced it", async () => {
+  const surface = (cwd: string, options: { sim?: string } = {}) =>
+    drive(cwd, (io) => runSimSurface(".riptide/sim/artifacts/smoke", { ...options, json: true }, io));
+  const runDir = (cwd: string) => path.join(cwd, ".riptide", "sim", "artifacts", "smoke");
+
+  // Without --sim the crate comes from the provenance, and the summary carries it.
+  const proven = await tempRepo("surface-proven");
+  await writeGuidedSimWorkspace(proven);
+  assertSuccess(await surface(proven), "sim surface");
+  const summary = JSON.parse(await readFile(path.join(proven, ".riptide", "campaign-summary.json"), "utf8")) as {
+    guided_sim_crate: string;
+    guided_sim_provenance: { inputs_sha256: string; run_sha256: string };
+  };
+  const recorded = JSON.parse(await readFile(path.join(runDir(proven), "run-provenance.json"), "utf8")) as {
+    inputs_sha256: string;
+    run_sha256: string;
+  };
+  assert.equal(summary.guided_sim_crate, "sim");
+  assert.equal(summary.guided_sim_provenance.inputs_sha256, recorded.inputs_sha256);
+  assert.equal(summary.guided_sim_provenance.run_sha256, recorded.run_sha256);
+
+  // A run with no provenance names no crate.
+  const bare = await tempRepo("surface-bare");
+  await writeGuidedSimWorkspace(bare);
+  await rm(path.join(runDir(bare), "run-provenance.json"));
+  assert.match(
+    assertFailure(await surface(bare), "sim surface", "sim_surface_run_unverified", 2).error!.next,
+    /riptide sim run \.riptide\/sim --out \.riptide\/sim\/artifacts\/smoke --json/
+  );
+
+  // A run edited after it was written.
+  const edited = await tempRepo("surface-edited-run");
+  await writeGuidedSimWorkspace(edited);
+  await writeFile(path.join(runDir(edited), "guided-sim-run.json"), `${await readFile(path.join(runDir(edited), "guided-sim-run.json"), "utf8")}\n`);
+  assert.match(
+    assertFailure(await surface(edited), "sim surface", "sim_surface_run_unverified", 2).error!.message,
+    /changed after the run wrote it/
+  );
+
+  // Crate A's run handed to crate B.
+  const other = await tempRepo("surface-other-crate");
+  await writeGuidedSimWorkspace(other);
+  await mkdir(path.join(other, ".riptide", "lending"), { recursive: true });
+  await writeFile(
+    path.join(other, ".riptide", "lending", "Riptide.toml"),
+    await readFile(path.join(other, ".riptide", "sim", "Riptide.toml"))
+  );
+  assert.match(
+    assertFailure(await surface(other, { sim: ".riptide/lending" }), "sim surface", "sim_surface_crate_mismatch", 2).error!.message,
+    /the run came from the sim crate at .*\.riptide\/sim, not --sim/
+  );
+
+  // The crate's flows changed after the run.
+  const stale = await tempRepo("surface-stale");
+  await writeGuidedSimWorkspace(stale);
+  await mkdir(path.join(stale, ".riptide", "sim", "src"), { recursive: true });
+  await writeFile(path.join(stale, ".riptide", "sim", "src", "flows.rs"), "// edited after the run\n");
+  assertFailure(await surface(stale), "sim surface", "sim_surface_run_stale", 2);
+});
+
 test("sim run and sim surface refuse a sweep that sim lint rejects, instead of ignoring part of it", async () => {
   const cwd = await tempRepo("sweep-invalid");
   await writeGuidedSimWorkspace(cwd);
@@ -571,4 +632,5 @@ async function writeGuidedSimWorkspace(cwd: string): Promise<void> {
     }),
     "utf8"
   );
+  await proveRun(runDir, simDir);
 }

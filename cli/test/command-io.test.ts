@@ -24,6 +24,7 @@ import {
   runSimRun,
   runSimSurface,
 } from "../src/commands/sim.js";
+import { proveRun } from "./proven-run.js";
 
 const AMM_ADAPTER = path.resolve(process.cwd(), "..", "fixtures", "adapters", "amm.toml");
 const GAPS_ADAPTER = path.resolve(
@@ -289,6 +290,7 @@ async function writeGuidedSimWorkspace(cwd: string): Promise<void> {
     }),
     "utf8"
   );
+  await proveRun(runDir, simDir);
 }
 
 /** A dependency-free crate standing in for a sim crate: it echoes its args. */

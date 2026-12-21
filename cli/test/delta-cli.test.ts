@@ -17,6 +17,7 @@ import { runSimSurface } from "../src/commands/sim.js";
 import { runValidate } from "../src/commands/validate.js";
 import { assessmentDigestOf } from "../src/assess/model.js";
 import { canonicalJson, type JsonValue } from "../src/state-pack/json.js";
+import { proveRun } from "./proven-run.js";
 
 const EXAMPLE_CONTEXT = path.resolve(
   process.cwd(),
@@ -126,6 +127,7 @@ async function runSweep(cwd: string, fires: number[], badDebtShift: number, valu
     }),
     "utf8"
   );
+  await proveRun(runDir, simDir);
   const surfaced = await drive(cwd, (io) =>
     runSimSurface(".riptide/sim/artifacts/sweep", { sim: ".riptide/sim", json: true }, io)
   );

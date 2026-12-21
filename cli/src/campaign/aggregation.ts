@@ -90,6 +90,17 @@ export interface CampaignSummaryJson {
    * holding this summary (`/`-separated). Absent in summaries written before.
    */
   guided_sim_crate?: string;
+  /**
+   * Additive, optional: what the run behind this summary was verified to come
+   * from: the crate's inputs digest, the run's sha256 and the programs it
+   * loaded. Readiness counts the surface only while the crate still matches.
+   */
+  guided_sim_provenance?: {
+    schema_version: string;
+    inputs_sha256: string;
+    run_sha256: string;
+    programs: Array<{ program_id: string; path: string; sha256: string }>;
+  };
   /** Additive, optional: the actors a successful guided-sim transaction was sent as. */
   guided_sim_actors?: string[];
   /**

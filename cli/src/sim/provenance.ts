@@ -101,6 +101,27 @@ export async function crateInputsSha256(crateDir: string): Promise<string> {
   return sha256Hex(canonicalJson({ schema: CRATE_INPUTS_SCHEMA, files: entries }));
 }
 
+/** What a summary records about the run its surface was built from. */
+export interface SummaryProvenance {
+  schema_version: typeof RUN_PROVENANCE_SCHEMA;
+  inputs_sha256: string;
+  run_sha256: string;
+  /** The programs the run loaded; empty when the runtime that ran it did not record them. */
+  programs: RunProgram[];
+}
+
+/** The programs a run recorded loading, or none from a runtime that did not record them. */
+export function runPrograms(runDoc: { programs?: unknown }): RunProgram[] {
+  if (!Array.isArray(runDoc.programs)) return [];
+  return runDoc.programs
+    .map(record)
+    .filter(
+      (program): program is Record<string, unknown> & RunProgram =>
+        typeof program.program_id === "string" && typeof program.path === "string" && typeof program.sha256 === "string"
+    )
+    .map((program) => ({ program_id: program.program_id, path: program.path, sha256: program.sha256 }));
+}
+
 /** The crate's `package.name`, or null. */
 export async function cratePackageName(crateDir: string): Promise<string | null> {
   const name = record(record(await readTomlRecord(path.join(crateDir, "Cargo.toml"))).package).name;

@@ -16,6 +16,7 @@ import { runReadiness } from "../src/commands/readiness.js";
 import type { HealthReport } from "../src/health/index.js";
 import { runReview } from "../src/commands/review.js";
 import { runSimSurface } from "../src/commands/sim.js";
+import { proveRun } from "./proven-run.js";
 
 interface Envelope {
   schema_version: string;
@@ -267,6 +268,7 @@ async function guidedSimWorkspace(withControl = true): Promise<string> {
     }),
     "utf8"
   );
+  await proveRun(runDir, simDir);
   return cwd;
 }
 
