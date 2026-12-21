@@ -18,6 +18,7 @@ import {
   renderReadinessMarkdown,
   type ReadinessReport,
 } from "../src/readiness/index.js";
+import { crateInputsSha256 } from "../src/sim/provenance.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const fixtureDir = path.join(repoRoot, "fixtures", "auto-genesis", "derivable");
@@ -52,13 +53,55 @@ async function repoAtStage(stage: "adapter" | "sim" | "surface" | "assessment"):
   await put(path.join(sim, "setup-gaps.json"), JSON.stringify({ schema_version: "setup-gaps.v1", adapter: adapterPath }), 1);
   if (stage === "sim") return root;
 
-  const surface = JSON.stringify({ surface_digest: "abc" });
-  await put(path.join(root, ".riptide", "runs", "sweep", "risk-surface.json"), surface, 2);
+  const surface = await putSurface(root, ".riptide/runs/sweep", ".riptide/sim", "abc", 2);
   if (stage === "surface") return root;
 
-  const assessment = { reproduction: { hashes: { surface_sha256: createHash("sha256").update(surface).digest("hex") } } };
-  await put(path.join(root, ".riptide", "assessments", "001", "assessment.json"), JSON.stringify(assessment), 3);
+  await putAssessment(root, "001", surface, 3);
   return root;
+}
+
+const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+/**
+ * A surface as `sim surface` writes it from a verified run of `crate`: the
+ * summary names the crate, records the surface's hash and the run's
+ * provenance, including the program the run loaded.
+ */
+async function putSurface(
+  root: string,
+  runDir: string,
+  crate: string,
+  digest: string,
+  step: number,
+  summaryExtra: object = {}
+): Promise<{ surface: string; summary: string }> {
+  const crateDir = path.join(root, crate);
+  const program = path.join(root, "target", "deploy", "pool.so");
+  await mkdir(path.dirname(program), { recursive: true });
+  const programBytes = await readFile(program).catch(async () => {
+    await writeFile(program, "pool program v1");
+    return readFile(program);
+  });
+  const surface = JSON.stringify({ surface_digest: digest });
+  const summary = JSON.stringify({
+    guided_sim_crate: path.relative(path.join(root, runDir), crateDir).split(path.sep).join("/"),
+    execution_honesty: { surface_sha256: sha(surface) },
+    guided_sim_provenance: {
+      schema_version: "riptide-run-provenance.v1",
+      inputs_sha256: await crateInputsSha256(crateDir),
+      run_sha256: sha(digest),
+      programs: [{ program_id: "Pool111", path: path.relative(crateDir, program).split(path.sep).join("/"), sha256: sha(programBytes) }],
+    },
+    ...summaryExtra,
+  });
+  await put(path.join(root, runDir, "risk-surface.json"), surface, step);
+  await put(path.join(root, runDir, "campaign-summary.json"), summary, step);
+  return { surface, summary };
+}
+
+async function putAssessment(root: string, number: string, built: { surface: string; summary: string }, step: number): Promise<void> {
+  const hashes = { surface_sha256: sha(built.surface), summary_sha256: sha(built.summary) };
+  await put(path.join(root, ".riptide", "assessments", number, "assessment.json"), JSON.stringify({ reproduction: { hashes } }), step);
 }
 
 async function reportAt(stage: Parameters<typeof repoAtStage>[0]): Promise<{ report: ReadinessReport; text: string }> {
@@ -144,17 +187,48 @@ test("an adapter edited after generation makes the sim crate stale", async () =>
 
 test("a sim crate edited after the sweep makes the risk surface stale", async () => {
   const root = await repoAtStage("assessment");
-  await utimes(path.join(root, ".riptide", "sim", "src", "flows.rs"), at(5), at(5));
+  await put(path.join(root, ".riptide", "sim", "src", "flows.rs"), "// edited after the sweep\n", 5);
   const { report } = await inspectAndAnalyzeReadiness(root);
   assert.equal(report.support.current, "L4");
   const reason = report.support.partialReasons.find((r) => r.code === "risk-surface-stale");
-  assert.match(reason!.message, /\.riptide\/sim\/src\/flows\.rs changed after/);
+  assert.match(reason!.message, /\.riptide\/sim\/src\/flows\.rs or another input of the crate changed after the run/);
   assert.match(report.nextActions[0]!.action, /riptide sim run/);
+});
+
+test("an edit that leaves the crate's bytes unchanged does not make the surface stale", async () => {
+  // Readiness compares what the crate hashes to, not when it was last touched.
+  const root = await repoAtStage("assessment");
+  await utimes(path.join(root, ".riptide", "sim", "src", "flows.rs"), at(5), at(5));
+  assert.equal((await inspectAndAnalyzeReadiness(root)).report.support.current, "L6");
+});
+
+test("a program rebuilt after the sweep makes the risk surface stale", async () => {
+  const root = await repoAtStage("assessment");
+  await put(path.join(root, "target", "deploy", "pool.so"), "pool program v2", 5);
+  const { report } = await inspectAndAnalyzeReadiness(root);
+  assert.equal(report.support.current, "L4");
+  const reason = report.support.partialReasons.find((r) => r.code === "risk-surface-stale");
+  assert.match(reason!.message, /target\/deploy\/pool\.so changed after the run behind \.riptide\/runs\/sweep\/risk-surface\.json loaded it/);
+});
+
+test("a surface without verified provenance, or edited after it was built, does not count", async () => {
+  const legacy = await repoAtStage("sim");
+  await put(path.join(legacy, ".riptide", "runs", "sweep", "risk-surface.json"), JSON.stringify({ surface_digest: "abc" }), 2);
+  await put(path.join(legacy, ".riptide", "runs", "sweep", "campaign-summary.json"), JSON.stringify({ guided_sim_crate: "../../sim" }), 2);
+  const old = (await inspectAndAnalyzeReadiness(legacy)).report;
+  assert.equal(old.support.current, "L4");
+  assert.match(old.support.partialReasons.find((r) => r.code === "risk-surface-stale")!.message, /was built before runs recorded which crate and inputs produced them/);
+
+  const edited = await repoAtStage("surface");
+  await put(path.join(edited, ".riptide", "runs", "sweep", "risk-surface.json"), JSON.stringify({ surface_digest: "hand-edited" }), 2);
+  const report = (await inspectAndAnalyzeReadiness(edited)).report;
+  assert.equal(report.support.current, "L4");
+  assert.match(report.support.partialReasons.find((r) => r.code === "risk-surface-stale")!.message, /no longer matches the surface hash its campaign-summary\.json recorded/);
 });
 
 test("an assessment built from a different surface is stale", async () => {
   const root = await repoAtStage("assessment");
-  await put(path.join(root, ".riptide", "runs", "sweep", "risk-surface.json"), JSON.stringify({ surface_digest: "def" }), 2);
+  await putSurface(root, ".riptide/runs/sweep", ".riptide/sim", "def", 2);
   const { report } = await inspectAndAnalyzeReadiness(root);
   assert.equal(report.support.current, "L5");
   const reason = report.support.partialReasons.find((r) => r.code === "assessment-stale");
@@ -182,9 +256,7 @@ test("a crate nested deep under .riptide/ is found with its surface", async () =
   const root = await repoAtStage("adapter");
   const scenario = path.join("experiments", "lending", "v2", "scenarios", "baseline");
   await putCrate(root, path.join(scenario, "sim"), 1);
-  const runs = path.join(root, ".riptide", scenario, "runs", "first");
-  await put(path.join(runs, "risk-surface.json"), JSON.stringify({ surface_digest: "deep" }), 2);
-  await put(path.join(runs, "campaign-summary.json"), JSON.stringify({ guided_sim_crate: "../../sim" }), 2);
+  await putSurface(root, path.join(".riptide", scenario, "runs", "first"), path.join(".riptide", scenario, "sim"), "deep", 2);
   const { report } = await inspectAndAnalyzeReadiness(root);
   assert.equal(report.support.current, "L5", JSON.stringify(report.support.partialReasons));
 });
@@ -193,7 +265,6 @@ test("a surface counts only for the sim crate whose sweep built it", async () =>
   const root = await repoAtStage("assessment");
   await putCrate(root, "lending", 1);
   // The sweep under runs/sweep was built from .riptide/sim, and its summary says so.
-  await put(path.join(root, ".riptide", "runs", "sweep", "campaign-summary.json"), JSON.stringify({ guided_sim_crate: "../../sim" }), 2);
 
   const { report } = await inspectAndAnalyzeReadiness(root);
   assert.equal(report.support.current, "L4", "the lending crate never ran");
@@ -202,18 +273,12 @@ test("a surface counts only for the sim crate whose sweep built it", async () =>
   assert.match(report.nextActions[0]!.action, /riptide sim run \.riptide\/lending /);
 
   // Once the lending crate has its own sweep, both have surfaces; only one has an Assessment.
-  const lendingSurface = JSON.stringify({ surface_digest: "len" });
-  await put(path.join(root, ".riptide", "runs", "lending", "risk-surface.json"), lendingSurface, 2);
-  await put(path.join(root, ".riptide", "runs", "lending", "campaign-summary.json"), JSON.stringify({ guided_sim_crate: "../../lending" }), 2);
+  const lendingSurface = await putSurface(root, ".riptide/runs/lending", ".riptide/lending", "len", 2);
   const surfaced = (await inspectAndAnalyzeReadiness(root)).report;
   assert.equal(surfaced.support.current, "L5", "the lending surface has no Assessment yet");
   assert.match(surfaced.nextActions[0]!.action, /riptide assess \.riptide\/runs\/lending --json --out \.riptide\/assessments\/002/);
 
-  await put(
-    path.join(root, ".riptide", "assessments", "002", "assessment.json"),
-    JSON.stringify({ reproduction: { hashes: { surface_sha256: createHash("sha256").update(lendingSurface).digest("hex") } } }),
-    3
-  );
+  await putAssessment(root, "002", lendingSurface, 3);
   assert.equal((await inspectAndAnalyzeReadiness(root)).report.support.current, "L6");
 });
 
@@ -244,19 +309,12 @@ test("each crate's suggested sweep writes its surface into its own run directory
 
 test("an assessment whose surface still matches but whose summary changed is stale", async () => {
   // Same surface, different refusals: the summary carries them, the surface does not.
-  const root = await repoAtStage("assessment");
-  const sweep = path.join(root, ".riptide", "runs", "sweep");
-  const assessmentFile = path.join(root, ".riptide", "assessments", "001", "assessment.json");
-  const summaryAt = (refusals: number) => JSON.stringify({ guided_sim_refusals: [{ instruction: "swap", count: refusals }] });
-  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
-  const assessment = JSON.parse(await readFile(assessmentFile, "utf8")) as { reproduction: { hashes: Record<string, string> } };
-  assessment.reproduction.hashes.summary_sha256 = sha(summaryAt(4));
-  await put(assessmentFile, JSON.stringify(assessment), 3);
-
-  await put(path.join(sweep, "campaign-summary.json"), summaryAt(4), 2);
+  const root = await repoAtStage("sim");
+  const refusals = (count: number) => ({ guided_sim_refusals: [{ instruction: "swap", count }] });
+  await putAssessment(root, "001", await putSurface(root, ".riptide/runs/sweep", ".riptide/sim", "abc", 2, refusals(4)), 3);
   assert.equal((await inspectAndAnalyzeReadiness(root)).report.support.partialReasons.some((r) => r.code === "assessment-stale"), false);
 
-  await put(path.join(sweep, "campaign-summary.json"), summaryAt(9), 2);
+  await putSurface(root, ".riptide/runs/sweep", ".riptide/sim", "abc", 2, refusals(9));
   const { report } = await inspectAndAnalyzeReadiness(root);
   assert.ok(report.support.partialReasons.some((r) => r.code === "assessment-stale"), "a summary that changed under the same surface");
 });

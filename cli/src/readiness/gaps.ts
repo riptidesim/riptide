@@ -156,8 +156,8 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
       ...(focus.crate.adapterRelativePath ? { adapter: focus.crate.adapterRelativePath } : {}),
     };
   }
-  if (focus?.rank === 1 && focus.staleSurface && focus.crate.newestSource) {
-    stale.riskSurface = { output: focus.staleSurface, changed: focus.crate.newestSource.relativePath };
+  if (focus?.rank === 1 && focus.staleSurface) {
+    stale.riskSurface = focus.staleSurface;
   }
   if (focus?.rank === 2) {
     // An Assessment current for no crate was built from a surface since rebuilt or removed.
@@ -210,19 +210,21 @@ interface CrateStage {
   changed?: ReadinessTimedFile;
   /** Current surfaces built from this crate's sweep. */
   surfaces: ReadinessRiskSurfaceInspection[];
-  /** A surface of this crate older than its sources. */
-  staleSurface?: string;
+  /** A surface of this crate that no longer reflects it, and why. */
+  staleSurface?: { output: string; changed: string };
   /** Assessments built from one of `surfaces` and the summary beside it. */
   assessments: string[];
 }
 
 /**
  * How far one crate has gone. A surface is this crate's when its summary names
- * the crate, or names none (from before summaries did); it is current when it
- * is newer than the crate's sources. An Assessment is current when it was
- * built from a current surface and, when it recorded one, the summary beside
- * it: the summary carries what the sweep sent and what the program refused,
- * which the surface does not.
+ * the crate; it is current only when `sim surface` verified the run came from
+ * the crate and every link still holds: the crate's inputs hash as they did
+ * when it ran, every program the run loaded still hashes the same, and the
+ * surface bytes are the ones its summary recorded. An Assessment is current
+ * when it was built from a current surface and the summary beside it: the
+ * summary carries what the sweep sent and what the program refused, which the
+ * surface does not.
  */
 function crateStage(
   crate: ReadinessSimCrateInspection,
@@ -232,21 +234,53 @@ function crateStage(
   const changed = simCrateChangedInput(crate);
   if (changed) return { crate, rank: 0, changed, surfaces: [], assessments: [] };
   const dir = path.posix.dirname(crate.relativePath);
-  const own = allSurfaces.filter((surface) => surface.simCrateDir === undefined || surface.simCrateDir === dir);
-  const surfaces = own.filter((surface) => !crate.newestSource || surface.mtimeMs >= crate.newestSource.mtimeMs);
+  const own = allSurfaces.filter((surface) => surface.simCrateDir === dir);
+  const surfaces = own.filter((surface) => surfaceStaleBecause(surface, crate) === undefined);
   if (surfaces.length === 0) {
-    return { crate, rank: 1, surfaces, ...(own[0] ? { staleSurface: own[0].relativePath } : {}), assessments: [] };
+    const first = own[0];
+    return {
+      crate,
+      rank: 1,
+      surfaces,
+      ...(first ? { staleSurface: { output: first.relativePath, changed: surfaceStaleBecause(first, crate)! } } : {}),
+      assessments: [],
+    };
   }
   const assessments = allAssessments
     .filter((assessment) =>
       surfaces.some(
         (surface) =>
           assessment.surfaceSha256 === surface.sha256 &&
-          (assessment.summarySha256 === undefined || assessment.summarySha256 === surface.summarySha256)
+          assessment.summarySha256 !== undefined &&
+          assessment.summarySha256 === surface.summarySha256
       )
     )
     .map((assessment) => assessment.relativePath);
   return { crate, rank: assessments.length > 0 ? 3 : 2, surfaces, assessments };
+}
+
+/** Why a crate's surface no longer reflects it, as the clause after "so"; undefined while it does. */
+function surfaceStaleBecause(
+  surface: ReadinessRiskSurfaceInspection,
+  crate: ReadinessSimCrateInspection
+): string | undefined {
+  const provenance = surface.provenance;
+  if (!provenance) {
+    return `${surface.relativePath} was built before runs recorded which crate and inputs produced them`;
+  }
+  if (!provenance.surfaceMatchesSummary) {
+    return `${surface.relativePath} no longer matches the surface hash its campaign-summary.json recorded`;
+  }
+  if (provenance.inputsSha256 !== crate.inputsSha256) {
+    return `${crate.newestSource?.relativePath ?? crate.relativePath} or another input of the crate changed after the run behind ${surface.relativePath}`;
+  }
+  if (provenance.changedProgram) {
+    return `${provenance.changedProgram} changed after the run behind ${surface.relativePath} loaded it`;
+  }
+  if (provenance.noPrograms) {
+    return `the run behind ${surface.relativePath} recorded no program it loaded (a runtime from before runs recorded them)`;
+  }
+  return undefined;
 }
 
 /** The next `.riptide/assessments/NNN` after the highest one present: assess refuses to render beside a later one. */
@@ -399,8 +433,8 @@ function buildReasons(
     partial.push({
       code: "risk-surface-stale",
       layer: "surface",
-      message: `${changed} changed after ${output} was built, so the surface does not reflect the current sim.`,
-      evidence: [output, changed],
+      message: `${changed}, so the surface does not reflect the current sim.`,
+      evidence: [output],
     });
   } else if (nextLevel === "L5" && facts.unrunCratePaths.length > 0) {
     partial.push({

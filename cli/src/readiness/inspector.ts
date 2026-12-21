@@ -13,6 +13,7 @@ import {
   validateAdapter,
 } from "../schemas/adapter.js";
 import { compareCodePoints } from "../compare.js";
+import { crateInputsSha256 } from "../sim/provenance.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -221,6 +222,8 @@ export interface ReadinessSimCrateInspection extends ReadinessArtifact {
   generatorInputs: ReadinessTimedFile[];
   /** The newest file the sweep compiles (manifests and `src/**`, generated or authored). */
   newestSource?: ReadinessTimedFile;
+  /** {@link crateInputsSha256} of the crate now: a surface counts only if its run had the same. */
+  inputsSha256: string;
 }
 
 export interface ReadinessRiskSurfaceInspection extends ReadinessArtifact {
@@ -230,6 +233,20 @@ export interface ReadinessRiskSurfaceInspection extends ReadinessArtifact {
   summarySha256?: string;
   /** Root-relative directory of the sim crate whose sweep built it, when its summary names one. */
   simCrateDir?: string;
+  /**
+   * What `sim surface` verified the run came from, read from the summary, and
+   * whether the files still agree: absent for a surface built before
+   * summaries carried it, which never counts as current.
+   */
+  provenance?: {
+    inputsSha256: string;
+    /** False when the surface bytes differ from the hash its summary recorded. */
+    surfaceMatchesSummary: boolean;
+    /** The first program the run loaded whose `.so` no longer hashes the same (root-relative), if any. */
+    changedProgram?: string;
+    /** True when the run recorded loading no program (a runtime from before it recorded them). */
+    noPrograms: boolean;
+  };
 }
 
 export interface ReadinessAssessmentInspection extends ReadinessArtifact {
@@ -1275,6 +1292,7 @@ async function inspectSimCrates(
         ...(adapterPath ? { adapterRelativePath: relativeToRoot(rootPath, adapterPath) } : {}),
         generatorInputs: adapterPath ? await timedFiles(rootPath, await generatorInputPaths(rootPath, adapterPath)) : [],
         ...(newestSource ? { newestSource } : {}),
+        inputsSha256: await crateInputsSha256(dir),
       };
     })
   );
@@ -1328,15 +1346,20 @@ async function inspectRiskSurfaces(rootPath: string, riptidePath: string): Promi
     try {
       const [bytes, stats] = await Promise.all([readFile(found.path), stat(found.path)]);
       const summary = await readFile(path.join(path.dirname(found.path), "campaign-summary.json")).catch(() => null);
-      const crate = summary ? summarySimCrate(summary.toString("utf8")) : undefined;
+      const parsed = summary ? summaryFields(summary.toString("utf8")) : {};
+      const crateDir = parsed.crate !== undefined ? path.resolve(path.dirname(found.path), parsed.crate) : undefined;
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const provenance =
+        parsed.provenance && crateDir
+          ? await checkSurfaceProvenance(rootPath, crateDir, sha256, parsed.surfaceSha256, parsed.provenance)
+          : undefined;
       surfaces.push({
         ...found,
         mtimeMs: stats.mtimeMs,
-        sha256: createHash("sha256").update(bytes).digest("hex"),
+        sha256,
         ...(summary ? { summarySha256: createHash("sha256").update(summary).digest("hex") } : {}),
-        ...(crate !== undefined
-          ? { simCrateDir: relativeToRoot(rootPath, path.resolve(path.dirname(found.path), crate)) }
-          : {}),
+        ...(crateDir !== undefined ? { simCrateDir: relativeToRoot(rootPath, crateDir) } : {}),
+        ...(provenance ? { provenance } : {}),
       });
     } catch {
       // Vanished between the walk and the read: not a surface.
@@ -1345,13 +1368,60 @@ async function inspectRiskSurfaces(rootPath: string, riptidePath: string): Promi
   return surfaces;
 }
 
-function summarySimCrate(text: string): string | undefined {
+interface SummaryFields {
+  crate?: string;
+  surfaceSha256?: string;
+  provenance?: { inputs_sha256: string; programs: Array<{ path: string; sha256: string }> };
+}
+
+function summaryFields(text: string): SummaryFields {
+  let parsed: Record<string, unknown>;
   try {
-    const crate = (JSON.parse(text) as { guided_sim_crate?: unknown }).guided_sim_crate;
-    return typeof crate === "string" ? crate : undefined;
+    parsed = asRecord(JSON.parse(text)) ?? {};
   } catch {
-    return undefined;
+    return {};
   }
+  const fields: SummaryFields = {};
+  if (typeof parsed.guided_sim_crate === "string") fields.crate = parsed.guided_sim_crate;
+  const honesty = asRecord(parsed.execution_honesty);
+  if (typeof honesty?.surface_sha256 === "string") fields.surfaceSha256 = honesty.surface_sha256;
+  const provenance = asRecord(parsed.guided_sim_provenance);
+  if (provenance && typeof provenance.inputs_sha256 === "string") {
+    const programs = Array.isArray(provenance.programs) ? provenance.programs : [];
+    fields.provenance = {
+      inputs_sha256: provenance.inputs_sha256,
+      programs: programs
+        .map((program) => asRecord(program) ?? {})
+        .filter((program) => typeof program.path === "string" && typeof program.sha256 === "string")
+        .map((program) => ({ path: program.path as string, sha256: program.sha256 as string })),
+    };
+  }
+  return fields;
+}
+
+/** Whether the files a verified surface came from still agree with what its summary recorded. */
+async function checkSurfaceProvenance(
+  rootPath: string,
+  crateDir: string,
+  surfaceSha256: string,
+  recordedSurfaceSha256: string | undefined,
+  provenance: NonNullable<SummaryFields["provenance"]>
+): Promise<NonNullable<ReadinessRiskSurfaceInspection["provenance"]>> {
+  let changedProgram: string | undefined;
+  for (const program of provenance.programs) {
+    const file = path.resolve(crateDir, program.path);
+    const bytes = await readFile(file).catch(() => null);
+    if (!bytes || createHash("sha256").update(bytes).digest("hex") !== program.sha256) {
+      changedProgram = relativeToRoot(rootPath, file);
+      break;
+    }
+  }
+  return {
+    inputsSha256: provenance.inputs_sha256,
+    surfaceMatchesSummary: recordedSurfaceSha256 === surfaceSha256,
+    ...(changedProgram ? { changedProgram } : {}),
+    noPrograms: provenance.programs.length === 0,
+  };
 }
 
 async function inspectAssessments(rootPath: string, riptidePath: string): Promise<ReadinessAssessmentInspection[]> {

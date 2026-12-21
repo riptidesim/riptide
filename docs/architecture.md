@@ -224,12 +224,17 @@ simulation runs:
   directories below `.riptide/`, and `nextActions[0]` is the command for the first missing
   stage. A stage counts only when its output is current: a sim crate older
   than its adapter, program `.so` or IDL (the adapter named in its
-  `setup-gaps.json`), a risk surface older than the sim crate's sources, or
-  an assessment whose `reproduction.hashes.surface_sha256` matches no
-  surface on disk, or whose `summary_sha256` no longer matches the
-  `campaign-summary.json` beside that surface, is reported as
-  `sim-crate-stale`, `risk-surface-stale` or `assessment-stale`, and the
-  level drops to the last current stage. A surface's summary names the
+  `setup-gaps.json`); a risk surface whose summary carries no
+  `guided_sim_provenance` (built before runs recorded it), whose bytes no
+  longer match the hash its summary recorded, whose crate's inputs no
+  longer hash as they did when the run ran, or one of whose loaded programs
+  no longer hashes the same; or an assessment whose
+  `reproduction.hashes.surface_sha256` and `summary_sha256` do not both
+  match a current surface and the `campaign-summary.json` beside it, is
+  reported as `sim-crate-stale`, `risk-surface-stale` or
+  `assessment-stale`, and the level drops to the last current stage.
+  Surface currency is by content, not modification time: touching a file
+  without changing it keeps the surface current. A surface's summary names the
   sim crate whose sweep built it (`guided_sim_crate`). Each crate has its
   own stage, counting only its own surfaces and the Assessments built from
   them, and the workspace level is that of its least advanced crate: with
