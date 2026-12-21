@@ -1,4 +1,4 @@
-import type { RiskSurfaceAxisBound } from "../campaign/surface.js";
+import { partitionBoundsByControl, type RiskSurfaceAxisBound } from "../campaign/surface.js";
 
 import {
   ASSESSMENT_NARRATIVE_SCHEMA,
@@ -310,18 +310,26 @@ function buildNonFindings(model: CartographyAssessmentModel): AssessmentNonFindi
     highlights.safe_region_bounds.length > 0 &&
     safeRegionWorst === 0
   ) {
-    const adversarial = highlights.safe_region_bounds.every(
-      (bound) => model.surface.axes.find((axis) => axis.name === bound.axis)?.control === "adversary"
-    );
+    const { settable, market, adversary } = partitionBoundsByControl(model.surface, highlights.safe_region_bounds);
+    const conditions = [...market, ...adversary];
+    const setters = [market.length > 0 ? "market" : "", adversary.length > 0 ? "adversary" : ""]
+      .filter(Boolean)
+      .join(" and ");
+    const heldUnder = conditions.length > 0 ? ` while ${describeRegion(conditions)}` : "";
     return [
       {
-        flow: adversarial
-          ? `region the adversary did not push into (${describeRegion(highlights.safe_region_bounds)})`
-          : `recommended parameter region (${describeRegion(highlights.safe_region_bounds)})`,
+        flow:
+          settable.length > 0
+            ? `recommended parameter region (${describeRegion(settable)})${heldUnder}`
+            : `region the ${setters} did not push into (${describeRegion(conditions)})`,
         evidence,
-        statement: adversarial
-          ? "No declared invariant fired while the adversary-controlled values stayed inside this region; the adversary chooses them."
-          : "No declared invariant fired under the inputs that fell inside the recommended bounds.",
+        statement:
+          settable.length > 0
+            ? "No declared invariant fired under the inputs that fell inside the recommended bounds" +
+              (conditions.length > 0
+                ? `; the ${setters}-controlled values held only in the stated range, which the protocol does not choose.`
+                : ".")
+            : `No declared invariant fired while the ${setters}-controlled values stayed inside this region; the ${setters} chooses them.`,
         limit:
           `Holds only within ${describeRegion(highlights.safe_region_bounds)} at or under the ` +
           `${formatRate(highlights.safe_region_threshold)} failure-rate threshold; cells outside it are covered by the finding above.`

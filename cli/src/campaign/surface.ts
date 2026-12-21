@@ -273,6 +273,24 @@ export interface RiskSurfaceCell {
 }
 
 /** A cell's coordinate on one axis. */
+/**
+ * A safe region's bounds split by who sets each axis. Only `settable` bounds
+ * (protocol-controlled, or with no declared control) are settings an operator
+ * can keep; market and adversary bounds are the conditions the evidence held
+ * under, chosen by someone else.
+ */
+export function partitionBoundsByControl(
+  doc: Pick<RiskSurfaceDocument, "axes">,
+  bounds: RiskSurfaceAxisBound[]
+): { settable: RiskSurfaceAxisBound[]; market: RiskSurfaceAxisBound[]; adversary: RiskSurfaceAxisBound[] } {
+  const control = (bound: RiskSurfaceAxisBound) => doc.axes.find((axis) => axis.name === bound.axis)?.control;
+  return {
+    settable: bounds.filter((bound) => control(bound) === undefined || control(bound) === "protocol"),
+    market: bounds.filter((bound) => control(bound) === "market"),
+    adversary: bounds.filter((bound) => control(bound) === "adversary")
+  };
+}
+
 export interface RiskSurfaceCellCoord {
   axis: string;
   bin_index: number;
@@ -913,10 +931,10 @@ function buildSafeRegion(
   return {
     threshold,
     status: "found",
-    message: axes.some((axis) => axis.control === "adversary")
+    message: axes.some((axis) => axis.control === "adversary" || axis.control === "market")
       ? `The safe region is a single representable region whose populated cells stayed at or under the ` +
         `${formatRate(threshold)} failure-rate threshold within this declared, fixed-seed parameter region; ` +
-        "on adversary-controlled axes it is how far the adversary was held, not a bound to keep."
+        "on market- and adversary-controlled axes it is the conditions the evidence held under, not a bound to keep."
       : `Recommended bounds are a single representable region whose populated cells stayed at or under the ` +
         `${formatRate(threshold)} failure-rate threshold within this declared, fixed-seed parameter region.`,
     bounds: axes.map((axis, position) => axisBoundForIndices(axis, region.intervals[position]?.indices ?? [])),

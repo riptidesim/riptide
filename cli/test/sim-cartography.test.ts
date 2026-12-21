@@ -408,6 +408,52 @@ function feeDonationDoc(fees: number[], donations: number[], fails: (fee: number
   return { status: "passed", base_seed: "52".repeat(32), retained_failing_seed: null, iterations };
 }
 
+async function assessedMarkdown(doc: GuidedSimRunDocument, sweep: Parameters<typeof buildCartographyArtifacts>[0]["sweep"]) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-bounds-"));
+  try {
+    await emitCartographyRoot(
+      buildCartographyArtifacts({
+        runDoc: doc,
+        sweep,
+        cartography: CARTO,
+        positiveControl: { parameter: "donation", value: 0 },
+        lifecycle: { required_flows: ["deposit"] }
+      }),
+      root
+    );
+    assert.equal(await runAssess(root, {}, { stdoutWrite: () => {}, stderrWrite: () => {}, color: false }), 0);
+    return await readFile(path.join(root, "assessment.md"), "utf8");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("sim cartography: only protocol-controlled bounds are recommended; market and adversary bounds are conditions", async () => {
+  const fees = [1, 5, 9];
+  const donations = [0, 10, 100];
+  const doc = feeDonationDoc(fees, donations, (fee, donation) => donation === 100 || (fee === 9 && donation === 10));
+  const sweepWith = (fee: "protocol" | "market", donation: "adversary" | "market") => ({
+    name: "fee_bps",
+    values: fees,
+    seedsPerValue: 1,
+    axes: [
+      { name: "fee_bps", values: fees, control: fee },
+      { name: "donation", values: donations, control: donation }
+    ]
+  });
+
+  // Mixed: the fee is recommended, the donation is only the condition it held under.
+  const mixed = await assessedMarkdown(doc, sweepWith("protocol", "adversary"));
+  assert.match(mixed, /recommended parameter region \(`fee_bps` in \{1, 5\}\) while `donation` in \{0, 10\}/);
+
+  // Market only: nothing is recommended.
+  const market = await assessedMarkdown(doc, sweepWith("market", "market"));
+  assert.match(market, /region the market did not push into/);
+  assert.match(market, /Held only under these market conditions/);
+  assert.doesNotMatch(market, /Recommended bounds/);
+  assert.doesNotMatch(market, /recommended parameter region/);
+});
+
 async function verdictOf(doc: GuidedSimRunDocument, sweep: Parameters<typeof buildCartographyArtifacts>[0]["sweep"]) {
   const root = await mkdtemp(path.join(os.tmpdir(), "carto-verdict-"));
   try {
