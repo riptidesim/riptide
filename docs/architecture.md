@@ -428,7 +428,8 @@ text output without it is a debugging aid for contributors.
   `sim_setup_gaps` (exit 2, with the same `data`); seams in a preserved
   `flows.rs` are not a failure. Failures: `sim_adapter_not_found`,
   `sim_adapter_invalid`, `sim_adapter_unsupported`, `sim_idl_invalid`,
-  `sim_runtime_missing`, `sim_generate_failed`.
+  `sim_runtime_missing`, `sim_generated_file_collision` (a hand-written
+  `executor.rs` or `semantics.rs` generate would overwrite), `sim_generate_failed`.
 - **`sim refresh`**: `data` names the crate, adapter and IDL. Failures: the
   `sim generate` adapter and IDL codes, and `sim_refresh_failed`.
 - **`sim lint`**: `data` is the lint report (`verdict`, exit code, findings).
