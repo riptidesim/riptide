@@ -948,7 +948,17 @@ interface ReplayTick {
   /** The flow step index; for `between`, the step it follows. */
   tick: number | null;
   flow: string | null;
-  transactions: Array<{ label: string; ok: boolean; error: string | null }>;
+  transactions: ReplayTransaction[];
+}
+
+interface ReplayTransaction {
+  label: string;
+  ok: boolean;
+  error: string | null;
+  /** Who the transaction was sent as, when the runtime recorded it. */
+  actor?: string;
+  /** The refusing error's name, when the runtime could name it. */
+  error_name?: string;
 }
 
 /** The replay log's transactions grouped under the tick each ran in. */
@@ -969,14 +979,25 @@ function replayTicks(log: string): ReplayTick[] {
     }
     const current = ticks.at(-1);
     if (!current) continue;
-    const tx = /^tx label=(\S+) ok=(true|false)\b/.exec(line);
+    const tx = /^tx label=(\S+) ok=(true|false)\b(?:.* actor=(\S+))?/.exec(line);
     if (tx) {
-      current.transactions.push({ label: tx[1]!, ok: tx[2] === "true", error: null });
+      current.transactions.push({
+        label: tx[1]!,
+        ok: tx[2] === "true",
+        error: null,
+        ...(tx[3] ? { actor: tx[3] } : {})
+      });
+      continue;
+    }
+    const last = current.transactions.at(-1);
+    if (!last) continue;
+    const errorName = /^ {2}error_name=(\S+)$/.exec(line);
+    if (errorName) {
+      last.error_name = errorName[1]!;
       continue;
     }
     const error = /^ {2}error=(.*)$/.exec(line);
-    const last = current.transactions.at(-1);
-    if (error && last) last.error = error[1]!;
+    if (error) last.error = error[1]!;
   }
   return ticks;
 }

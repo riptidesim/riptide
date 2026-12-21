@@ -200,8 +200,9 @@ const TICKED_MAIN = [
   '    eprintln!("tx label=create_amm ok=true signature=s1 compute_units=10");',
   '    eprintln!("riptide sim tick 0 flow=attack");',
   '    eprintln!("tx label=donate ok=true signature=s2 compute_units=10");',
-  '    eprintln!("tx label=deposit_liquidity ok=false signature=s3 compute_units=10");',
+  '    eprintln!("tx label=deposit_liquidity ok=false signature=s3 compute_units=10 actor=lp");',
   '    eprintln!("  error=custom program error: 0x1772");',
+  '    eprintln!("  error_name=DepositTooSmall");',
   '    eprintln!("  Program log: DepositTooSmall");',
   '    eprintln!("riptide sim tick after 0");',
   '    eprintln!("tx label=oracle_update ok=true signature=s4 compute_units=10");',
@@ -226,7 +227,13 @@ test("sim debug returns each tick's transactions, so a Causal Trace can cite tic
       flow: "attack",
       transactions: [
         { label: "donate", ok: true, error: null },
-        { label: "deposit_liquidity", ok: false, error: "custom program error: 0x1772" }
+        {
+          label: "deposit_liquidity",
+          ok: false,
+          error: "custom program error: 0x1772",
+          actor: "lp",
+          error_name: "DepositTooSmall"
+        }
       ]
     },
     { phase: "between", tick: 0, flow: null, transactions: [{ label: "oracle_update", ok: true, error: null }] },

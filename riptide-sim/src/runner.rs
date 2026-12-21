@@ -1134,8 +1134,13 @@ fn replay_log_lines(tx_log: &[TxOutcome], flow_trace: &[GuidedSimFlowTraceStep])
             lines.push(format!("riptide sim tick {tick}"));
             current_tick = Some(tick);
         }
+        let actor = outcome
+            .actor
+            .as_deref()
+            .map(|actor| format!(" actor={actor}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "tx label={} ok={} signature={} compute_units={}",
+            "tx label={} ok={} signature={} compute_units={}{actor}",
             outcome.label.as_deref().unwrap_or("unlabelled"),
             outcome.ok,
             outcome.signature,
@@ -1143,6 +1148,9 @@ fn replay_log_lines(tx_log: &[TxOutcome], flow_trace: &[GuidedSimFlowTraceStep])
         ));
         if let Some(error) = &outcome.error {
             lines.push(format!("  error={error}"));
+        }
+        if let Some(name) = &outcome.error_name {
+            lines.push(format!("  error_name={name}"));
         }
         lines.extend(outcome.logs.iter().map(|log| format!("  {log}")));
     }
