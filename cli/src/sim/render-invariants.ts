@@ -453,11 +453,22 @@ function renderFieldRead(field: ResolvedField): string {
   if (!layout) {
     return `    // ${field.contextKey} is not read: ${field.problem}`;
   }
-  const value = layout.signed
-    ? `Value::I128(sim.world.read_int(&addr, ${layout.offset}, ${layout.width}).unwrap_or(0))`
-    : `Value::U128(sim.world.read_uint(&addr, ${layout.offset}, ${layout.width}).unwrap_or(0))`;
+  // An account that does not exist (closed, or never created) holds nothing,
+  // so its fields read as zero: that is the on-chain state, and a closed
+  // escrow vault really holds 0 tokens. An account that exists but is shorter
+  // than the field is a different account or a wrong layout: reading it as
+  // zero would judge the invariant on bytes that were never there, so the
+  // check fails instead, naming the account.
+  const [read, variant] = layout.signed ? ["read_int", "I128"] : ["read_uint", "U128"];
+  const short = `invariant input \`${field.contextKey}\` cannot be read: account \`${field.account}\` ({addr}) is shorter than ${layout.offset + layout.width} bytes, so it is not the account its layout describes`;
   return `    let addr = ${fieldAddress(field)};
-    ctx.insert(${rustStr(field.contextKey)}.to_string(), ${value});`;
+    let value = match sim.world.get_account(&addr) {
+        None => 0,
+        Some(_) => sim.world.${read}(&addr, ${layout.offset}, ${layout.width}).ok_or_else(|| {
+            riptide_sim::anyhow::anyhow!(${rustStr(short)})
+        })?,
+    };
+    ctx.insert(${rustStr(field.contextKey)}.to_string(), Value::${variant}(value));`;
 }
 
 function fieldAddress(field: ResolvedField): string {

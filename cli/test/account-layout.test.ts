@@ -131,3 +131,11 @@ test("a field an SPL decoder preset does not provide names the fields it does", 
   const [unchecked] = uncheckedInvariants(adapter, ANCHOR_1);
   assert.match(unchecked!.reason, /the spl_token_account decoder provides only amount; use one of those field names/);
 });
+
+test("an invariant input reads a closed account as empty, and fails on an account too short for its layout", () => {
+  const rendered = renderSemantics(ammAdapter({ fee: "u16" }), ANCHOR_1);
+  assert.doesNotMatch(rendered, /unwrap_or\(0\)/);
+  assert.match(rendered, /match sim\.world\.get_account\(&addr\) \{\n\s+None => 0,/);
+  assert.match(rendered, /read_uint\(&addr, 72, 2\)\.ok_or_else/);
+  assert.match(rendered, /account `amm` \(\{addr\}\) is shorter than 74 bytes, so it is not the account its layout describes/);
+});
