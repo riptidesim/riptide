@@ -1,5 +1,5 @@
 import type { Dirent } from "node:fs";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
@@ -1183,11 +1183,17 @@ export function workspaceRelative(target: string, cwd: string = process.cwd()): 
   return rel.split(path.sep).join("/");
 }
 
-/** Nearest ancestor (inclusive) of `start` that contains a `.git` entry, or `null`. */
+/**
+ * Nearest ancestor (inclusive) of `start` that is a git repository root, or
+ * `null`: a `.git` file (a worktree or submodule) or a `.git` directory holding
+ * `HEAD`. A bare empty `.git` directory, such as one left in a temp folder, is
+ * not a repository and must not re-root every path below it.
+ */
 function findRepoRoot(start: string): string | null {
   let dir = start;
   for (;;) {
-    if (existsSync(path.join(dir, ".git"))) return dir;
+    const git = path.join(dir, ".git");
+    if (existsSync(git) && (!statSync(git).isDirectory() || existsSync(path.join(git, "HEAD")))) return dir;
     const parent = path.dirname(dir);
     if (parent === dir) return null;
     dir = parent;
