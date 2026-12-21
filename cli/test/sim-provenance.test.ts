@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { crateInputsSha256 } from "../src/sim/provenance.js";
+import { crateInputsSha256, crateSourcesSha256, runPrograms } from "../src/sim/provenance.js";
 
 async function put(file: string, content: string): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true });
@@ -45,4 +45,57 @@ test("the crate inputs digest changes with the sim's sources, its runtime and th
 
   await put(path.join(crate, "src", "flows.rs"), "fn deposit() { /* edited */ }\n");
   assert.notEqual(await crateInputsSha256(crate), snapshotEdited);
+});
+
+test("the digest follows path dependencies of path dependencies", async () => {
+  const { crate, runtime } = await crateWithRuntime();
+  const math = path.join(path.dirname(runtime), "math");
+  await put(path.join(math, "Cargo.toml"), '[package]\nname = "math"\n');
+  await put(path.join(math, "src", "lib.rs"), "pub fn add() {}\n");
+  await put(path.join(runtime, "Cargo.toml"), '[package]\nname = "riptide-sim"\n\n[dependencies]\nmath = { path = "../math" }\n');
+  const before = await crateInputsSha256(crate);
+  await put(path.join(math, "src", "lib.rs"), "pub fn add() { /* edited */ }\n");
+  assert.notEqual(await crateInputsSha256(crate), before);
+});
+
+test("a source module under src/target/ or a symlinked source file is hashed", async () => {
+  const { crate } = await crateWithRuntime();
+  await put(path.join(crate, "src", "target", "mod.rs"), "pub fn aim() {}\n");
+  const shared = path.join(path.dirname(crate), "shared-flows.rs");
+  await put(shared, "fn shared() {}\n");
+  await symlink(shared, path.join(crate, "src", "shared.rs"));
+  const before = await crateInputsSha256(crate);
+
+  await put(path.join(crate, "src", "target", "mod.rs"), "pub fn aim() { /* edited */ }\n");
+  const afterModule = await crateInputsSha256(crate);
+  assert.notEqual(afterModule, before, "src/target/ is source, not build output");
+
+  await put(shared, "fn shared() { /* edited */ }\n");
+  assert.notEqual(await crateInputsSha256(crate), afterModule, "a symlinked source file is followed");
+});
+
+test("a fork snapshot is hashed by its configured filename, and the source digest leaves fork caches out", async () => {
+  const { crate } = await crateWithRuntime();
+  await put(
+    path.join(crate, "Riptide.toml"),
+    '[[sim.fork]]\naddress = "11111111111111111111111111111111"\ncluster = "mainnet"\nfilename = "snap/account.bin"\n'
+  );
+  await put(path.join(crate, "snap", "account.bin"), '{"lamports":1}');
+  const inputs = await crateInputsSha256(crate);
+  const sources = await crateSourcesSha256(crate);
+
+  // The runtime refreshing the snapshot changes the inputs, but not the sources.
+  await put(path.join(crate, "snap", "account.bin"), '{"lamports":2}');
+  await put(path.join(crate, "fork-cache", "mainnet", "Other.json"), "{}");
+  assert.notEqual(await crateInputsSha256(crate), inputs);
+  assert.equal(await crateSourcesSha256(crate), sources);
+
+  // The lockfile the build resolves is not a source edit either.
+  await put(path.join(crate, "Cargo.lock"), "# resolved\n");
+  assert.equal(await crateSourcesSha256(crate), sources);
+});
+
+test("a run that loaded no .so is told apart from a runtime that did not record programs", () => {
+  assert.deepEqual(runPrograms({ programs: [] }), []);
+  assert.equal(runPrograms({}), null);
 });

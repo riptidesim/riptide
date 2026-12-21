@@ -211,6 +211,22 @@ test("a program rebuilt after the sweep makes the risk surface stale", async () 
   assert.match(reason!.message, /target\/deploy\/pool\.so changed after the run behind \.riptide\/runs\/sweep\/risk-surface\.json loaded it/);
 });
 
+test("a sim whose programs all come from fork snapshots reaches L5; one from a runtime that recorded none does not", async () => {
+  const forkOnly = await repoAtStage("sim");
+  await putSurface(forkOnly, ".riptide/runs/sweep", ".riptide/sim", "abc", 2);
+  const summaryFile = path.join(forkOnly, ".riptide", "runs", "sweep", "campaign-summary.json");
+  const summary = JSON.parse(await readFile(summaryFile, "utf8")) as { guided_sim_provenance: { programs: unknown } };
+  summary.guided_sim_provenance.programs = [];
+  await put(summaryFile, JSON.stringify(summary), 2);
+  assert.equal((await inspectAndAnalyzeReadiness(forkOnly)).report.support.current, "L5");
+
+  summary.guided_sim_provenance.programs = null;
+  await put(summaryFile, JSON.stringify(summary), 2);
+  const legacy = (await inspectAndAnalyzeReadiness(forkOnly)).report;
+  assert.equal(legacy.support.current, "L4");
+  assert.match(legacy.support.partialReasons.find((r) => r.code === "risk-surface-stale")!.message, /recorded no program it loaded/);
+});
+
 test("a surface without verified provenance, or edited after it was built, does not count", async () => {
   const legacy = await repoAtStage("sim");
   await put(path.join(legacy, ".riptide", "runs", "sweep", "risk-surface.json"), JSON.stringify({ surface_digest: "abc" }), 2);

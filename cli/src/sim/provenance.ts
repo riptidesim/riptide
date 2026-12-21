@@ -7,7 +7,7 @@
 // rewrite the artifacts can recompute every digest.
 
 import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { compareCodePoints } from "../compare.js";
 import { canonicalJson, sha256Hex } from "../state-pack/json.js";
@@ -52,17 +52,45 @@ const ROOT_FILES = [
 /**
  * One digest over everything the crate builds and runs from: its manifests,
  * lockfile, toolchain, `src/`, its path dependencies' manifests and sources
- * (the Riptide runtime and macros among them), the account snapshots and
- * fork caches `Riptide.toml` loads. Program `.so` bytes are not here: the
- * runner records the bytes it actually loaded. Each file is hashed under a
- * posix label, sorted by code point, and the list hashed as canonical JSON.
+ * all the way down (the Riptide runtime and macros among them), and the
+ * account snapshots and fork caches `Riptide.toml` loads. Program `.so` bytes
+ * are not here: the runner records the bytes it actually loaded. Each file is
+ * hashed under a posix label, sorted by code point, and the list hashed as
+ * canonical JSON.
  */
 export async function crateInputsSha256(crateDir: string): Promise<string> {
-  const files = new Map<string, string>();
-  const add = async (label: string, file: string) => {
+  return digest(await crateInputs(crateDir));
+}
+
+/**
+ * The same digest without what a run may legitimately write or resolve: the
+ * fork snapshots the runtime fetches into its cache, and the lockfile the
+ * build resolves. Equal before and after a run means no one edited the crate
+ * while it was built and run.
+ */
+export async function crateSourcesSha256(crateDir: string): Promise<string> {
+  const inputs = await crateInputs(crateDir);
+  return digest(new Map([...inputs].filter(([label, input]) => input.kind === "source" && label !== "Cargo.lock")));
+}
+
+interface CrateInput {
+  sha256: string;
+  kind: "source" | "fork";
+}
+
+function digest(inputs: Map<string, CrateInput>): string {
+  const entries = [...inputs]
+    .map(([label, input]): [string, string] => [label, input.sha256])
+    .sort(([left], [right]) => compareCodePoints(left, right));
+  return sha256Hex(canonicalJson({ schema: CRATE_INPUTS_SCHEMA, files: entries }));
+}
+
+async function crateInputs(crateDir: string): Promise<Map<string, CrateInput>> {
+  const files = new Map<string, CrateInput>();
+  const add = async (label: string, file: string, kind: CrateInput["kind"] = "source") => {
     if (files.has(label)) return;
     try {
-      files.set(label, sha256Hex(await readFile(file)));
+      files.set(label, { sha256: sha256Hex(await readFile(file)), kind });
     } catch {
       // Absent inputs are simply not part of the digest.
     }
@@ -72,15 +100,27 @@ export async function crateInputsSha256(crateDir: string): Promise<string> {
     await add(posix(path.relative(crateDir, file)), file);
   }
   for (const file of await listFiles(path.join(crateDir, "fork-cache"))) {
-    await add(posix(path.relative(crateDir, file)), file);
+    await add(posix(path.relative(crateDir, file)), file, "fork");
   }
 
-  const manifest = await readTomlRecord(path.join(crateDir, "Cargo.toml"));
-  for (const [name, dir] of pathDependencies(manifest, crateDir)) {
-    await add(`dep:${name}/Cargo.toml`, path.join(dir, "Cargo.toml"));
-    await add(`dep:${name}/build.rs`, path.join(dir, "build.rs"));
+  // Path dependencies, and theirs, labelled by the chain of names that reaches
+  // them so the labels are the same wherever the checkout lives.
+  const visited = new Set<string>([path.resolve(crateDir)]);
+  const queue: Array<{ label: string; dir: string }> = pathDependencies(
+    await readTomlRecord(path.join(crateDir, "Cargo.toml")),
+    crateDir
+  ).map(([name, dir]) => ({ label: name, dir }));
+  while (queue.length > 0) {
+    const { label, dir } = queue.shift()!;
+    if (visited.has(dir)) continue;
+    visited.add(dir);
+    await add(`dep:${label}/Cargo.toml`, path.join(dir, "Cargo.toml"));
+    await add(`dep:${label}/build.rs`, path.join(dir, "build.rs"));
     for (const file of await listFiles(path.join(dir, "src"))) {
-      await add(`dep:${name}/${posix(path.relative(dir, file))}`, file);
+      await add(`dep:${label}/${posix(path.relative(dir, file))}`, file);
+    }
+    for (const [name, child] of pathDependencies(await readTomlRecord(path.join(dir, "Cargo.toml")), dir)) {
+      queue.push({ label: `${label}>${name}`, dir: child });
     }
   }
 
@@ -90,15 +130,14 @@ export async function crateInputsSha256(crateDir: string): Promise<string> {
   }
   for (const entry of tableArray(sim.fork)) {
     if (typeof entry.filename !== "string") continue;
+    const file = path.resolve(crateDir, entry.filename);
+    await add(`ref:${entry.filename}`, file, "fork");
     // A forked upgradeable program's program-data snapshot sits beside it.
-    const dir = path.dirname(path.resolve(crateDir, entry.filename));
-    for (const file of await listFiles(dir, 1)) {
-      if (file.endsWith(".json")) await add(`ref:${posix(path.relative(crateDir, file))}`, file);
+    for (const sibling of await listFiles(path.dirname(file), 1)) {
+      if (sibling.endsWith(".json")) await add(`ref:${posix(path.relative(crateDir, sibling))}`, sibling, "fork");
     }
   }
-
-  const entries = [...files].sort(([left], [right]) => compareCodePoints(left, right));
-  return sha256Hex(canonicalJson({ schema: CRATE_INPUTS_SCHEMA, files: entries }));
+  return files;
 }
 
 /** What a summary records about the run its surface was built from. */
@@ -106,13 +145,17 @@ export interface SummaryProvenance {
   schema_version: typeof RUN_PROVENANCE_SCHEMA;
   inputs_sha256: string;
   run_sha256: string;
-  /** The programs the run loaded; empty when the runtime that ran it did not record them. */
-  programs: RunProgram[];
+  /** The programs the run loaded; null when the runtime that ran it did not record them. */
+  programs: RunProgram[] | null;
 }
 
-/** The programs a run recorded loading, or none from a runtime that did not record them. */
-export function runPrograms(runDoc: { programs?: unknown }): RunProgram[] {
-  if (!Array.isArray(runDoc.programs)) return [];
+/**
+ * The programs a run recorded loading: empty when it loaded none from a `.so`
+ * (a sim whose programs all come from fork snapshots), null from a runtime
+ * that did not record them.
+ */
+export function runPrograms(runDoc: { programs?: unknown }): RunProgram[] | null {
+  if (!Array.isArray(runDoc.programs)) return null;
   return runDoc.programs
     .map(record)
     .filter(
@@ -181,9 +224,12 @@ async function listFiles(dir: string, maxDepth = 32): Promise<string[]> {
     }
     for (const entry of entries) {
       const child = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        if (depth > 1 && entry.name !== "target") await walk(child, depth - 1);
-      } else if (entry.isFile()) {
+      // A symlinked source file or module directory is compiled like any other.
+      const kind = entry.isSymbolicLink() ? await stat(child).catch(() => null) : entry;
+      if (!kind) continue;
+      if (kind.isDirectory()) {
+        if (depth > 1) await walk(child, depth - 1);
+      } else if (kind.isFile()) {
         found.push(child);
       }
     }

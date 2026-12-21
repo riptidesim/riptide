@@ -1078,12 +1078,25 @@ const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
 /// path as given when there is no common ancestor.
 fn relative_to_cwd(path: &Path) -> String {
     let given = path.to_string_lossy().replace('\\', "/");
-    let (Ok(cwd), Ok(target)) = (
+    // Resolve the directory, not the file: a symlinked `.so` is recorded as
+    // the link a rerun would load, not the file it pointed to this time.
+    let (Ok(cwd), Some(name), Ok(dir)) = (
         std::env::current_dir().and_then(|dir| dir.canonicalize()),
-        path.canonicalize(),
+        path.file_name(),
+        path.parent()
+            .map(|parent| {
+                if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                }
+            })
+            .unwrap_or(Path::new("."))
+            .canonicalize(),
     ) else {
         return given;
     };
+    let target = dir.join(name);
     let base: Vec<_> = cwd.components().collect();
     let parts: Vec<_> = target.components().collect();
     let common = base
@@ -1198,6 +1211,28 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_program_is_recorded_as_the_link_not_its_target() {
+        let dir = std::env::temp_dir().join(format!("riptide-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let so = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/programs/sbpf_v3_noop.so"
+        );
+        let link = dir.join("current.so");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(so, &link).expect("symlink");
+        let mut world = World::default();
+        let program_id = Pubkey::new_unique();
+        world.add_program_from_so(program_id, &link).expect("loads");
+        let path = world.loaded_programs()[&program_id.to_string()]
+            .path
+            .clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(path.ends_with("/current.so"), "{path}");
+    }
 
     #[test]
     fn a_loaded_program_is_recorded_with_its_bytes_hash_and_a_portable_path() {

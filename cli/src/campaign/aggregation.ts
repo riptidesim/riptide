@@ -99,7 +99,8 @@ export interface CampaignSummaryJson {
     schema_version: string;
     inputs_sha256: string;
     run_sha256: string;
-    programs: Array<{ program_id: string; path: string; sha256: string }>;
+    /** Null when the runtime that ran it did not record the programs it loaded. */
+    programs: Array<{ program_id: string; path: string; sha256: string }> | null;
   };
   /** Additive, optional: the actors a successful guided-sim transaction was sent as. */
   guided_sim_actors?: string[];

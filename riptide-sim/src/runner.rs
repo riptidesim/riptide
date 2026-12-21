@@ -212,6 +212,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let mut artifact = GuidedSimRunArtifact::new(&self.config);
         let mut first_error: Option<String> = None;
         let mut programs: BTreeMap<String, LoadedProgram> = BTreeMap::new();
+        let mut program_changed = false;
         let mut metrics_artifact_filename: Option<PathBuf> = None;
 
         let sweeping = self.config.sweep.is_some();
@@ -244,6 +245,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             if let Some(changed) = merge_programs(&mut programs, &report.programs) {
                 artifact.iterations.push(report.artifact);
                 first_error = Some(changed);
+                program_changed = true;
                 break;
             }
             if metrics_artifact_filename.is_none() {
@@ -279,6 +281,10 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             })
             .collect();
         artifact.finalize();
+        // A sweep cut short by a changed program did not run to completion.
+        if program_changed {
+            artifact.status = "failed".to_owned();
+        }
         if let Some(out_dir) = &self.config.out_dir {
             write_run_artifact(out_dir, &artifact)?;
         } else if let Some(filename) = metrics_artifact_filename {

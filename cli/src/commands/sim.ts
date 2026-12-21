@@ -41,6 +41,7 @@ import type { SetupGapsReport } from "../sim/setup-gaps.js";
 import {
   cratePackageName,
   crateInputsSha256,
+  crateSourcesSha256,
   posix,
   readRunProvenance,
   runPrograms,
@@ -694,6 +695,11 @@ async function runCargoSim(
   // A sweep iteration is a seed at a coordinate: a debug replay of a sweep
   // runs its one seed as a one-value sweep at the coordinate `--at` names, so
   // the flows read the same `sweep_value` they read in the run.
+  // The crate's sources as the run will see them, taken before anything reads
+  // Riptide.toml: an edit after this, during the build or the run, means the
+  // run's arguments and its provenance could describe different crates.
+  const provenanceDir = command === "sim run" && !firingCheck && options.out ? path.resolve(io.cwd, options.out) : null;
+  const sourcesAtStart = provenanceDir ? await crateSourcesSha256(cwd) : null;
   let declaredSweep: SweepConfig | null;
   try {
     declaredSweep = await readSweepConfig(path.join(cwd, "Riptide.toml"));
@@ -727,12 +733,10 @@ async function runCargoSim(
   // A run writes provenance beside its artifact; the old run and its
   // provenance go first, so a run that writes nothing leaves nothing to
   // attribute to this crate.
-  const provenanceDir = command === "sim run" && !firingCheck && options.out ? path.resolve(io.cwd, options.out) : null;
   if (provenanceDir) {
     await rm(path.join(provenanceDir, RUN_PROVENANCE_FILE), { force: true });
     await rm(path.join(provenanceDir, "guided-sim-run.json"), { force: true });
   }
-  let inputsBeforeRun: string | null = null;
 
   const cargo = (cargoArgs: string[], human: "show" | "show-and-record" = "show") =>
     spawnCargo(cargoArgs, cwd, io, json ? "capture" : human);
@@ -752,7 +756,6 @@ async function runCargoSim(
         { crate: cwd, diagnostics: headLines(build.log, DIAGNOSTIC_LINES) }
       );
     }
-    if (provenanceDir) inputsBeforeRun = await crateInputsSha256(cwd);
     run = await cargo(args, "show-and-record");
   } catch (err) {
     const message = `failed to start cargo: ${errMessage(err)}`;
@@ -770,8 +773,10 @@ async function runCargoSim(
     return 2;
   }
 
-  if (provenanceDir && inputsBeforeRun) {
-    const changed = await writeRunProvenance(provenanceDir, cwd, inputsBeforeRun);
+  // Only a run that finished: one stopped by a failure, or by a program that
+  // changed mid-run, describes no single version of the crate.
+  if (provenanceDir && sourcesAtStart && run.code === 0) {
+    const changed = await writeRunProvenance(provenanceDir, cwd, sourcesAtStart);
     if (changed) {
       const error = {
         code: "sim_run_inputs_changed",
@@ -1234,7 +1239,7 @@ async function realPath(target: string): Promise<string> {
  * inputs changed during the run (nothing is written then); false when there
  * is no run file to describe or the provenance was written.
  */
-async function writeRunProvenance(runDir: string, crateDir: string, inputsBefore: string): Promise<boolean> {
+async function writeRunProvenance(runDir: string, crateDir: string, sourcesAtStart: string): Promise<boolean> {
   let runBytes: Buffer;
   try {
     runBytes = await readFile(path.join(runDir, "guided-sim-run.json"));
@@ -1242,13 +1247,15 @@ async function writeRunProvenance(runDir: string, crateDir: string, inputsBefore
   } catch {
     return false;
   }
-  if ((await crateInputsSha256(crateDir)) !== inputsBefore) return true;
+  if ((await crateSourcesSha256(crateDir)) !== sourcesAtStart) return true;
+  // Recorded after the run: the fork snapshots it fetched and the lockfile
+  // the build resolved are what a rerun would use.
   const provenance: RunProvenance = {
     schema_version: RUN_PROVENANCE_SCHEMA,
     run_sha256: sha256Hex(runBytes),
     crate: posix(path.relative(runDir, crateDir)) || ".",
     package: await cratePackageName(crateDir),
-    inputs_sha256: inputsBefore
+    inputs_sha256: await crateInputsSha256(crateDir)
   };
   await writeFile(path.join(runDir, RUN_PROVENANCE_FILE), `${JSON.stringify(provenance, null, 2)}\n`, "utf8");
   return false;
