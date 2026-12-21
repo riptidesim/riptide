@@ -949,6 +949,8 @@ interface ReplayTick {
   tick: number | null;
   flow: string | null;
   transactions: ReplayTransaction[];
+  /** For a `flow` tick: the metrics recorded by the end of it, when any were. */
+  metrics_after?: Record<string, number>;
 }
 
 interface ReplayTransaction {
@@ -998,6 +1000,16 @@ function replayTicks(log: string): ReplayTick[] {
     }
     const error = /^ {2}error=(.*)$/.exec(line);
     if (error) last.error = error[1]!;
+  }
+  for (const [, step, pairs] of log.matchAll(/^riptide sim flow_metrics (\d+) (.*)$/gm)) {
+    const tick = ticks.find((candidate) => candidate.phase === "flow" && candidate.tick === Number(step));
+    if (!tick) continue;
+    tick.metrics_after = Object.fromEntries(
+      pairs!.split(" ").map((pair) => {
+        const at = pair.lastIndexOf("=");
+        return [pair.slice(0, at), Number(pair.slice(at + 1))];
+      })
+    );
   }
   return ticks;
 }

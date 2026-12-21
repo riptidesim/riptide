@@ -208,6 +208,7 @@ const TICKED_MAIN = [
   '    eprintln!("tx label=oracle_update ok=true signature=s4 compute_units=10");',
   '    eprintln!("riptide sim tick end");',
   '    eprintln!("tx label=snapshot ok=true signature=s5 compute_units=10");',
+  '    eprintln!("riptide sim flow_metrics 0 reserve_a=1.5 reserve_b=40");',
   '    eprintln!("riptide sim parameter donation_multiple=10");',
   "}",
   ""
@@ -234,7 +235,8 @@ test("sim debug returns each tick's transactions, so a Causal Trace can cite tic
           actor: "lp",
           error_name: "DepositTooSmall"
         }
-      ]
+      ],
+      metrics_after: { reserve_a: 1.5, reserve_b: 40 }
     },
     { phase: "between", tick: 0, flow: null, transactions: [{ label: "oracle_update", ok: true, error: null }] },
     { phase: "end", tick: null, flow: null, transactions: [{ label: "snapshot", ok: true, error: null }] }

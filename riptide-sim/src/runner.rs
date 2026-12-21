@@ -362,6 +362,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                     expected_errors: 0,
                     unexpected_errors: 0,
                     failure_message: None,
+                    metrics_after: BTreeMap::new(),
                 });
                 let trace_idx = flow_trace.len() - 1;
                 active_trace_idx.set(Some(trace_idx));
@@ -898,6 +899,10 @@ struct GuidedSimFlowTraceStep {
     expected_errors: u64,
     unexpected_errors: u64,
     failure_message: Option<String>,
+    /// The metrics recorded by the end of this step, which a replay prints so
+    /// an agent sees the state each flow left. Not written to the run artifact.
+    #[serde(skip)]
+    metrics_after: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1030,6 +1035,7 @@ fn finalize_flow_trace_step(
     step.expected_errors = expected_errors;
     step.unexpected_errors = unexpected_errors;
     step.failure_message = failure_message;
+    step.metrics_after = world.iteration_metrics().clone();
 }
 
 fn tx_error_counts(tx_log: &[TxOutcome], start: usize, end: usize) -> (u64, u64) {
@@ -1100,6 +1106,9 @@ fn dump_tx_log(world: &World, flow_trace: &[GuidedSimFlowTraceStep]) {
     for line in replay_log_lines(world.tx_log(), flow_trace) {
         eprintln!("{line}");
     }
+    for line in flow_metric_lines(flow_trace) {
+        eprintln!("{line}");
+    }
     for line in replay_signal_lines(world) {
         eprintln!("{line}");
     }
@@ -1155,6 +1164,25 @@ fn replay_log_lines(tx_log: &[TxOutcome], flow_trace: &[GuidedSimFlowTraceStep])
         lines.extend(outcome.logs.iter().map(|log| format!("  {log}")));
     }
     lines
+}
+
+/// The metrics each flow step left recorded, one line per step that has any:
+/// `riptide sim flow_metrics <step> name=value ...`. A flow that records the
+/// state it reads (reserves, a position) shows what each step changed.
+fn flow_metric_lines(flow_trace: &[GuidedSimFlowTraceStep]) -> Vec<String> {
+    flow_trace
+        .iter()
+        .filter(|step| !step.metrics_after.is_empty())
+        .map(|step| {
+            let metrics = step
+                .metrics_after
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("riptide sim flow_metrics {} {metrics}", step.step_index)
+        })
+        .collect()
 }
 
 /// What the iteration recorded besides its transactions, one line each, so a
@@ -1328,7 +1356,20 @@ mod tests {
             expected_errors: 0,
             unexpected_errors: 0,
             failure_message: None,
+            metrics_after: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn a_replay_prints_the_metrics_each_flow_step_left() {
+        let mut first = step(0, "trade", 0, 2);
+        first.metrics_after =
+            BTreeMap::from([("reserve_a".to_owned(), 1.5), ("reserve_b".to_owned(), 4.0)]);
+        let quiet = step(1, "trade", 2, 3);
+        assert_eq!(
+            flow_metric_lines(&[first, quiet]),
+            ["riptide sim flow_metrics 0 reserve_a=1.5 reserve_b=4"]
+        );
     }
 
     #[test]

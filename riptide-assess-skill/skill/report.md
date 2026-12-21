@@ -296,7 +296,11 @@ Replace the Engine's `assessment.md` with the composed report, in this order:
    program refused, say for each row whether it is the program working as
    designed (a persona withdrawing before it deposited, refused with
    `AccountNotInitialized`) or a defect. Read the program's check that raised
-   the error before deciding. A refusal you cannot explain is a Gap. One that
+   the error before deciding, and when it depends on state, record that state
+   as metrics in `guided_flow` (reserves, the actor's balances) and replay the
+   seed with `riptide sim debug ... --json`: each flow tick carries the actor
+   and `error_name` of its transactions and, as `metrics_after`, the metrics
+   recorded by its end. A refusal you cannot explain is a Gap. One that
    blocks an action a user is entitled to needs an invariant that fires on it
    (the action's outcome recorded as a metric), so the rerun reports it as a
    Breach.

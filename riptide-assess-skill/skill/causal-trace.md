@@ -35,6 +35,10 @@ Assessment Context and, verbatim, under `## Breaches` in `assessment.md`
   in: `phase: "flow"` entries carry the flow step index as `tick` (cite it as
   `T<tick>`) and the flow's name; `init` is the setup before the first step,
   `between` the services after step `tick`, and `end` the end-of-run checks.
+  Each transaction carries the `actor` it was sent as and, when refused, the
+  `error_name` that refused it; a flow tick carries `metrics_after`, the
+  metrics recorded by its end, so state recorded in `guided_flow` shows what
+  each step changed.
   Cite setup and end-of-run transactions by those names, not by a tick number. A sim
   whose one flow runs the whole lifecycle puts every transaction on `T0`;
   cite those by their order within it ("`T0`, the fourth transaction:
