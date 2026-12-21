@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -16,10 +16,19 @@ if (filterWords.length > 0) {
 }
 args.push(...testFiles);
 
-const env = { ...process.env };
-env.RIPTIDE_REGISTRY_HOME ??= mkdtempSync(path.join(os.tmpdir(), "riptide-test-registry-"));
+// Every temporary directory a test makes goes under one folder for this run,
+// removed when the run ends: the tests create thousands and remove few, and
+// on a machine whose /tmp is memory they would otherwise pile up.
+const runTmp = mkdtempSync(path.join(os.tmpdir(), "riptide-test-run-"));
+const env = { ...process.env, TMPDIR: runTmp, TMP: runTmp, TEMP: runTmp };
+env.RIPTIDE_REGISTRY_HOME ??= mkdtempSync(path.join(runTmp, "riptide-test-registry-"));
 
-const result = spawnSync(process.execPath, args, { stdio: "inherit", env });
+let result;
+try {
+  result = spawnSync(process.execPath, args, { stdio: "inherit", env });
+} finally {
+  rmSync(runTmp, { recursive: true, force: true });
+}
 if (result.error) {
   throw result.error;
 }
