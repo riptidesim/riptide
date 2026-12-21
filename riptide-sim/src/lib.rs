@@ -13,6 +13,7 @@ pub mod rng;
 pub mod runner;
 pub mod services;
 pub mod spl;
+pub mod tx_error;
 pub mod world;
 
 pub use accounts::AddressStorage;

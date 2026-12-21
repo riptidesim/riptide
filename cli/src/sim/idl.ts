@@ -117,7 +117,10 @@ export const GenericIdlSchema = z.object({
   name: z.string().min(1).optional(),
   instructions: z.array(GenericInstructionSchema),
   accounts: z.array(GenericAccountTypeSchema).default([]),
-  types: z.array(GenericDefinedTypeSchema).default([])
+  types: z.array(GenericDefinedTypeSchema).default([]),
+  errors: z
+    .array(z.object({ code: z.number().int().nonnegative(), name: z.string().min(1) }).passthrough())
+    .optional()
 }).passthrough();
 export type GenericIdl = z.infer<typeof GenericIdlSchema>;
 

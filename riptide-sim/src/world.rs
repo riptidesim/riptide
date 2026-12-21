@@ -24,6 +24,7 @@ use crate::{
         associated_token_address, spl_mint_data, spl_token_2022_mint_data, spl_token_account_data,
         token_2022_program_id, token_program_id,
     },
+    tx_error::{name_custom_error, ErrorNamer},
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -45,6 +46,11 @@ pub struct TxOutcome {
     /// which actors a run exercised.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// The name of the custom error that refused the transaction, when the
+    /// logs let it be named: the program's own error (from the IDL or Anchor's
+    /// log) or a token program's `TokenError::..` raised through a CPI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_name: Option<String>,
 }
 
 /// Names a program-under-test instruction from its data, by discriminator.
@@ -57,6 +63,7 @@ pub struct World {
     signers: BTreeMap<Pubkey, Keypair>,
     tx_log: Vec<TxOutcome>,
     instruction_namer: Option<InstructionNamer>,
+    error_namer: Option<ErrorNamer>,
     acting_as: Option<String>,
     services: Vec<Box<dyn Service>>,
     service_tick_count: u64,
@@ -110,6 +117,7 @@ impl World {
             signers,
             tx_log: Vec::new(),
             instruction_namer: None,
+            error_namer: None,
             acting_as: None,
             services: Vec::new(),
             service_tick_count: 0,
@@ -216,6 +224,12 @@ impl World {
     /// instructions it sent. The generated crate registers its IDL's namer.
     pub fn name_instructions_with(&mut self, namer: InstructionNamer) {
         self.instruction_namer = Some(namer);
+    }
+
+    /// Name, on every failed transaction outcome, the program error that
+    /// refused it. The generated crate registers its IDL's error namer.
+    pub fn name_errors_with(&mut self, namer: ErrorNamer) {
+        self.error_namer = Some(namer);
     }
 
     fn instruction_names(&self, ixs: &[Instruction]) -> Vec<String> {
@@ -411,6 +425,7 @@ impl World {
                 compute_units_consumed: meta.compute_units_consumed,
                 instructions,
                 actor,
+                error_name: None,
             },
             Err(failed) => TxOutcome {
                 label: label.map(str::to_owned),
@@ -418,6 +433,11 @@ impl World {
                 expected_error: false,
                 signature: failed.meta.signature.to_string(),
                 error: Some(format!("{:?}", failed.err)),
+                error_name: name_custom_error(
+                    &failed.meta.logs,
+                    &self.program_id,
+                    self.error_namer,
+                ),
                 logs: failed.meta.logs,
                 compute_units_consumed: failed.meta.compute_units_consumed,
                 instructions,

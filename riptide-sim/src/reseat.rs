@@ -322,6 +322,7 @@ mod tests {
                 compute_units_consumed: 0,
                 instructions: Vec::new(),
                 actor: None,
+                error_name: None,
             })
         }
     }

@@ -830,6 +830,32 @@ test("the generated crate names every instruction a transaction sends, by discri
   assert.match(main, /self\.world\.name_instructions_with\(types::instruction_name\);\n.*flows::init\(self\)/s);
 });
 
+test("the generated crate names the program's errors from the IDL, so a run says which rule refused a transaction", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-error-names-"));
+  const result = await generateQuiet(root, derivableAdapter);
+  const main = await readFile(path.join(result.dir, "src", "main.rs"), "utf8");
+  const types = renderTypes(
+    GenericIdlSchema.parse({
+      instructions: [],
+      errors: [
+        { code: 6000, name: "TargetNotMet", msg: "The amount to raise has not been met" },
+        { code: 6001, name: "TargetMet" }
+      ]
+    })
+  );
+
+  assert.match(
+    types,
+    /pub fn error_name\(code: u32\) -> Option<&'static str> \{\n {4}match code \{\n {8}6000 => Some\("TargetNotMet"\),\n {8}6001 => Some\("TargetMet"\),\n {8}_ => None,/
+  );
+  assert.match(main, /self\.world\.name_errors_with\(types::error_name\);/);
+});
+
+test("an IDL with no errors still gets an error_name that clippy accepts", () => {
+  const rust = renderTypes(GenericIdlSchema.parse({ instructions: [], accounts: [], types: [] }));
+  assert.match(rust, /pub fn error_name\(_code: u32\) -> Option<&'static str> \{\n {4}None\n\}/);
+});
+
 test("a no_op weight is accepted and reaches the persona: it sets how often the persona does nothing", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "riptide-no-op-weight-"));
   const fixture = path.join(root, "fixture");
