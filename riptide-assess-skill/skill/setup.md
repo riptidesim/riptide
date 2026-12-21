@@ -249,8 +249,9 @@ the program's units, declare a `[[semantics.invariants]]` entry with its ID as
 `name`; never delete or rename it.
 
 An invariant is judged once, after the iteration's flows, unless it says
-`check = "every_step"`: then it is also judged after each flow step and the
-services after it. Use that for a property that must hold throughout, such as
+`check = "every_step"`: then it is also judged right after each flow and again
+after each service that step runs, so a break one service makes and the next
+repairs is still seen, named by the service it followed. Use that for a property that must hold throughout, such as
 solvency, which a flow can break and a later one repair before the end. A
 breach is recorded with its step and the run goes on, so the iteration's
 `invariant_steps` shows the breach and any recovery; the iteration still

@@ -216,7 +216,13 @@ interface GuidedSimIteration {
   metrics?: Record<string, number>;
   invariant_fires?: string[];
   /** Each change in what the checks after every flow step found. */
-  invariant_steps?: Array<{ invariant: string; step: number; outcome: "held" | "breached" | "unavailable" }>;
+  invariant_steps?: Array<{
+    invariant: string;
+    step: number;
+    outcome: "held" | "breached" | "unavailable";
+    /** The service the check followed; absent when it followed the flow. */
+    service?: string;
+  }>;
   /** The invariants judged after flow steps; one with no `invariant_steps` entry held throughout. */
   step_checked_invariants?: string[];
   /** Persona actions skipped before sending, by instruction: an account they read was gone. */
@@ -601,16 +607,21 @@ export function skippedActions(runDoc: GuidedSimRunDocument): GuidedSimSkip[] {
  * often it could never be judged. A run that errored is no evidence either way.
  */
 export function stepChecks(runDoc: GuidedSimRunDocument): GuidedSimStepCheck[] {
-  const tallies = new Map<string, { runs: number; breached: number[]; recovered: number; unjudged: number }>();
+  type Tally = { runs: number; breached: number[]; afterService: Map<string, number>; recovered: number; unjudged: number };
+  const tallies = new Map<string, Tally>();
   for (const iteration of runDoc.iterations) {
     if (iterationStatus(iteration) === "error") continue;
     for (const invariant of iteration.step_checked_invariants ?? []) {
-      const tally = tallies.get(invariant) ?? { runs: 0, breached: [], recovered: 0, unjudged: 0 };
+      const fresh: Tally = { runs: 0, breached: [], afterService: new Map(), recovered: 0, unjudged: 0 };
+      const tally = tallies.get(invariant) ?? fresh;
       tally.runs += 1;
       const changes = (iteration.invariant_steps ?? []).filter((entry) => entry.invariant === invariant);
       const firstBreach = changes.find((entry) => entry.outcome === "breached");
       if (firstBreach) {
         tally.breached.push(firstBreach.step);
+        if (firstBreach.service) {
+          tally.afterService.set(firstBreach.service, (tally.afterService.get(firstBreach.service) ?? 0) + 1);
+        }
         if (changes[changes.length - 1]!.outcome === "held") tally.recovered += 1;
       }
       if (changes.length === 1 && changes[0]!.outcome === "unavailable" && changes[0]!.step === 0) tally.unjudged += 1;
@@ -628,6 +639,13 @@ export function stepChecks(runDoc: GuidedSimRunDocument): GuidedSimStepCheck[] {
         first_breach_step: steps.length
           ? { min: steps[0]!, median: median(steps)!, max: steps[steps.length - 1]! }
           : null,
+        ...(tally.afterService.size
+          ? {
+              first_breach_after_service: Object.fromEntries(
+                [...tally.afterService].sort(([a], [b]) => compareCodePoints(a, b))
+              )
+            }
+          : {}),
         recovered_runs: tally.recovered,
         unjudged_runs: tally.unjudged
       };

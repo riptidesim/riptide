@@ -182,6 +182,17 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
       );
     }
     lines.push("");
+    for (const check of model.scope.step_checks) {
+      const services = Object.entries(check.first_breach_after_service ?? {});
+      if (services.length === 0) continue;
+      const total = services.reduce((sum, [, runs]) => sum + runs, 0);
+      lines.push(
+        `\`${check.invariant}\` first broke right after a service rather than a flow in ${total} of its ${check.breached_runs} breaking run(s): ` +
+          services.map(([service, runs]) => `\`${service}\` (${runs})`).join(", ") +
+          ".",
+        ""
+      );
+    }
   }
   if (model.scope.stopped_after_breach) {
     const stopped = model.scope.stopped_after_breach;

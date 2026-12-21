@@ -646,7 +646,7 @@ test("sim cartography: invariant failures along an adversary axis are needs_fix,
 
 /**
  * The synthetic sweep with `solvency` checked after every flow step: the
- * 300-bps runs that fire break at step 2 and recover at step 4; the 500-bps
+ * 300-bps runs that fire break right after a service in step 2 and recover at step 4; the 500-bps
  * runs break at step 1 and stay broken; one 0-bps run never has the account it
  * reads; the rest hold throughout.
  */
@@ -658,7 +658,7 @@ function stepCheckedDoc(): GuidedSimRunDocument {
     iteration.step_checked_invariants = ["solvency"];
     if (fired && bps === 300) {
       iteration.invariant_steps = [
-        { invariant: "solvency", step: 2, outcome: "breached" },
+        { invariant: "solvency", step: 2, outcome: "breached", service: "OracleService" },
         { invariant: "solvency", step: 4, outcome: "held" }
       ];
     } else if (fired) {
@@ -679,6 +679,7 @@ test("sim cartography: the summary says, per step-checked invariant, where it fi
       runs: 11,
       breached_runs: 4,
       first_breach_step: { min: 1, median: 1, max: 2 },
+      first_breach_after_service: { OracleService: 1 },
       recovered_runs: 1,
       unjudged_runs: 1
     }
@@ -711,6 +712,10 @@ test("sim cartography: the Assessment shows what the checks after every flow ste
   }
   assert.match(markdown, /Invariants checked after every flow step as well as at the end\./);
   assert.match(markdown, /\| `solvency` \| 11 \| 4 \| 1–2 \(median 1\) \| 1 \| 1 \|/);
+  assert.match(
+    markdown,
+    /`solvency` first broke right after a service rather than a flow in 1 of its 4 breaking run\(s\): `OracleService` \(1\)\./
+  );
 });
 
 test("sim cartography: an every_step invariant never judged at any step blocks the Assessment", async () => {

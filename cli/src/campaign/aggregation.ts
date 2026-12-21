@@ -28,6 +28,11 @@ export interface GuidedSimStepCheck {
   breached_runs: number;
   /** The flow step it first broke at, over the runs it broke in; null when it never broke. */
   first_breach_step: { min: number; median: number; max: number } | null;
+  /**
+   * Runs whose first break came right after a service (by its name) rather
+   * than a flow; absent when every first break followed a flow.
+   */
+  first_breach_after_service?: Record<string, number>;
   /** Runs in which it broke and held again by the last step judged. */
   recovered_runs: number;
   /** Runs in which it could not be judged at any step (an account it reads never existed). */

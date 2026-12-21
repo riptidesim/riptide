@@ -1086,7 +1086,7 @@ function replaySignals(log: string): {
   parameters: Record<string, number>;
   metrics: Record<string, number>;
   invariant_fires: string[];
-  invariant_steps: Array<{ invariant: string; step: number; outcome: string }>;
+  invariant_steps: Array<{ invariant: string; step: number; outcome: string; service?: string }>;
 } {
   const named = (kind: string) =>
     Object.fromEntries(
@@ -1099,10 +1099,16 @@ function replaySignals(log: string): {
     parameters: named("parameter"),
     metrics: named("metric"),
     invariant_fires: [...log.matchAll(/^riptide sim invariant_fire (\S+)$/gm)].map((match) => match[1]!),
-    // Each change in what the checks after every flow step found.
-    invariant_steps: [...log.matchAll(/^riptide sim invariant_step (\S+) step=(\d+) (held|breached|unavailable)$/gm)].map(
-      (match) => ({ invariant: match[1]!, step: Number(match[2]), outcome: match[3]! })
-    )
+    // Each change in what the checks after every flow step found, and the
+    // service it followed when it was not the flow itself.
+    invariant_steps: [
+      ...log.matchAll(/^riptide sim invariant_step (\S+) step=(\d+) (held|breached|unavailable)(?: after=(\S+))?$/gm)
+    ].map((match) => ({
+      invariant: match[1]!,
+      step: Number(match[2]),
+      outcome: match[3]!,
+      ...(match[4] ? { service: match[4] } : {})
+    }))
   };
 }
 

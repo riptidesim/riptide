@@ -85,6 +85,8 @@ pub struct World {
     /// one entry each time an invariant's outcome differs from its last one
     /// (an invariant starts out holding). Empty when no step is checked.
     iteration_invariant_steps: Vec<InvariantStep>,
+    /// The service the step check now running follows; `None` right after a flow.
+    step_check_after: Option<&'static str>,
     /// Per-iteration invariants judged after at least one flow step, sorted:
     /// one here with no entry in `iteration_invariant_steps` held throughout.
     iteration_step_checked: Vec<String>,
@@ -107,12 +109,15 @@ pub enum StepOutcome {
     Unavailable,
 }
 
-/// A change in an invariant's outcome, at the flow step where it was seen.
+/// A change in an invariant's outcome, at the flow step where it was seen:
+/// right after the flow, or right after the named service that step ran.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InvariantStep {
     pub invariant: String,
     pub step: u64,
     pub outcome: StepOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 /// An account snapshot file the world loaded, from `[[sim.accounts]]` or a
@@ -180,6 +185,7 @@ impl World {
             iteration_metrics: BTreeMap::new(),
             iteration_invariant_fires: Vec::new(),
             iteration_invariant_steps: Vec::new(),
+            step_check_after: None,
             iteration_step_checked: Vec::new(),
             iteration_skips: BTreeMap::new(),
             loaded_programs: BTreeMap::new(),
@@ -251,8 +257,14 @@ impl World {
                 invariant: invariant.to_owned(),
                 step,
                 outcome,
+                service: self.step_check_after.map(str::to_owned),
             });
         }
+    }
+
+    /// Which service the next step check follows; `None` for the flow itself.
+    pub fn set_step_check_after(&mut self, service: Option<&'static str>) {
+        self.step_check_after = service;
     }
 
     pub fn iteration_invariant_steps(&self) -> &[InvariantStep] {
@@ -986,12 +998,24 @@ impl World {
     }
 
     pub fn tick_services(&mut self) {
-        let mut services = std::mem::take(&mut self.services);
-        for service in &mut services {
-            service.tick(self);
-            self.service_tick_count = self.service_tick_count.saturating_add(1);
+        for ordinal in 0..self.services.len() {
+            self.tick_service(ordinal);
         }
+    }
+
+    pub fn service_count(&self) -> usize {
+        self.services.len()
+    }
+
+    /// Run one service, by the order it was added in, and return its name.
+    pub fn tick_service(&mut self, ordinal: usize) -> &'static str {
+        let mut services = std::mem::take(&mut self.services);
+        let service = &mut services[ordinal];
+        service.tick(self);
+        let name = service.name();
+        self.service_tick_count = self.service_tick_count.saturating_add(1);
         self.services = services;
+        name
     }
 
     pub fn service_tick_count(&self) -> u64 {

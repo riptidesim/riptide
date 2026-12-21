@@ -410,9 +410,17 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 let name = flow.name.to_owned();
                 *flow_counts.entry(name).or_insert(0) += 1;
                 dispatched_flows = dispatched_flows.saturating_add(1);
+                // Judged right after the flow and again after each service, so
+                // a break one service makes and the next repairs is still seen.
                 let stepped = simulation.__riptide_dispatch_flow(idx).and_then(|()| {
-                    simulation.world().tick_services();
-                    simulation.__riptide_check_step(step_index)
+                    simulation.world().set_step_check_after(None);
+                    simulation.__riptide_check_step(step_index)?;
+                    for ordinal in 0..simulation.world().service_count() {
+                        let service = simulation.world().tick_service(ordinal);
+                        simulation.world().set_step_check_after(Some(service));
+                        simulation.__riptide_check_step(step_index)?;
+                    }
+                    Ok(())
                 });
                 if let Err(run_error) = stepped {
                     let failure_message = format!("{run_error:#}");
@@ -1313,8 +1321,13 @@ fn replay_signal_lines(world: &World) -> Vec<String> {
             crate::world::StepOutcome::Breached => "breached",
             crate::world::StepOutcome::Unavailable => "unavailable",
         };
+        let after = entry
+            .service
+            .as_deref()
+            .map(|service| format!(" after={service}"))
+            .unwrap_or_default();
         format!(
-            "riptide sim invariant_step {} step={} {outcome}",
+            "riptide sim invariant_step {} step={} {outcome}{after}",
             entry.invariant, entry.step
         )
     });
@@ -2419,6 +2432,82 @@ mod tests {
             serde_json::json!([
                 { "invariant": "level_floor", "step": 1, "outcome": "breached" },
                 { "invariant": "level_floor", "step": 2, "outcome": "held" }
+            ])
+        );
+    }
+
+    /// Services that empty and refill the level a step check reads, which
+    /// lives in the world's metrics so a service can change it.
+    struct Drain;
+    struct Refill;
+
+    impl crate::Service for Drain {
+        fn tick(&mut self, world: &mut World) {
+            world.record_metric("level", 0.0);
+        }
+    }
+
+    impl crate::Service for Refill {
+        fn tick(&mut self, world: &mut World) {
+            world.record_metric("level", 1.0);
+        }
+    }
+
+    #[test]
+    fn a_break_one_service_makes_and_the_next_repairs_is_recorded_after_that_service() {
+        #[derive(Default)]
+        struct ServiceStepSim {
+            world: World,
+        }
+
+        #[riptide_sim]
+        impl ServiceStepSim {
+            #[init]
+            fn init(&mut self) {
+                self.world.record_metric("level", 1.0);
+                self.world.add_service(Drain);
+                self.world.add_service(Refill);
+            }
+
+            #[flow]
+            fn hold(&mut self) {}
+
+            #[end]
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+
+            #[check]
+            fn check_step(&mut self, step: u64) -> Result<()> {
+                let level = self.world.iteration_metrics()["level"] as u128;
+                let mut descriptor = crate::kernel::semantics::SemanticsDescriptor::new();
+                descriptor.invariant(
+                    "level_floor",
+                    "level >= 1",
+                    crate::kernel::semantics::Severity::Error,
+                )?;
+                let ctx = crate::ContextBuilder::new().u128("level", level).build();
+                crate::check_semantics_step(&mut self.world, &descriptor, &[], ctx, step)
+            }
+        }
+
+        let runner = SimulationRunner::<ServiceStepSim>::new(RunnerConfig {
+            flows_per_iteration: 1,
+            ..RunnerConfig::default()
+        });
+        let run = runner.run_iteration(0, [7; 32], None);
+        assert_eq!(run.error, None);
+        let artifact = serde_json::to_value(&run.artifact).unwrap();
+        assert_eq!(artifact["service_ticks"], 2);
+        assert_eq!(
+            artifact["invariant_fires"],
+            serde_json::json!(["level_floor"])
+        );
+        assert_eq!(
+            artifact["invariant_steps"],
+            serde_json::json!([
+                { "invariant": "level_floor", "step": 0, "outcome": "breached", "service": "Drain" },
+                { "invariant": "level_floor", "step": 0, "outcome": "held", "service": "Refill" }
             ])
         );
     }
