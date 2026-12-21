@@ -145,12 +145,18 @@ export function runSnapshots(runDoc: { snapshots?: unknown }): RunFile[] | null 
     .map((file) => ({ path: file.path, sha256: file.sha256 }));
 }
 
-/** The first file a run loaded that no longer hashes as it did (absolute path), or null. */
+/**
+ * The first file a run loaded that no longer hashes as it did, as a path
+ * under `crateDir`, or null. A recorded relative path is opened from the
+ * crate's real directory without normalizing it, so `..` and symlinks resolve
+ * as they did from the runtime's working directory.
+ */
 export async function changedRunFile(crateDir: string, files: readonly RunFile[]): Promise<string | null> {
+  const realCrate = await realpath(crateDir).catch(() => crateDir);
   for (const file of files) {
-    const absolute = path.resolve(crateDir, file.path);
-    const bytes = await readFile(absolute).catch(() => null);
-    if (!bytes || sha256Hex(bytes) !== file.sha256) return absolute;
+    const opened = path.isAbsolute(file.path) ? file.path : `${realCrate}/${file.path}`;
+    const bytes = await readFile(opened).catch(() => null);
+    if (!bytes || sha256Hex(bytes) !== file.sha256) return path.resolve(crateDir, file.path);
   }
   return null;
 }

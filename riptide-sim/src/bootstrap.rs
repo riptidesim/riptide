@@ -39,6 +39,8 @@ pub struct ForkSnapshotReport {
     pub paired_programdata_address: Option<Pubkey>,
     /// sha256 of the snapshot file's bytes, as read from the cache or written after a fetch.
     pub file_sha256: String,
+    /// True when this load fetched the account rather than read a cache.
+    pub fetched: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -306,18 +308,14 @@ pub fn apply_bootstrap(
             world.record_snapshot(
                 &programdata_cache_path,
                 programdata_snapshot.file_sha256.clone(),
-                programdata_snapshot.fetched_slot.is_some(),
+                programdata_snapshot.fetched,
             );
             snapshot.paired_programdata_address = Some(programdata_address);
             report.accounts_forked += 1;
             report.forked_snapshots.push(programdata_snapshot);
         }
         world.set_account(address, account)?;
-        world.record_snapshot(
-            &cache_path,
-            snapshot.file_sha256.clone(),
-            snapshot.fetched_slot.is_some(),
-        );
+        world.record_snapshot(&cache_path, snapshot.file_sha256.clone(), snapshot.fetched);
         report.accounts_forked += 1;
         report.forked_snapshots.push(snapshot);
     }
@@ -451,7 +449,13 @@ pub fn load_or_fetch_account_with_report(
         let (account, file_sha256) = read_account_snapshot_hashed(cache_path, address)?;
         let report =
             fork_snapshot_report(address, &account, cluster, cache_path, None, file_sha256)?;
-        return Ok((account, report));
+        return Ok((
+            account,
+            ForkSnapshotReport {
+                fetched: false,
+                ..report
+            },
+        ));
     }
 
     let fetched = fetch_account_with_context(address, cluster)?;
@@ -470,6 +474,11 @@ pub fn load_or_fetch_account_with_report(
         fetched.slot,
         file_sha256,
     )?;
+    // Fetched even when the RPC reported no slot.
+    let report = ForkSnapshotReport {
+        fetched: true,
+        ..report
+    };
     Ok((fetched.account, report))
 }
 
@@ -665,6 +674,7 @@ fn fork_snapshot_report(
         loader_type: loader_type(account)?,
         paired_programdata_address: None,
         file_sha256,
+        fetched: fetched_slot.is_some(),
     })
 }
 

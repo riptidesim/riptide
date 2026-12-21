@@ -1110,43 +1110,36 @@ const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
 /// with `/` separators, so a run records it the same on every machine; the
 /// path as given when there is no common ancestor.
 fn relative_to_cwd(path: &Path) -> String {
+    // Lexical, never canonical: a symlinked `.so`, cache directory or crate
+    // is recorded as the path a rerun opens, not where it pointed this time.
+    // A relative path is kept as given, so it resolves from the crate's real
+    // directory exactly as the kernel resolved it from this working directory.
+    if path.is_relative() {
+        let given = path.to_string_lossy().replace('\\', "/");
+        return given.strip_prefix("./").map(str::to_owned).unwrap_or(given);
+    }
     let given = path.to_string_lossy().replace('\\', "/");
-    // Resolve the directory, not the file: a symlinked `.so` is recorded as
-    // the link a rerun would load, not the file it pointed to this time.
-    let (Ok(cwd), Some(name), Ok(dir)) = (
-        std::env::current_dir().and_then(|dir| dir.canonicalize()),
-        path.file_name(),
-        path.parent()
-            .map(|parent| {
-                if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                }
-            })
-            .unwrap_or(Path::new("."))
-            .canonicalize(),
-    ) else {
+    let Ok(cwd) = std::env::current_dir() else {
         return given;
     };
-    let target = dir.join(name);
     let base: Vec<_> = cwd.components().collect();
-    let parts: Vec<_> = target.components().collect();
+    let parts: Vec<_> = path.components().collect();
     let common = base
         .iter()
         .zip(&parts)
         .take_while(|(left, right)| left == right)
         .count();
-    if common == 0 {
-        return given;
-    }
     let mut segments: Vec<String> = vec!["..".to_owned(); base.len() - common];
     segments.extend(
         parts[common..]
             .iter()
             .map(|part| part.as_os_str().to_string_lossy().into_owned()),
     );
-    segments.join("/")
+    if segments.is_empty() {
+        ".".to_owned()
+    } else {
+        segments.join("/")
+    }
 }
 
 #[cfg(test)]
@@ -1263,8 +1256,22 @@ mod tests {
         let path = world.loaded_programs()[&program_id.to_string()]
             .path
             .clone();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(path.ends_with("/current.so"), "{path}");
+
+        // A symlinked directory is kept too: repointing it changes what a rerun loads.
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).expect("real dir");
+        std::fs::copy(so, real.join("pool.so")).expect("copy");
+        let linked = dir.join("deploy");
+        let _ = std::fs::remove_file(&linked);
+        std::os::unix::fs::symlink(&real, &linked).expect("dir symlink");
+        let other = Pubkey::new_unique();
+        world
+            .add_program_from_so(other, linked.join("pool.so"))
+            .expect("loads");
+        let path = world.loaded_programs()[&other.to_string()].path.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(path.ends_with("/deploy/pool.so"), "{path}");
     }
 
     #[test]

@@ -24,6 +24,7 @@ import {
   runSimSurface,
 } from "../src/commands/sim.js";
 import { proveRun } from "./proven-run.js";
+import { createHash } from "node:crypto";
 
 const execFileAsync = promisify(execFile);
 const cliEntrypoint = path.resolve(process.cwd(), "dist/src/index.js");
@@ -443,6 +444,33 @@ test("sim surface attributes a run only to the unchanged crate that produced it"
   assert.match(
     assertFailure(await surface(edited), "sim surface", "sim_surface_run_unverified", 2).error!.message,
     /changed after the run wrote it/
+  );
+
+  // A run from a runtime that did not record what it loaded, even with valid provenance.
+  const oldRuntime = await tempRepo("surface-old-runtime");
+  await writeGuidedSimWorkspace(oldRuntime);
+  const oldRun = JSON.parse(await readFile(path.join(runDir(oldRuntime), "guided-sim-run.json"), "utf8")) as Record<string, unknown>;
+  delete oldRun.snapshots;
+  await writeFile(path.join(runDir(oldRuntime), "guided-sim-run.json"), JSON.stringify(oldRun));
+  await proveRun(runDir(oldRuntime), path.join(oldRuntime, ".riptide", "sim"), { asWritten: true });
+  const oldRefusal = assertFailure(await surface(oldRuntime), "sim surface", "sim_surface_run_unverified", 2).error!;
+  assert.match(oldRefusal.message, /does not record the programs and account snapshots it loads/);
+  assert.match(oldRefusal.next, /update the crate's riptide-sim dependency/);
+
+  // A snapshot the run loaded, replaced afterwards.
+  const replaced = await tempRepo("surface-replaced-snapshot");
+  await writeGuidedSimWorkspace(replaced);
+  const crateDir = path.join(replaced, ".riptide", "sim");
+  await writeFile(path.join(crateDir, "pool.json"), '{"lamports":1}');
+  const withSnapshot = JSON.parse(await readFile(path.join(runDir(replaced), "guided-sim-run.json"), "utf8")) as Record<string, unknown>;
+  withSnapshot.snapshots = [{ path: "pool.json", sha256: createHash("sha256").update('{"lamports":1}').digest("hex") }];
+  await writeFile(path.join(runDir(replaced), "guided-sim-run.json"), JSON.stringify(withSnapshot));
+  await proveRun(runDir(replaced), crateDir);
+  assertSuccess(await surface(replaced), "sim surface");
+  await writeFile(path.join(crateDir, "pool.json"), '{"lamports":2}');
+  assert.match(
+    assertFailure(await surface(replaced), "sim surface", "sim_surface_run_stale", 2).error!.message,
+    /pool\.json changed after this run loaded it/
   );
 
   // Crate A's run handed to crate B.

@@ -13,10 +13,16 @@ import {
   type RunProvenance
 } from "../src/sim/provenance.js";
 
-export async function proveRun(runDir: string, crateDir: string): Promise<void> {
+export async function proveRun(runDir: string, crateDir: string, options: { asWritten?: boolean } = {}): Promise<void> {
+  // A current runtime records what it loaded; a stand-in run that loaded nothing records it as none.
+  const runFile = path.join(runDir, "guided-sim-run.json");
+  const run = JSON.parse(await readFile(runFile, "utf8")) as Record<string, unknown>;
+  if (!options.asWritten && (!("programs" in run) || !("snapshots" in run))) {
+    await writeFile(runFile, `${JSON.stringify({ programs: [], snapshots: [], ...run }, null, 2)}\n`, "utf8");
+  }
   const provenance: RunProvenance = {
     schema_version: RUN_PROVENANCE_SCHEMA,
-    run_sha256: sha256Hex(await readFile(path.join(runDir, "guided-sim-run.json"))),
+    run_sha256: sha256Hex(await readFile(runFile)),
     crate: posix(path.relative(runDir, crateDir)) || ".",
     package: await cratePackageName(crateDir),
     inputs_sha256: await crateInputsSha256(crateDir)

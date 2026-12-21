@@ -566,6 +566,13 @@ export async function runSimSurface(
     }
     const programs = runPrograms(runDoc);
     const snapshots = runSnapshots(runDoc);
+    if (programs === null || snapshots === null) {
+      throw new SimCommandError(
+        `${runFile} was written by a riptide-sim runtime that does not record the programs and account snapshots it loads, so nothing says the run still matches them`,
+        "sim_surface_run_unverified",
+        `update the crate's riptide-sim dependency to this CLI's version, then ${rerunSweep}`
+      );
+    }
     const changed = await changedRunFile(simDir, [...(programs ?? []), ...(snapshots ?? [])]);
     if (changed) {
       throw new SimCommandError(

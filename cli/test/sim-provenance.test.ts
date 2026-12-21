@@ -121,3 +121,15 @@ test("a run that loaded no .so is told apart from a runtime that did not record 
   assert.deepEqual(runPrograms({ programs: [] }), []);
   assert.equal(runPrograms({}), null);
 });
+
+test("a recorded path resolves from the crate's real directory, as the runtime opened it", async () => {
+  // The crate is reached through a symlink; the runtime ran in its real directory.
+  const { crate } = await crateWithRuntime();
+  const outside = path.join(path.dirname(crate), "elsewhere", "deeper");
+  await mkdir(outside, { recursive: true });
+  const linked = path.join(outside, "sim");
+  await symlink(crate, linked);
+  await put(path.join(path.dirname(crate), "accounts", "a.json"), '{"lamports":1}');
+  const recorded = { path: "../accounts/a.json", sha256: createHash("sha256").update('{"lamports":1}').digest("hex") };
+  assert.equal(await changedRunFile(linked, [recorded]), null);
+});
