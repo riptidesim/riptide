@@ -141,14 +141,7 @@ impl AgentRuntime {
         available_actions: &[RuntimeAction],
     ) -> Decision {
         let fired = self.evaluate_triggers(agent, observation);
-        let scores = score_actions(
-            &agent.policy,
-            available_actions,
-            agent,
-            observation,
-            &fired,
-            &mut self.rng,
-        );
+        let scores = score_actions(&agent.policy, available_actions, agent, observation, &fired);
         choose(&scores, fired, &mut self.rng)
     }
 }

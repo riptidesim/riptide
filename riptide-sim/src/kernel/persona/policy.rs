@@ -75,8 +75,9 @@ fn sizing_amount(policy: &Policy, agent: &Agent) -> f64 {
 
 fn response_matches_action(response: &str, action: &RuntimeAction) -> bool {
     let normalized = response.trim().to_ascii_lowercase();
+    // Exact names: `refund_offer` must not also boost `refund`.
     if let RuntimeAction::Custom(name) = action {
-        return normalized == *name || normalized.contains(name);
+        return normalized == *name;
     }
 
     match normalized.as_str() {
@@ -90,7 +91,7 @@ fn response_matches_action(response: &str, action: &RuntimeAction) -> bool {
             action == &RuntimeAction::Withdraw || action == &RuntimeAction::Repay
         }
         "rotate_capital" => action == &RuntimeAction::Withdraw || action == &RuntimeAction::Deposit,
-        _ => normalized.contains(action.as_str()),
+        _ => normalized == action.as_str(),
     }
 }
 
@@ -100,7 +101,6 @@ pub fn score_actions(
     agent: &Agent,
     observation: &AgentObservation,
     fired_triggers: &[FiredTrigger],
-    rng: &mut StdRng,
 ) -> Vec<ActionScore> {
     let amount = sizing_amount(policy, agent);
     let mut actions = available_actions.to_vec();
@@ -147,15 +147,11 @@ pub fn score_actions(
                 }
                 RuntimeAction::Liquidate if !observation.can_liquidate => score = 0.0,
                 RuntimeAction::Custom(_) => {}
-                RuntimeAction::NoOp => score = score.max(0.001),
                 _ => {}
             }
 
             if !score.is_finite() {
                 score = 0.0;
-            }
-            if score > 0.0 {
-                score += rng.random_range(0.0..0.01);
             }
 
             ActionScore {
@@ -310,7 +306,6 @@ mod tests {
             &agent,
             &observation,
             &[],
-            &mut rng,
         );
 
         let idle = (0..4_000)
@@ -332,22 +327,55 @@ mod tests {
         policy.action_weights.insert("deposit".into(), f64::NAN);
         let agent = Agent::new("agent", policy.clone(), 1_000.0);
         let observation = AgentObservation::new(1, 100.0, 0.3, 0.0, 0.0, 1_000.0);
-        let mut rng = rand::SeedableRng::seed_from_u64(7);
 
-        let scores = score_actions(
-            &policy,
-            LENDING_RUNTIME_ACTIONS,
-            &agent,
-            &observation,
-            &[],
-            &mut rng,
-        );
+        let scores = score_actions(&policy, LENDING_RUNTIME_ACTIONS, &agent, &observation, &[]);
         let deposit_score = scores
             .iter()
             .find(|score| score.action == RuntimeAction::Deposit)
             .unwrap();
 
         assert_eq!(deposit_score.score, 0.0);
+    }
+
+    #[test]
+    fn small_weights_keep_their_declared_proportions_and_never_idle_undeclared() {
+        let mut policy = sample_policy();
+        policy.action_weights =
+            BTreeMap::from([("refund".into(), 0.001), ("contribute".into(), 0.009)]);
+        let agent = Agent::new("agent", policy.clone(), 1_000.0);
+        let observation = AgentObservation::new(1, 1.0, 0.3, 0.0, 0.0, 1_000.0);
+        let actions = [
+            RuntimeAction::Custom("refund".into()),
+            RuntimeAction::Custom("contribute".into()),
+        ];
+        let mut rng = rand::SeedableRng::seed_from_u64(5);
+        let (mut refunds, mut idles) = (0, 0);
+        for _ in 0..10_000 {
+            let scores = score_actions(&policy, &actions, &agent, &observation, &[]);
+            match choose(&scores, Vec::new(), &mut rng).chosen {
+                RuntimeAction::Custom(name) if name == "refund" => refunds += 1,
+                RuntimeAction::NoOp => idles += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(idles, 0, "no_op was never declared");
+        assert!(
+            (800..1_200).contains(&refunds),
+            "refund drawn {refunds} of 10000, declared 10%"
+        );
+    }
+
+    #[test]
+    fn a_trigger_response_names_one_action_exactly() {
+        let refund = RuntimeAction::Custom("refund".into());
+        let refund_offer = RuntimeAction::Custom("refund_offer".into());
+        assert!(response_matches_action("refund_offer", &refund_offer));
+        assert!(!response_matches_action("refund_offer", &refund));
+        assert!(!response_matches_action(
+            "deposit_more",
+            &RuntimeAction::Deposit
+        ));
+        assert!(response_matches_action("deposit", &RuntimeAction::Deposit));
     }
 
     #[test]
@@ -363,7 +391,6 @@ mod tests {
             condition_label: "price_drop_percent".into(),
             score_boost: 0.9,
         }];
-        let mut rng = rand::SeedableRng::seed_from_u64(7);
 
         let scores = score_actions(
             &policy,
@@ -371,7 +398,6 @@ mod tests {
             &agent,
             &observation,
             &fired_triggers,
-            &mut rng,
         );
         let deposit_score = scores
             .iter()
@@ -415,7 +441,6 @@ mod tests {
                 &agent,
                 &observation,
                 &fired_triggers,
-                &mut rng,
             );
             let decision = choose(&scores, fired_triggers.clone(), &mut rng);
             assert_eq!(decision.chosen, RuntimeAction::Repay);
