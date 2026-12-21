@@ -418,7 +418,8 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     runDoc,
     positiveControl: input.positiveControl ?? null,
     lifecycle: input.lifecycle ?? null,
-    surfaceSha256: sha256Hex(riskSurfaceJson)
+    surfaceSha256: sha256Hex(riskSurfaceJson),
+    stepChecks: stepChecks(runDoc)
   });
 
   const campaignSummary = synthesizeCampaignSummary({

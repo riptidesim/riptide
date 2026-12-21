@@ -712,3 +712,40 @@ test("sim cartography: the Assessment shows what the checks after every flow ste
   assert.match(markdown, /Invariants checked after every flow step as well as at the end\./);
   assert.match(markdown, /\| `solvency` \| 11 \| 4 \| 1–2 \(median 1\) \| 1 \| 1 \|/);
 });
+
+test("sim cartography: an every_step invariant never judged at any step blocks the Assessment", async () => {
+  const doc = stepCheckedDoc();
+  // Its account never exists between flows: unavailable at step 0, every run.
+  for (const iteration of doc.iterations) {
+    iteration.invariant_steps = [{ invariant: "solvency", step: 0, outcome: "unavailable" }];
+  }
+  const artifacts = buildCartographyArtifacts({
+    runDoc: doc,
+    sweep: SWEEP,
+    cartography: CARTO,
+    positiveControl: { parameter: "rate_shock_bps", value: 0 },
+    lifecycle: { required_flows: ["open_swap", "settle_period", "liquidate_position"] }
+  });
+  const gate = artifacts.campaignSummary.execution_honesty!.gates.find((entry) => entry.id === "step_checks_judged");
+  assert.equal(gate?.status, "fail");
+  assert.match(gate!.detail, /`solvency` is checked after every flow step but could not be judged at any step of any run/);
+
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-step-gate-"));
+  try {
+    await emitCartographyRoot(artifacts, root);
+    let stdout = "";
+    const exitCode = await runAssess(root, { json: true }, { stdoutWrite: (chunk) => (stdout += chunk), stderrWrite: () => {}, color: false });
+    assert.notEqual(exitCode, 0);
+    const envelope = JSON.parse(stdout) as { error?: { code: string; message: string } };
+    assert.equal(envelope.error?.code, "assess_honesty_gates_blocked");
+    assert.match(envelope.error!.message, /step_checks_judged/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+
+  // Judged in some run: the gate passes. No step checks: no such gate at all.
+  const judged = buildCartographyArtifacts({ runDoc: stepCheckedDoc(), sweep: SWEEP, cartography: CARTO });
+  assert.equal(judged.campaignSummary.execution_honesty!.gates.find((entry) => entry.id === "step_checks_judged")?.status, "pass");
+  const plain = buildCartographyArtifacts({ runDoc: syntheticSweepDoc(), sweep: SWEEP, cartography: CARTO });
+  assert.equal(plain.campaignSummary.execution_honesty!.gates.some((entry) => entry.id === "step_checks_judged"), false);
+});

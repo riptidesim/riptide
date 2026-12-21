@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 
 import { parseToml } from "../toml.js";
 
+import type { GuidedSimStepCheck } from "../campaign/aggregation.js";
 import type { GuidedSimRunDocument } from "./cartography.js";
 
 /**
@@ -34,7 +35,7 @@ import type { GuidedSimRunDocument } from "./cartography.js";
 
 export const EXECUTION_HONESTY_SCHEMA = "execution-honesty.v1" as const;
 
-export type GateId = "positive_control" | "lifecycle_executed" | "determinism";
+export type GateId = "positive_control" | "lifecycle_executed" | "determinism" | "step_checks_judged";
 export type GateStatus = "pass" | "fail" | "warn";
 
 export interface GateResult {
@@ -236,6 +237,33 @@ export function evaluateLifecycle(
 }
 
 /**
+ * An invariant declared `check = "every_step"` must have been judged at some
+ * step: one that could not be judged at any step of any run (an account it
+ * reads never existed between flows) was never checked the way it says, and
+ * an Assessment would present the end check alone as more. Null when no
+ * invariant is checked after every flow step, so other sweeps keep their gates.
+ */
+export function evaluateStepChecks(stepChecks: GuidedSimStepCheck[]): GateResult | null {
+  if (stepChecks.length === 0) return null;
+  const never = stepChecks.filter((check) => check.runs > 0 && check.unjudged_runs === check.runs);
+  if (never.length > 0) {
+    return {
+      id: "step_checks_judged",
+      status: "fail",
+      detail:
+        `${never.map((check) => `\`${check.invariant}\``).join(", ")} ${never.length === 1 ? "is" : "are"} checked after every flow step ` +
+        "but could not be judged at any step of any run: an account it reads never existed between flows. Point its roles at " +
+        "accounts that exist then, set the role's `missing`, or make it end-only."
+    };
+  }
+  return {
+    id: "step_checks_judged",
+    status: "pass",
+    detail: `${stepChecks.length} invariant(s) checked after every flow step were judged at a step in some run.`
+  };
+}
+
+/**
  * R3.3 — determinism. The producer records the surface hash; the emit step
  * passes the freshly hashed on-disk bytes. A mismatch means the surface drifted
  * or was tampered with between `sim surface` and `assess`. The assess command
@@ -275,10 +303,13 @@ export function buildExecutionHonestyReport(input: {
   positiveControl: PositiveControlConfig | null;
   lifecycle: LifecycleConfig | null;
   surfaceSha256: string;
+  stepChecks?: GuidedSimStepCheck[];
 }): ExecutionHonestyReport {
+  const stepGate = evaluateStepChecks(input.stepChecks ?? []);
   const gates: GateResult[] = [
     evaluatePositiveControl(input.runDoc, input.positiveControl),
     evaluateLifecycle(input.runDoc, input.lifecycle),
+    ...(stepGate ? [stepGate] : []),
     {
       id: "determinism",
       status: "pass",

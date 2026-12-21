@@ -22,7 +22,10 @@ framing rules the gates cannot check, so following them is on you.
    never stubbed or reimplemented. A flat result is only robustness if the
    intended lifecycle actually ran on-chain. *Enforced: the `lifecycle_executed`
    gate blocks emit when declared `[sim.lifecycle] required_flows` never executed
-   successfully — "no-op, not robustness".*
+   successfully — "no-op, not robustness". The `step_checks_judged` gate blocks
+   emit when an invariant declared `check = "every_step"` could not be judged at
+   any step of any run: an account it reads never existed between flows, so it
+   was only ever checked at the end.*
 3. **Determinism.** Fixed seeds, fixed amounts, no wall clock, no network. The
    same command must reproduce the same bytes. *Enforced: the `determinism` gate
    re-hashes `risk-surface.json` at emit against the hash recorded at surface
