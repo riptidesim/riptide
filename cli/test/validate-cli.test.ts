@@ -687,13 +687,13 @@ test("an instruction the run tried but skipped every time, its account gone, mus
   const skipping = (skipped: Record<string, number>) =>
     sent.map((iteration) => ({ ...iteration, skipped }));
 
-  // `repay` was attempted 3 times per iteration and never sent; the Context leaves it out.
+  // `repay` was skipped 3 times per iteration and never succeeded; the Context leaves it out.
   const unlisted = await validWorkspace(undefined, { iterations: skipping({ repay: 3, borrow: 1 }) });
   const { message, next } = problemOf(
     await assertRejected(unlisted, "validate_coverage_understated"),
     "validate_coverage_understated"
   );
-  assert.match(message, /leaves `repay` out of coverage\.instructions, but the run tried it 12 times and skipped every attempt/);
+  assert.match(message, /leaves `repay` out of coverage\.instructions, but the run skipped 12 attempts at it because an account it reads was gone, and no transaction of it succeeded/);
   assert.match(next, /not_exercised with a Gap/);
 
   // `withdraw_collateral` is already a Gap, and `borrow` was skipped once but also sent: both pass.
@@ -710,7 +710,18 @@ test("an instruction the run tried but skipped every time, its account gone, mus
   assert.match(unnamedMessage, /leaves `repay` out of coverage\.instructions, but the run skipped 12 attempts at it/);
 
   const engine = await readFile(assessmentFile(await renderedWorkspace(undefined, { iterations: skipping({ repay: 3, borrow: 1 }) }), "assessment.md"), "utf8");
-  assert.match(engine, /\| Instruction \| Skipped \| Ever sent \|\n\| --- \| --- \| --- \|\n\| `repay` \| 12 \| \*\*never\*\* \|\n\| `borrow` \| 4 \| yes \|\n/);
+  assert.match(engine, /\| Instruction \| Skipped \| Refused \| Ever succeeded \|\n\| --- \| --- \| --- \| --- \|\n\| `repay` \| 12 \| 0 \| \*\*never\*\* \|\n\| `borrow` \| 4 \| 0 \| yes \|\n/);
+
+  // `repay` also reached the program once per iteration and was refused: counted, still never succeeded.
+  const refusedToo = skipping({ repay: 3 }).map((iteration) => ({
+    ...iteration,
+    tx_outcomes: [
+      ...(iteration as unknown as { tx_outcomes: object[] }).tx_outcomes,
+      { label: "repay", ok: false, instructions: ["repay"], error_name: "Overflow" }
+    ]
+  }));
+  const refusedReport = await readFile(assessmentFile(await renderedWorkspace(undefined, { iterations: refusedToo }), "assessment.md"), "utf8");
+  assert.match(refusedReport, /\| `repay` \| 12 \| 4 \| \*\*never\*\* \|\n/);
 });
 
 test("the Engine Output lists the transactions the program refused that the sim did not expect", async () => {

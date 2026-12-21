@@ -504,7 +504,7 @@ function checkCoverageKind(
   for (const skip of skips.filter((entry) => !ran.has(entry.instruction) && !listed.has(entry.instruction))) {
     problems.push({
       code: "validate_coverage_understated",
-      message: `${ASSESSMENT_CONTEXT_FILE} leaves \`${skip.instruction}\` out of coverage.${kind}, but the run tried it ${skip.count} time${skip.count === 1 ? "" : "s"} and skipped every attempt: an account it reads was gone each time, so it was never tested`,
+      message: `${ASSESSMENT_CONTEXT_FILE} leaves \`${skip.instruction}\` out of coverage.${kind}, but the run skipped ${skip.count} attempt${skip.count === 1 ? "" : "s"} at it because an account it reads was gone, and no transaction of it succeeded, so it was never tested`,
       next: `add \`${skip.instruction}\` to coverage.${kind}.not_exercised with a Gap saying why its account was gone (often init created the wrong address or a flow consumed it first), or fix that and rerun the sweep, ${rerun}`
     });
   }

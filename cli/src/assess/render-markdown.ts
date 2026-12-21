@@ -150,16 +150,20 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
     lines.push("");
   }
   if (model.scope.skips) {
-    const sent = new Set(model.scope.instructions_exercised ?? []);
+    const succeeded = new Set(model.scope.instructions_exercised ?? []);
+    const refused = (instruction: string) =>
+      (model.scope.refusals ?? [])
+        .filter((refusal) => refusal.instruction.split(" + ").includes(instruction))
+        .reduce((total, refusal) => total + refusal.count, 0);
     lines.push(
       "Persona actions skipped before sending, because an account they read was gone (an offer already taken, a position closed):",
       "",
-      "| Instruction | Skipped | Ever sent |",
-      "| --- | --- | --- |"
+      "| Instruction | Skipped | Refused | Ever succeeded |",
+      "| --- | --- | --- | --- |"
     );
     for (const skip of model.scope.skips) {
-      const ever = model.scope.instructions_exercised ? (sent.has(skip.instruction) ? "yes" : "**never**") : "—";
-      lines.push(`| \`${skip.instruction}\` | ${skip.count} | ${ever} |`);
+      const ever = model.scope.instructions_exercised ? (succeeded.has(skip.instruction) ? "yes" : "**never**") : "—";
+      lines.push(`| \`${skip.instruction}\` | ${skip.count} | ${refused(skip.instruction)} | ${ever} |`);
     }
     lines.push("");
   }
