@@ -9,6 +9,16 @@ export interface GuidedSimSkip {
   count: number;
 }
 
+/** A run that broke an invariant and then stopped with an error before its flows finished. */
+export interface GuidedSimStoppedRun {
+  iteration: number;
+  parameters: Record<string, number>;
+  /** The invariants it broke. */
+  invariants: string[];
+  /** The error it stopped with. */
+  error: string;
+}
+
 /** What the checks after every flow step found for one invariant, across a sweep's completed runs. */
 export interface GuidedSimStepCheck {
   invariant: string;
@@ -140,6 +150,12 @@ export interface CampaignSummaryJson {
    * what the checks after every flow step found. Absent when none was.
    */
   guided_sim_step_checks?: GuidedSimStepCheck[];
+  /**
+   * Additive, optional: runs that broke an invariant and then stopped with an
+   * error. They count as failures; their metrics are left out because the run
+   * did not finish. Absent when there were none.
+   */
+  guided_sim_stopped_after_breach?: GuidedSimStoppedRun[];
   /**
    * Additive, optional: the execution-honesty gate report for a guided-sim
    * sweep (positive control / lifecycle-executed / determinism). Set only by the

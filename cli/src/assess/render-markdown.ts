@@ -183,6 +183,24 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
     }
     lines.push("");
   }
+  if (model.scope.stopped_after_breach) {
+    const stopped = model.scope.stopped_after_breach;
+    lines.push(
+      `${stopped.length} run(s) broke an invariant and then stopped with an error. They count as failures; their metrics are left out because the run did not finish:`,
+      ""
+    );
+    const shown = stopped.slice(0, 10);
+    for (const run of shown) {
+      const at = Object.entries(run.parameters)
+        .map(([name, value]) => `\`${name}\` = ${value}`)
+        .join(", ");
+      lines.push(
+        `- Run ${run.iteration}${at ? ` at ${at}` : ""}: broke ${run.invariants.map((name) => `\`${name}\``).join(", ")}, then stopped: ${run.error}`
+      );
+    }
+    if (stopped.length > shown.length) lines.push(`- …and ${stopped.length - shown.length} more, listed in \`campaign-summary.json\``);
+    lines.push("");
+  }
   lines.push("### Out of scope", "");
   pushBullets(model.scope.out_of_scope, "No out-of-scope surfaces were declared.", lines);
   lines.push("### Claim boundary", "");

@@ -749,3 +749,60 @@ test("sim cartography: an every_step invariant never judged at any step blocks t
   const plain = buildCartographyArtifacts({ runDoc: syntheticSweepDoc(), sweep: SWEEP, cartography: CARTO });
   assert.equal(plain.campaignSummary.execution_honesty!.gates.some((entry) => entry.id === "step_checks_judged"), false);
 });
+
+test("sim cartography: a run that broke an invariant and then errored is a failure whose metrics are left out", async () => {
+  const doc = syntheticSweepDoc();
+  // The first 500-bps run broke solvency, then the program refused a later flow.
+  const stopped = doc.iterations.find((iteration) => iteration.parameters?.rate_shock_bps === 500)!;
+  stopped.status = "failed";
+  stopped.error = "flow liquidate_position failed: custom program error: 0x1771\nlogs follow";
+  stopped.metrics = { bad_debt: 999_999, liquidations: 99 };
+  const artifacts = buildCartographyArtifacts({
+    runDoc: doc,
+    sweep: SWEEP,
+    cartography: CARTO,
+    positiveControl: { parameter: "rate_shock_bps", value: 0 },
+    lifecycle: { required_flows: ["open_swap", "settle_period", "liquidate_position"] }
+  });
+  const summary = artifacts.campaignSummary;
+  assert.deepEqual(summary.guided_sim_stopped_after_breach, [
+    {
+      iteration: stopped.iteration,
+      parameters: { rate_shock_bps: 500 },
+      invariants: ["solvency"],
+      error: "flow liquidate_position failed: custom program error: 0x1771"
+    }
+  ]);
+  // Its partial metrics, and those of the run that errored outright, are in no figure.
+  assert.equal(summary.lending!.total_bad_debt.max, 5002);
+  assert.equal(summary.lending!.total_liquidations.max, 3);
+  assert.equal(summary.lending!.completed_runs_with_metrics, 10);
+  const surface = JSON.parse(artifacts.riskSurfaceJson) as {
+    warnings: string[];
+    cells: Array<{
+      coords: Array<{ bin_index: number }>;
+      run_count: number;
+      invariant_failure_rate: number;
+      metrics: Record<string, { count: number }>;
+    }>;
+  };
+  // 500 bps is the fourth bin.
+  const cell = surface.cells.find((entry) => entry.coords[0]!.bin_index === 3)!;
+  assert.equal(cell.run_count, 3);
+  assert.equal(cell.invariant_failure_rate, 1);
+  assert.equal(cell.metrics.bad_debt!.count, 2);
+  assert.ok(surface.warnings.some((warning) => /1 run\(s\) broke an invariant and then stopped with an error/.test(warning)));
+
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-stopped-"));
+  try {
+    await emitCartographyRoot(artifacts, root);
+    let stdout = "";
+    const exitCode = await runAssess(root, {}, { stdoutWrite: (chunk) => (stdout += chunk), stderrWrite: () => {}, color: false });
+    assert.equal(exitCode, 0, stdout);
+    const markdown = await readFile(path.join(root, "assessment.md"), "utf8");
+    assert.match(markdown, /1 run\(s\) broke an invariant and then stopped with an error\. They count as failures/);
+    assert.match(markdown, /- Run 9 at `rate_shock_bps` = 500: broke `solvency`, then stopped: flow liquidate_position failed: custom program error: 0x1771\n/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

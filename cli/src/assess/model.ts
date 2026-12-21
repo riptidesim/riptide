@@ -9,7 +9,8 @@ import type {
   CampaignSummaryJson,
   GuidedSimRefusal,
   GuidedSimSkip,
-  GuidedSimStepCheck
+  GuidedSimStepCheck,
+  GuidedSimStoppedRun
 } from "../campaign/aggregation.js";
 import type {
   RiskSurfaceAxis,
@@ -310,6 +311,8 @@ export interface AssessmentScope {
   skips?: GuidedSimSkip[];
   /** What the checks after every flow step found, per invariant declared `every_step`; absent when none. */
   step_checks?: GuidedSimStepCheck[];
+  /** Runs that broke an invariant and then stopped with an error; absent when none. */
+  stopped_after_breach?: GuidedSimStoppedRun[];
 }
 
 /** One coverage-matrix row. */
@@ -2570,6 +2573,9 @@ function resolveScope(
     ...(isGuidedSimDerived(summary) && summary.guided_sim_skips?.length ? { skips: summary.guided_sim_skips } : {}),
     ...(isGuidedSimDerived(summary) && summary.guided_sim_step_checks?.length
       ? { step_checks: summary.guided_sim_step_checks }
+      : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_stopped_after_breach?.length
+      ? { stopped_after_breach: summary.guided_sim_stopped_after_breach }
       : {})
   };
 }

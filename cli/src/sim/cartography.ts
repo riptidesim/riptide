@@ -16,7 +16,8 @@ import type {
   CampaignParameterSummary,
   GuidedSimRefusal,
   GuidedSimSkip,
-  GuidedSimStepCheck
+  GuidedSimStepCheck,
+  GuidedSimStoppedRun
 } from "../campaign/aggregation.js";
 import { AXIS_CONTROLS, type AxisControl, type JsonScalar, type ParameterDistribution, type RetentionLabel } from "../campaign/schema.js";
 import {
@@ -209,6 +210,8 @@ interface GuidedSimIteration {
   seed: string;
   status: string;
   panic?: boolean;
+  /** The error the iteration stopped with, when it did not finish. */
+  error?: string | null;
   parameters?: Record<string, number>;
   metrics?: Record<string, number>;
   invariant_fires?: string[];
@@ -255,10 +258,33 @@ interface GuidedSimRunDocument {
  */
 export function iterationStatus(iteration: GuidedSimIteration): RiskSurfaceRunInput["status"] {
   if ((iteration.invariant_fires ?? []).length > 0) return "fail";
-  if (iteration.panic === true || iteration.status === "panic" || iteration.status === "failed") {
-    return "error";
-  }
+  if (!iterationFinished(iteration)) return "error";
   return "pass";
+}
+
+/** Whether the iteration ran all its flows; one that stopped with an error or panic did not. */
+function iterationFinished(iteration: GuidedSimIteration): boolean {
+  return !(iteration.panic === true || iteration.status === "panic" || iteration.status === "failed");
+}
+
+/**
+ * The metrics of an iteration that ran all its flows. One that stopped early
+ * recorded only what it reached, so its values would read as an outcome.
+ */
+function finishedMetrics(iteration: GuidedSimIteration): Record<string, number> | null {
+  return iterationFinished(iteration) ? (iteration.metrics ?? {}) : null;
+}
+
+/** The runs that broke an invariant and then stopped with an error. */
+export function stoppedAfterBreach(runDoc: GuidedSimRunDocument): GuidedSimStoppedRun[] {
+  return runDoc.iterations
+    .filter((iteration) => iterationStatus(iteration) === "fail" && !iterationFinished(iteration))
+    .map((iteration) => ({
+      iteration: iteration.iteration,
+      parameters: iteration.parameters ?? {},
+      invariants: [...new Set(iteration.invariant_fires ?? [])].sort(compareCodePoints),
+      error: (iteration.error ?? (iteration.panic === true || iteration.status === "panic" ? "panic" : "failed")).split("\n")[0]!.slice(0, 200)
+    }));
 }
 
 /**
@@ -277,16 +303,19 @@ export function mapIterationsToRuns(
 ): RiskSurfaceRunInput[] {
   const names = Array.isArray(axisNames) ? axisNames : [axisNames];
   return doc.iterations.map((iteration, index) => {
-    const metrics = iteration.metrics ?? {};
+    const finished = finishedMetrics(iteration);
+    const metrics = finished ?? {};
     const sampledParameters: Record<string, JsonScalar> = {};
     for (const name of names) {
       const coordinate = iteration.parameters?.[name];
       if (coordinate !== undefined) sampledParameters[name] = coordinate;
     }
     const badDebt = numberOrNull(metrics["bad_debt"]);
+    const status = iterationStatus(iteration);
     return {
       runIndex: index,
-      status: iterationStatus(iteration),
+      status,
+      ...(status === "fail" && finished === null ? { stoppedAfterBreach: true } : {}),
       sampledParameters,
       badDebt,
       utilization: numberOrNull(metrics["utilization"]),
@@ -294,7 +323,7 @@ export function mapIterationsToRuns(
       availableLiquidity: numberOrNull(metrics["available_liquidity"]),
       // Generic-class surface metric; prefer an explicit risk_score, else fall
       // back to bad_debt so a non-lending sweep still shows a metric gradient.
-      riskScore: numberOrNull(metrics["risk_score"]) ?? badDebt ?? 0
+      riskScore: finished === null ? null : (numberOrNull(metrics["risk_score"]) ?? badDebt ?? 0)
     };
   });
 }
@@ -472,7 +501,7 @@ interface SynthesizeSummaryInput {
 function metricSeries(runDoc: GuidedSimRunDocument, key: string): number[] {
   const series: number[] = [];
   for (const iteration of runDoc.iterations) {
-    const value = iteration.metrics?.[key];
+    const value = finishedMetrics(iteration)?.[key];
     if (typeof value === "number" && Number.isFinite(value)) series.push(value);
   }
   return series;
@@ -762,6 +791,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     ...refusalsField(refusedTransactions(input.runDoc)),
     ...withNonEmpty("guided_sim_skips", skippedActions(input.runDoc)),
     ...withNonEmpty("guided_sim_step_checks", stepChecks(input.runDoc)),
+    ...withNonEmpty("guided_sim_stopped_after_breach", stoppedAfterBreach(input.runDoc)),
     ...(input.runDoc.flows_per_iteration !== undefined
       ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
       : {}),

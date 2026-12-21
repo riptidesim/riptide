@@ -449,8 +449,10 @@ export interface RiskSurfaceRunInput {
   tvl: number | null;
   /** Lending available-liquidity floor (`EnrichedRun.metrics.minAvailableLiquidity`). */
   availableLiquidity: number | null;
-  /** Deterministic risk score (`EnrichedRun.metrics.riskScore`); generic-class metric. */
-  riskScore: number;
+  /** Deterministic risk score (`EnrichedRun.metrics.riskScore`); generic-class metric; null when the run did not finish. */
+  riskScore: number | null;
+  /** A run that broke an invariant and then stopped with an error: a failure, with no metrics. */
+  stoppedAfterBreach?: boolean;
 }
 
 /** Optional overrides for the surface-config thresholds; each defaults to its constant. */
@@ -505,6 +507,12 @@ export function buildRiskSurfaceDocument(input: BuildRiskSurfaceInput): RiskSurf
   if (withheld > 0) {
     warnings.push(
       `${withheld} run(s) errored or were skipped and are left off the surface: a cell's run count and failure rate cover completed runs only`
+    );
+  }
+  const stopped = evidence.filter((run) => run.stoppedAfterBreach).length;
+  if (stopped > 0) {
+    warnings.push(
+      `${stopped} run(s) broke an invariant and then stopped with an error: they count as failures, but their metrics are left out because the run did not finish`
     );
   }
   let unplaceable = 0;
