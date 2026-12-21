@@ -303,7 +303,11 @@ Replace the Engine's `assessment.md` with the composed report, in this order:
    recorded by its end. A refusal you cannot explain is a Gap. One that
    blocks an action a user is entitled to needs an invariant that fires on it
    (the action's outcome recorded as a metric), so the rerun reports it as a
-   Breach.
+   Breach. When it lists persona actions skipped before sending, an
+   instruction marked **never** sent was never tested: an account it reads
+   was gone every time, often because init created the account at another
+   address or another flow consumed it first. Fix that and rerun, or list it
+   as not exercised with a Gap saying why.
 3. `## Gaps` — each Gap with its reason and unblock.
 4. `## Invariants` — every invariant by its ID, labelled Floor Invariant or
    agent-authored, with its Firing Check result and outcome.

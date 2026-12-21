@@ -14,7 +14,8 @@ import type {
   CampaignSummaryJson,
   CampaignRetentionManifest,
   CampaignParameterSummary,
-  GuidedSimRefusal
+  GuidedSimRefusal,
+  GuidedSimSkip
 } from "../campaign/aggregation.js";
 import { AXIS_CONTROLS, type AxisControl, type JsonScalar, type ParameterDistribution, type RetentionLabel } from "../campaign/schema.js";
 import {
@@ -187,6 +188,8 @@ interface GuidedSimIteration {
   parameters?: Record<string, number>;
   metrics?: Record<string, number>;
   invariant_fires?: string[];
+  /** Persona actions skipped before sending, by instruction: an account they read was gone. */
+  skipped?: Record<string, number>;
   tx_outcomes?: GuidedSimTxOutcome[];
 }
 
@@ -506,6 +509,23 @@ export function exercisedActors(runDoc: GuidedSimRunDocument): string[] | undefi
  * first. A persona refused by the program may be the program working as
  * designed or a defect; the Assessment shows them so a reader can tell.
  */
+/**
+ * The persona actions the runtime skipped before sending, because an account
+ * they read was gone (an offer already taken, a position closed), counted by
+ * instruction, most frequent first.
+ */
+export function skippedActions(runDoc: GuidedSimRunDocument): GuidedSimSkip[] {
+  const counts = new Map<string, number>();
+  for (const iteration of runDoc.iterations) {
+    for (const [instruction, count] of Object.entries(iteration.skipped ?? {})) {
+      counts.set(instruction, (counts.get(instruction) ?? 0) + count);
+    }
+  }
+  return [...counts]
+    .map(([instruction, count]) => ({ instruction, count }))
+    .sort((a, b) => b.count - a.count || a.instruction.localeCompare(b.instruction));
+}
+
 export function refusedTransactions(runDoc: GuidedSimRunDocument): GuidedSimRefusal[] {
   const groups = new Map<string, { refusal: GuidedSimRefusal; actors: Set<string> }>();
   for (const iteration of runDoc.iterations) {
@@ -659,6 +679,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     ...withDefined("guided_sim_instructions", exercisedInstructions(input.runDoc)),
     ...withDefined("guided_sim_actors", exercisedActors(input.runDoc)),
     ...refusalsField(refusedTransactions(input.runDoc)),
+    ...withNonEmpty("guided_sim_skips", skippedActions(input.runDoc)),
     ...(input.runDoc.flows_per_iteration !== undefined
       ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
       : {}),
@@ -726,6 +747,10 @@ export type { GuidedSimRunDocument };
 /** `{ [key]: value }`, or nothing when `value` is undefined: canonical JSON holds no undefined. */
 function withDefined<T>(key: string, value: T | undefined): Record<string, T> {
   return value === undefined ? {} : { [key]: value };
+}
+
+function withNonEmpty<K extends string, T>(key: K, list: T[]): Partial<Record<K, T[]>> {
+  return list.length > 0 ? ({ [key]: list } as Partial<Record<K, T[]>>) : {};
 }
 
 function refusalsField(refusals: GuidedSimRefusal[]): { guided_sim_refusals?: GuidedSimRefusal[] } {

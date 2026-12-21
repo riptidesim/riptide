@@ -7,7 +7,8 @@ import type {
   CampaignRetentionManifest,
   CampaignRetentionRiskSignals,
   CampaignSummaryJson,
-  GuidedSimRefusal
+  GuidedSimRefusal,
+  GuidedSimSkip
 } from "../campaign/aggregation.js";
 import type {
   RiskSurfaceAxis,
@@ -297,6 +298,8 @@ export interface AssessmentScope {
   actors_exercised?: string[];
   /** Transactions the program refused that the sim did not declare as expected; absent when none. */
   refusals?: GuidedSimRefusal[];
+  /** Persona actions skipped before sending because an account they read was gone; absent when none. */
+  skips?: GuidedSimSkip[];
 }
 
 /** One coverage-matrix row. */
@@ -2520,7 +2523,8 @@ function resolveScope(
       : {}),
     ...(isGuidedSimDerived(summary) && summary.guided_sim_refusals?.length
       ? { refusals: summary.guided_sim_refusals }
-      : {})
+      : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_skips?.length ? { skips: summary.guided_sim_skips } : {})
   };
 }
 

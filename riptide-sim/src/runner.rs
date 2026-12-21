@@ -495,6 +495,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let parameters = world.iteration_parameters().clone();
         let metrics = world.iteration_metrics().clone();
         let invariant_fires = world.iteration_invariant_fires().to_vec();
+        let skipped = world.iteration_skips().clone();
         let tx_log = world.tx_log().to_vec();
         let names_instructions = world.names_instructions();
         let status = if panic {
@@ -527,6 +528,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 parameters,
                 metrics,
                 invariant_fires,
+                skipped,
             },
         }
     }
@@ -903,6 +905,10 @@ struct GuidedSimIterationArtifact {
     /// iteration as a surface `fail`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     invariant_fires: Vec<String>,
+    /// Persona actions skipped before sending, by instruction: an account
+    /// they read was gone. An instruction only ever skipped was never tested.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skipped: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

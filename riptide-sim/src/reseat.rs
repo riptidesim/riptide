@@ -240,10 +240,13 @@ pub fn step_personas(
             world.act_as(ambient);
             match executed {
                 Ok(_) => agent.total_actions += 1,
-                Err(err) if err.downcast_ref::<AccountGone>().is_some() => {
-                    world.count_metric(PERSONA_ACTIONS_SKIPPED);
-                }
-                Err(err) => return Err(err),
+                Err(err) => match err.downcast_ref::<AccountGone>() {
+                    Some(gone) => {
+                        world.count_metric(PERSONA_ACTIONS_SKIPPED);
+                        world.record_skip(&gone.instruction);
+                    }
+                    None => return Err(err),
+                },
             }
         }
         decisions[idx] = Some(decision);
@@ -567,6 +570,11 @@ mod tests {
         assert_eq!(
             world.iteration_metrics().get(PERSONA_ACTIONS_SKIPPED),
             Some(&1.0)
+        );
+        assert_eq!(
+            world.iteration_skips().get("take_offer"),
+            Some(&1),
+            "the skip names the instruction it would have sent"
         );
 
         let (result, _, _) = step(false);

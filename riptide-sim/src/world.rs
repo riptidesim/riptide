@@ -81,6 +81,9 @@ pub struct World {
     /// Per-iteration error-severity invariant fires a flow records. A
     /// non-empty list marks the iteration as a surface `fail`. Empty by default.
     iteration_invariant_fires: Vec<String>,
+    /// Per-iteration persona actions skipped before sending, by the
+    /// instruction they would have sent: an account they read was gone.
+    iteration_skips: BTreeMap<String, u64>,
 }
 
 pub struct WorldTransactionBuilder<'world> {
@@ -127,6 +130,7 @@ impl World {
             iteration_parameters: BTreeMap::new(),
             iteration_metrics: BTreeMap::new(),
             iteration_invariant_fires: Vec::new(),
+            iteration_skips: BTreeMap::new(),
         }
     }
 
@@ -175,6 +179,18 @@ impl World {
 
     pub fn iteration_metrics(&self) -> &BTreeMap<String, f64> {
         &self.iteration_metrics
+    }
+
+    /// Count a persona action skipped before sending `instruction`.
+    pub fn record_skip(&mut self, instruction: &str) {
+        *self
+            .iteration_skips
+            .entry(instruction.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    pub fn iteration_skips(&self) -> &BTreeMap<String, u64> {
+        &self.iteration_skips
     }
 
     pub fn iteration_invariant_fires(&self) -> &[String] {

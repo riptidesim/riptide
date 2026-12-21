@@ -678,6 +678,33 @@ test("validate --json: Coverage claims only the actors a successful transaction 
   );
 });
 
+test("an instruction the run tried but skipped every time, its account gone, must be a Gap", async () => {
+  const sent = iterationsSending([
+    { instruction: "deposit_collateral", ok: true },
+    { instruction: "liquidate", ok: true },
+    { instruction: "borrow", ok: true }
+  ]);
+  const skipping = (skipped: Record<string, number>) =>
+    sent.map((iteration) => ({ ...iteration, skipped }));
+
+  // `repay` was attempted 3 times per iteration and never sent; the Context leaves it out.
+  const unlisted = await validWorkspace(undefined, { iterations: skipping({ repay: 3, borrow: 1 }) });
+  const { message, next } = problemOf(
+    await assertRejected(unlisted, "validate_coverage_understated"),
+    "validate_coverage_understated"
+  );
+  assert.match(message, /leaves `repay` out of coverage\.instructions, but the run tried it 12 times and skipped every attempt/);
+  assert.match(next, /not_exercised with a Gap/);
+
+  // `withdraw_collateral` is already a Gap, and `borrow` was skipped once but also sent: both pass.
+  const listed = await validWorkspace(undefined, { iterations: skipping({ withdraw_collateral: 2, borrow: 1 }) });
+  const passed = await validate(listed);
+  assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
+
+  const engine = await readFile(assessmentFile(await renderedWorkspace(undefined, { iterations: skipping({ repay: 3, borrow: 1 }) }), "assessment.md"), "utf8");
+  assert.match(engine, /\| Instruction \| Skipped \| Ever sent \|\n\| --- \| --- \| --- \|\n\| `repay` \| 12 \| \*\*never\*\* \|\n\| `borrow` \| 4 \| yes \|\n/);
+});
+
 test("the Engine Output lists the transactions the program refused that the sim did not expect", async () => {
   const refused = iterationsSending([]).map((iteration) => ({
     ...iteration,

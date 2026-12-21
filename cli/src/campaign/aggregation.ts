@@ -4,6 +4,11 @@ import type { JsonValue } from "../state-pack/json.js";
 import type { JsonScalar, RetentionLabel } from "./schema.js";
 
 /** Transactions of one instruction the program refused with one error. */
+export interface GuidedSimSkip {
+  instruction: string;
+  count: number;
+}
+
 export interface GuidedSimRefusal {
   /** The instruction refused, by IDL name (its label when the runtime named none). */
   instruction: string;
@@ -88,6 +93,12 @@ export interface CampaignSummaryJson {
    * there were none.
    */
   guided_sim_refusals?: GuidedSimRefusal[];
+  /**
+   * Additive, optional: persona actions skipped before sending because an
+   * account they read was gone, counted by the instruction they would have
+   * sent, most frequent first. Absent when none were skipped.
+   */
+  guided_sim_skips?: GuidedSimSkip[];
   /**
    * Additive, optional: the execution-honesty gate report for a guided-sim
    * sweep (positive control / lifecycle-executed / determinism). Set only by the

@@ -14,6 +14,7 @@ import { renderAssessmentMarkdown } from "./render-markdown.js";
 import { FAMILIES, FLOOR_INVARIANTS, isFloorInvariant, type Family } from "../sim/floor-invariants.js";
 import { canonicalJson, type JsonValue } from "../state-pack/json.js";
 import type { CommandError } from "../contract/index.js";
+import type { GuidedSimSkip } from "../campaign/aggregation.js";
 import { cliPackageVersion } from "../version.js";
 
 export const ASSESSMENT_CONTEXT_SCHEMA_VERSION = "assessment-context.v1" as const;
@@ -446,7 +447,8 @@ function checkCoverageEvidence(
     context.coverage.instructions,
     { ran: "a successful transaction of the run sent it", seen: "sent", fix: "make a flow send it successfully" },
     rerun,
-    problems
+    problems,
+    model.scope.skips ?? []
   );
   checkCoverageKind(
     "actors",
@@ -468,7 +470,8 @@ function checkCoverageKind(
   claimed: { exercised: string[]; not_exercised: string[] },
   words: { ran: string; seen: string; fix: string },
   rerun: string,
-  problems: CommandError[]
+  problems: CommandError[],
+  skips: GuidedSimSkip[] = []
 ): void {
   if (evidence === undefined) return;
   const ran = new Set(evidence);
@@ -487,6 +490,13 @@ function checkCoverageKind(
     });
   }
   const listed = new Set([...claimed.exercised, ...claimed.not_exercised]);
+  for (const skip of skips.filter((entry) => !ran.has(entry.instruction) && !listed.has(entry.instruction))) {
+    problems.push({
+      code: "validate_coverage_understated",
+      message: `${ASSESSMENT_CONTEXT_FILE} leaves \`${skip.instruction}\` out of coverage.${kind}, but the run tried it ${skip.count} time${skip.count === 1 ? "" : "s"} and skipped every attempt: an account it reads was gone each time, so it was never tested`,
+      next: `add \`${skip.instruction}\` to coverage.${kind}.not_exercised with a Gap saying why its account was gone (often init created the wrong address or a flow consumed it first), or fix that and rerun the sweep, ${rerun}`
+    });
+  }
   for (const name of evidence.filter((entry) => !listed.has(entry))) {
     problems.push({
       code: "validate_coverage_understated",
