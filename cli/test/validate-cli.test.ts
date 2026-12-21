@@ -655,6 +655,19 @@ test("validate --json: Coverage claims only the actors a successful transaction 
   });
   const passed = await validate(honest);
   assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
+
+  // An actor the run sent as but the Context leaves out of both lists.
+  const unlisted = await validWorkspace(undefined, {
+    iterations: sentAs([
+      { actor: "borrower", ok: true },
+      { actor: "keeper", ok: true },
+      { actor: "liquidator", ok: true }
+    ])
+  });
+  assert.match(
+    problemOf(await assertRejected(unlisted, "validate_coverage_understated"), "validate_coverage_understated").message,
+    /leaves `liquidator` out of coverage\.actors, but a successful transaction of the run was sent as it/
+  );
 });
 
 test("the Engine Output lists the transactions the program refused that the sim did not expect", async () => {

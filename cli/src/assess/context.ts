@@ -486,6 +486,14 @@ function checkCoverageKind(
       next: `move \`${name}\` to coverage.${kind}.exercised and drop its Gap, ${rerun}`
     });
   }
+  const listed = new Set([...claimed.exercised, ...claimed.not_exercised]);
+  for (const name of evidence.filter((entry) => !listed.has(entry))) {
+    problems.push({
+      code: "validate_coverage_understated",
+      message: `${ASSESSMENT_CONTEXT_FILE} leaves \`${name}\` out of coverage.${kind}, but ${words.ran}`,
+      next: `add \`${name}\` to coverage.${kind}.exercised, ${rerun}`
+    });
+  }
 }
 
 /**
