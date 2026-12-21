@@ -254,8 +254,11 @@ services after it. Use that for a property that must hold throughout, such as
 solvency, which a flow can break and a later one repair before the end. A
 breach is recorded with its step and the run goes on, so the iteration's
 `invariant_steps` shows the breach and any recovery; the iteration still
-fails. An account that does not exist yet at a step makes the invariants
-reading it `unavailable` there, not zero. `[semantics] floors = "every_step"`
+fails. At a step, a token account (`decoder = "spl_token_account"`) that does
+not exist holds zero, as a closed vault does; any other account that does not
+exist makes the invariants reading it `unavailable` there. Set a role's
+`missing = "zero"` or `"unavailable"` to say otherwise; it then applies to the
+end check too, which otherwise reads a missing account as zero. `[semantics] floors = "every_step"`
 does the same for the family's Floor Invariants; an invariant's own `check`
 wins.
 

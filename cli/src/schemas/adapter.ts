@@ -387,6 +387,12 @@ export type SemanticFieldType = z.infer<typeof SemanticFieldTypeSchema>;
 export const SemanticRoleSchema = z.object({
   source: z.string().min(1),
   fields: z.record(z.string(), SemanticFieldTypeSchema),
+  /**
+   * What the role's fields are while its account does not exist: `zero` (a
+   * closed token account holds nothing) or `unavailable` (a position that is
+   * not open has no health factor; invariants reading it are not judged).
+   */
+  missing: z.enum(["zero", "unavailable"]).optional(),
 }).strict();
 export type SemanticRole = z.infer<typeof SemanticRoleSchema>;
 

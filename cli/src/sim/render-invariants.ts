@@ -30,6 +30,10 @@ interface ResolvedField {
   contextKey: string;
   account: string;
   isAgent: boolean;
+  /** The role's declared `missing`, if any. */
+  declaredMissing?: "zero" | "unavailable";
+  /** What a step check takes the field to be while its account does not exist. */
+  stepMissing: "zero" | "unavailable";
   /** Where the field sits and how to read it; undefined when it is not read. */
   layout?: { offset: number; width: number; signed: boolean };
   /** Why the field is not read, when it is not. */
@@ -102,7 +106,7 @@ ${NO_STEP_CHECK}`
 
   const fields = resolveRoleFields(semantics, adapter, idl);
   const fieldMap = new Map(fields.map((field) => [field.contextKey, field]));
-  const roleReads = fields.map((field) => renderFieldRead(field)).join("\n");
+  const roleReads = fields.map((field) => renderFieldRead(field, field.declaredMissing ?? "zero")).join("\n");
   const derivedReads = Object.entries(semantics.derived)
     .map(([name, expr]) => {
       const problems = readProblems(expr, semantics.derived, fieldMap);
@@ -119,7 +123,7 @@ ${NO_STEP_CHECK}`
   const stepKeys = new Set(stepInvariants.flatMap((inv) => readFields(inv.expr, semantics.derived)));
   const stepReads = fields
     .filter((field) => stepKeys.has(field.contextKey) && field.layout)
-    .map((field) => renderFieldRead(field, "unavailable"))
+    .map((field) => renderFieldRead(field, field.stepMissing))
     .join("\n");
   const stepInvariantDecls = stepInvariants
     .map(
@@ -399,8 +403,17 @@ function resolveRoleFields(
     const account = role.source.replace(/^account\./, "");
     const definition = adapter.accounts[account];
     const isAgent = definition?.kind === "agent";
+    // A token account that does not exist holds no tokens; any other account
+    // that does not exist has no value to judge.
+    const stepMissing = role.missing ?? (definition?.decoder === "spl_token_account" ? "zero" : "unavailable");
     for (const fieldName of Object.keys(role.fields)) {
-      const field = { contextKey: `${roleName}.${fieldName}`, account, isAgent };
+      const field = {
+        contextKey: `${roleName}.${fieldName}`,
+        account,
+        isAgent,
+        ...(role.missing ? { declaredMissing: role.missing } : {}),
+        stepMissing
+      };
       const name = `${account}.${fieldName}`;
       const placed = resolveFieldLayout(definition, fieldName, account, layouts);
       const preset = typeof definition?.decoder === "string" ? PRESET_FIELDS[definition.decoder] : undefined;
@@ -502,7 +515,7 @@ pub fn check_step(_sim: &mut Simulation, _step: u64) -> riptide_sim::anyhow::Res
 }
 `;
 
-function renderFieldRead(field: ResolvedField, missing: "zero" | "unavailable" = "zero"): string {
+function renderFieldRead(field: ResolvedField, missing: "zero" | "unavailable"): string {
   const layout = field.layout;
   if (!layout) {
     return `    // ${field.contextKey} is not read: ${field.problem}`;

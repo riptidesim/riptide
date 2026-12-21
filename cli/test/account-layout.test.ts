@@ -199,3 +199,43 @@ test("floors = every_step moves Floor Invariants, but an invariant's own check w
   moved.semantics!.invariants.push({ name: "constant_product_positive", expr: "fee_bps >= 0", severity: "warn" });
   assert.match(stepCheck(renderSemantics(moved, ANCHOR_1)), /"constant_product_positive", "fee_bps >= 0"/);
 });
+
+function vaultAdapter(missing?: "zero" | "unavailable"): Adapter {
+  return {
+    accounts: { vault: { kind: "shared", decoder: "spl_token_account" }, amm: { kind: "shared" } },
+    semantics: {
+      class: "amm.v1",
+      roles: {
+        vault: { source: "account.vault", fields: { amount: "u64" }, ...(missing ? { missing } : {}) },
+        pool: { source: "account.amm", fields: { fee: "u16" } }
+      },
+      derived: {},
+      invariants: [
+        { name: "vault_empty", expr: "vault.amount == 0", severity: "warn", check: "every_step" },
+        { name: "fee_bounded", expr: "pool.fee <= 1000", severity: "error", check: "every_step" }
+      ]
+    }
+  } as unknown as Adapter;
+}
+
+function readOf(check: string, key: string): string {
+  const at = check.indexOf(`ctx.insert(${JSON.stringify(key)}`);
+  return check.slice(check.lastIndexOf("let addr", at), at);
+}
+
+test("at a step, a token account that does not exist holds zero, and any other account is unavailable", () => {
+  const step = stepCheck(renderSemantics(vaultAdapter(), ANCHOR_1));
+  assert.match(readOf(step, "vault.amount"), /None => 0,/);
+  assert.match(readOf(step, "pool.fee"), /if sim\.world\.get_account\(&addr\)\.is_some\(\) \{/);
+});
+
+test("a role's declared missing applies at steps and at the end", () => {
+  const rendered = renderSemantics(vaultAdapter("unavailable"), ANCHOR_1);
+  const end = rendered.slice(rendered.indexOf("pub fn check("), rendered.indexOf("pub fn check_step("));
+  assert.match(readOf(stepCheck(rendered), "vault.amount"), /is_some\(\) \{/);
+  assert.match(readOf(end, "vault.amount"), /is_some\(\) \{/);
+  // Undeclared, the end check reads a missing account as zero, as before.
+  const plain = renderSemantics(vaultAdapter(), ANCHOR_1);
+  const plainEnd = plain.slice(plain.indexOf("pub fn check("), plain.indexOf("pub fn check_step("));
+  assert.match(readOf(plainEnd, "pool.fee"), /None => 0,/);
+});
