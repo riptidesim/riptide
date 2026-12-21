@@ -668,6 +668,14 @@ test("validate --json: Coverage claims only the actors a successful transaction 
     problemOf(await assertRejected(unlisted, "validate_coverage_understated"), "validate_coverage_understated").message,
     /leaves `liquidator` out of coverage\.actors, but a successful transaction of the run was sent as it/
   );
+
+  // A run that records actors but sent as no one evidences that nobody acted:
+  // the claim that borrower acted is checked, not skipped.
+  const sentNothing = await validWorkspace(undefined, { evidence: { actors: true }, iterations: sentAs([]) });
+  assert.match(
+    problemOf(await assertRejected(sentNothing, "validate_coverage_unevidenced"), "validate_coverage_unevidenced").message,
+    /lists `borrower` as exercised, but no successful transaction of the run was sent as it/
+  );
 });
 
 test("the Engine Output lists the transactions the program refused that the sim did not expect", async () => {

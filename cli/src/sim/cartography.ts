@@ -196,6 +196,12 @@ interface GuidedSimRunDocument {
   retained_failing_seed: string | null;
   /** Absent in run documents written before the runner recorded it. */
   flows_per_iteration?: number;
+  /**
+   * What the runtime could record: when `instructions` / `actors` is true, a
+   * run that sent nothing exercised nothing, rather than leaving the claims
+   * unchecked. Absent in run documents written before the runner recorded it.
+   */
+  evidence?: { instructions?: boolean; actors?: boolean };
   iterations: GuidedSimIteration[];
 }
 
@@ -457,12 +463,13 @@ export function exercisedFlows(runDoc: GuidedSimRunDocument): string[] {
 
 /**
  * The program instructions the run exercised: those a successful transaction
- * sent, named by the runtime from their discriminators. `undefined` when no
- * outcome names any instruction (a run from before the runtime recorded them),
- * so coverage claims go unchecked rather than judged against no evidence.
+ * sent, named by the runtime from their discriminators. `undefined` when the
+ * run could not name instructions (no namer registered, or a run from before
+ * the runtime recorded them), so coverage claims go unchecked rather than
+ * judged against no evidence.
  */
 export function exercisedInstructions(runDoc: GuidedSimRunDocument): string[] | undefined {
-  let named = false;
+  let named = runDoc.evidence?.instructions === true;
   const exercised = new Set<string>();
   for (const iteration of runDoc.iterations) {
     for (const tx of iteration.tx_outcomes ?? []) {
@@ -477,11 +484,11 @@ export function exercisedInstructions(runDoc: GuidedSimRunDocument): string[] | 
 
 /**
  * The actors the run exercised: those a successful transaction was sent as.
- * `undefined` when no outcome records an actor (a run from before the runtime
- * recorded them), so actor claims go unchecked.
+ * `undefined` when the run could not record actors (a run from before the
+ * runtime recorded them), so actor claims go unchecked.
  */
 export function exercisedActors(runDoc: GuidedSimRunDocument): string[] | undefined {
-  let named = false;
+  let named = runDoc.evidence?.actors === true;
   const exercised = new Set<string>();
   for (const iteration of runDoc.iterations) {
     for (const tx of iteration.tx_outcomes ?? []) {

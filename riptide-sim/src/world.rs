@@ -232,6 +232,11 @@ impl World {
         self.error_namer = Some(namer);
     }
 
+    /// Whether outcomes name their instructions: a namer is registered.
+    pub fn names_instructions(&self) -> bool {
+        self.instruction_namer.is_some()
+    }
+
     fn instruction_names(&self, ixs: &[Instruction]) -> Vec<String> {
         let Some(namer) = self.instruction_namer else {
             return Vec::new();

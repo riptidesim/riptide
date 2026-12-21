@@ -236,6 +236,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 .map(|(name, value)| format!(" at {name}={value}"))
                 .collect::<String>();
             let report = self.run_iteration(iteration, seed, sweep_point);
+            artifact.evidence.instructions |= report.names_instructions;
             if metrics_artifact_filename.is_none() {
                 metrics_artifact_filename = report.metrics_artifact_filename.clone();
             }
@@ -495,6 +496,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let metrics = world.iteration_metrics().clone();
         let invariant_fires = world.iteration_invariant_fires().to_vec();
         let tx_log = world.tx_log().to_vec();
+        let names_instructions = world.names_instructions();
         let status = if panic {
             "panic"
         } else if error.is_some() {
@@ -507,6 +509,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         IterationRun {
             error: error.clone(),
             metrics_artifact_filename,
+            names_instructions,
             artifact: GuidedSimIterationArtifact {
                 iteration,
                 seed: seed_to_hex(&seed),
@@ -766,6 +769,17 @@ struct IterationRun {
     artifact: GuidedSimIterationArtifact,
     error: Option<String>,
     metrics_artifact_filename: Option<PathBuf>,
+    names_instructions: bool,
+}
+
+/// What a run's transaction outcomes can evidence, so a reader tells "nothing
+/// was sent" from "this run could not say": `instructions` when a namer was
+/// registered, `actors` always for this runtime (persona steps and `.actor`
+/// tag every outcome they send).
+#[derive(Debug, Default, Serialize)]
+struct GuidedSimEvidence {
+    instructions: bool,
+    actors: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -778,6 +792,7 @@ struct GuidedSimRunArtifact {
     base_seed: String,
     retained_failing_seed: Option<String>,
     totals: GuidedSimTotals,
+    evidence: GuidedSimEvidence,
     iterations: Vec<GuidedSimIterationArtifact>,
     /// True when this artifact came from a parameter sweep. Not serialized:
     /// it only governs the terminal-status rule (a sweep that ran to
@@ -800,6 +815,10 @@ impl GuidedSimRunArtifact {
             base_seed: seed_to_hex(&config.seed),
             retained_failing_seed: None,
             totals: GuidedSimTotals::default(),
+            evidence: GuidedSimEvidence {
+                instructions: false,
+                actors: true,
+            },
             iterations: Vec::new(),
             swept: config.sweep.is_some(),
         }
