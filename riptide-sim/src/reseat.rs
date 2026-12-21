@@ -65,6 +65,9 @@ impl std::error::Error for AccountGone {}
 /// they read was gone.
 pub const PERSONA_ACTIONS_SKIPPED: &str = "persona_actions_skipped";
 
+/// The iteration metric counting persona actions sent and refused by the program.
+pub const PERSONA_ACTIONS_REFUSED: &str = "persona_actions_refused";
+
 pub trait ActionExecutor {
     /// The actions personas may choose among this step. The brain always also
     /// considers `NoOp`, so this need not include it.
@@ -368,7 +371,10 @@ pub fn step_personas(
             let executed = executor.execute(world, &actors[idx], &decision.chosen, decision.amount);
             world.act_as(ambient);
             match executed {
-                Ok(_) => agent.total_actions += 1,
+                // A refused transaction reached the program but did nothing:
+                // counted as refused, not as an action taken.
+                Ok(outcome) if outcome.ok => agent.total_actions += 1,
+                Ok(_) => world.count_metric(PERSONA_ACTIONS_REFUSED),
                 Err(err) => match err.downcast_ref::<AccountGone>() {
                     Some(gone) => {
                         world.count_metric(PERSONA_ACTIONS_SKIPPED);
@@ -461,6 +467,7 @@ mod tests {
                 instructions: Vec::new(),
                 actor: None,
                 error_name: None,
+                refusal: None,
             })
         }
     }
@@ -729,6 +736,56 @@ mod tests {
         assert!(
             result.unwrap_err().to_string().contains("too short"),
             "any other error still fails the step"
+        );
+    }
+
+    #[test]
+    fn a_refused_action_is_counted_as_refused_not_as_an_action_taken() {
+        struct RefusingExecutor(Vec<RuntimeAction>);
+
+        impl ActionExecutor for RefusingExecutor {
+            fn action_space(&self) -> &[RuntimeAction] {
+                &self.0
+            }
+
+            fn execute(
+                &mut self,
+                _world: &mut World,
+                _actor: &Pubkey,
+                action: &RuntimeAction,
+                _amount: f64,
+            ) -> Result<TxOutcome> {
+                Ok(TxOutcome {
+                    label: Some(action.as_str().to_string()),
+                    ok: false,
+                    expected_error: false,
+                    signature: String::new(),
+                    error: Some("custom program error: 0xbc4".into()),
+                    logs: Vec::new(),
+                    compute_units_consumed: 0,
+                    instructions: Vec::new(),
+                    actor: None,
+                    error_name: Some("AccountNotInitialized".into()),
+                    refusal: None,
+                })
+            }
+        }
+
+        let mut world = World::new(Pubkey::new_unique());
+        let mut agents = vec![Agent::new("a", policy("repay"), 1_000.0)];
+        step_personas(
+            &mut world,
+            &mut AgentRuntime::new(7),
+            &mut agents,
+            &[Pubkey::new_unique()],
+            |_world, _agent| ObservationBuilder::new(1).build(),
+            &mut RefusingExecutor(vec![RuntimeAction::Custom("repay".into())]),
+        )
+        .unwrap();
+        assert_eq!(agents[0].total_actions, 0);
+        assert_eq!(
+            world.iteration_metrics().get(PERSONA_ACTIONS_REFUSED),
+            Some(&1.0)
         );
     }
 

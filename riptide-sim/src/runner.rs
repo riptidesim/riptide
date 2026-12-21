@@ -1576,6 +1576,7 @@ mod tests {
             instructions: Vec::new(),
             actor: None,
             error_name: None,
+            refusal: None,
         }
     }
 

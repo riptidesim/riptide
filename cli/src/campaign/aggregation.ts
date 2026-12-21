@@ -56,6 +56,14 @@ export interface GuidedSimRefusal {
   instruction: string;
   /** The error's name when the runtime could name it, else the raw error. */
   error: string;
+  /**
+   * What refused it, when the runtime recorded it: `account` (an Anchor account
+   * or constraint check, before the program's logic ran), `program` (the
+   * program's own error), `framework`, `token` or `runtime`.
+   */
+  kind?: string;
+  /** The account Anchor named as the cause. */
+  account?: string;
   count: number;
   /** Who the refused transactions were sent as. */
   actors: string[];

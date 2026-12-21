@@ -731,8 +731,8 @@ test("the Engine Output lists the transactions the program refused that the sim 
     ...iteration,
     tx_outcomes: [
       ...(iteration as { tx_outcomes: object[] }).tx_outcomes,
-      { label: "withdraw", ok: false, instructions: ["withdraw_liquidity"], actor: "lp", error: "InstructionError(0, Custom(3012))", error_name: "AccountNotInitialized" },
-      { label: "withdraw", ok: false, instructions: ["withdraw_liquidity"], actor: "whale", error: "InstructionError(0, Custom(3012))", error_name: "AccountNotInitialized" },
+      { label: "withdraw", ok: false, instructions: ["withdraw_liquidity"], actor: "lp", error: "InstructionError(0, Custom(3012))", error_name: "AccountNotInitialized", refusal: { kind: "account", account: "depositor_account_liquidity" } },
+      { label: "withdraw", ok: false, instructions: ["withdraw_liquidity"], actor: "whale", error: "InstructionError(0, Custom(3012))", error_name: "AccountNotInitialized", refusal: { kind: "account", account: "depositor_account_liquidity" } },
       { label: "deposit", ok: false, instructions: ["deposit_liquidity"], actor: "lp", error: "InstructionError(0, Custom(9))" },
       { label: "liquidate_healthy", ok: false, expected_error: true, error: "InstructionError(0, Custom(6001))", error_name: "Healthy" }
     ]
@@ -742,7 +742,7 @@ test("the Engine Output lists the transactions the program refused that the sim 
 
   assert.match(
     engine,
-    /\| Instruction \| Refused with \| Count \| Sent as \|\n\| --- \| --- \| --- \| --- \|\n\| `withdraw_liquidity` \| `AccountNotInitialized` \| 8 \| `lp`, `whale` \|\n\| `deposit_liquidity` \| `InstructionError\(0, Custom\(9\)\)` \| 4 \| `lp` \|\n/
+    /\| Instruction \| Refused with \| Refused by \| Account \| Count \| Sent as \|\n\| --- \| --- \| --- \| --- \| --- \| --- \|\n\| `withdraw_liquidity` \| `AccountNotInitialized` \| an account check \| `depositor_account_liquidity` \| 8 \| `lp`, `whale` \|\n\| `deposit_liquidity` \| `InstructionError\(0, Custom\(9\)\)` \| — \| — \| 4 \| `lp` \|\n/
   );
   assert.doesNotMatch(engine, /Healthy/, "a refusal the sim declared as expected is not listed");
 

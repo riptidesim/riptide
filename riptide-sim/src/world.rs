@@ -51,6 +51,10 @@ pub struct TxOutcome {
     /// log) or a token program's `TokenError::..` raised through a CPI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_name: Option<String>,
+    /// For a refused transaction, whether an account check or the program's
+    /// own logic refused it, and the account Anchor named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<crate::tx_error::Refusal>,
 }
 
 /// Names a program-under-test instruction from its data, by discriminator.
@@ -613,6 +617,7 @@ impl World {
                 instructions,
                 actor,
                 error_name: None,
+                refusal: None,
             },
             Err(failed) => TxOutcome {
                 label: label.map(str::to_owned),
@@ -625,6 +630,10 @@ impl World {
                     &self.program_id,
                     self.error_namer,
                 ),
+                refusal: Some(crate::tx_error::classify_refusal(
+                    &failed.meta.logs,
+                    &self.program_id,
+                )),
                 logs: failed.meta.logs,
                 compute_units_consumed: failed.meta.compute_units_consumed,
                 instructions,

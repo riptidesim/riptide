@@ -204,6 +204,8 @@ interface GuidedSimTxOutcome {
   error?: string | null;
   /** The refusing error's name, when the runtime could name it. */
   error_name?: string;
+  /** What refused it, and the account Anchor named. Absent in runs from before the runtime recorded it. */
+  refusal?: { kind: string; account?: string };
 }
 
 interface GuidedSimIteration {
@@ -680,8 +682,13 @@ export function refusedTransactions(runDoc: GuidedSimRunDocument): GuidedSimRefu
       if (tx.ok === true || tx.expected_error === true) continue;
       const instruction = tx.instructions?.length ? tx.instructions.join(" + ") : (tx.label ?? "(unlabelled)");
       const error = tx.error_name ?? tx.error ?? "unknown error";
-      const key = `${instruction}\u0000${error}`;
-      const group = groups.get(key) ?? { refusal: { instruction, error, count: 0, actors: [] }, actors: new Set() };
+      const kind = tx.refusal?.kind;
+      const account = tx.refusal?.account;
+      const key = JSON.stringify([instruction, error, kind ?? null, account ?? null]);
+      const group = groups.get(key) ?? {
+        refusal: { instruction, error, ...(kind ? { kind } : {}), ...(account ? { account } : {}), count: 0, actors: [] },
+        actors: new Set<string>()
+      };
       group.refusal.count += 1;
       if (tx.actor) group.actors.add(tx.actor);
       groups.set(key, group);
@@ -691,7 +698,10 @@ export function refusedTransactions(runDoc: GuidedSimRunDocument): GuidedSimRefu
     .map(({ refusal, actors }) => ({ ...refusal, actors: [...actors].sort((a, b) => compareCodePoints(a, b)) }))
     .sort(
       (a, b) =>
-        b.count - a.count || compareCodePoints(a.instruction, b.instruction) || compareCodePoints(a.error, b.error)
+        b.count - a.count ||
+        compareCodePoints(a.instruction, b.instruction) ||
+        compareCodePoints(a.error, b.error) ||
+        compareCodePoints(a.account ?? "", b.account ?? "")
     );
 }
 

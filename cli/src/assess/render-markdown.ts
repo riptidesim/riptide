@@ -137,15 +137,27 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
     lines.push(`Actors a successful transaction was sent as: ${named || "none"}.`, "");
   }
   if (model.scope.refusals) {
+    const refusedBy: Record<string, string> = {
+      account: "an account check",
+      program: "the program's logic",
+      framework: "Anchor",
+      token: "the token program",
+      runtime: "the runtime"
+    };
     lines.push(
-      "Transactions the program refused that the sim did not declare as expected. Each is the program working as designed or a defect; the Assessment says which:",
+      "Transactions the program refused that the sim did not declare as expected. Each is the program working as designed or a defect; the Assessment says which. " +
+        "A refusal by an account check happened before the program's logic ran: the account was not in the state the instruction requires, so it says something about the setup or the order of actions, not about the program's economics:",
       "",
-      "| Instruction | Refused with | Count | Sent as |",
-      "| --- | --- | --- | --- |"
+      "| Instruction | Refused with | Refused by | Account | Count | Sent as |",
+      "| --- | --- | --- | --- | --- | --- |"
     );
     for (const refusal of model.scope.refusals) {
       const actors = refusal.actors.map((actor) => `\`${actor}\``).join(", ") || "—";
-      lines.push(`| \`${refusal.instruction}\` | \`${refusal.error}\` | ${refusal.count} | ${actors} |`);
+      const by = refusal.kind ? (refusedBy[refusal.kind] ?? refusal.kind) : "—";
+      const account = refusal.account ? `\`${refusal.account}\`` : "—";
+      lines.push(
+        `| \`${refusal.instruction}\` | \`${refusal.error}\` | ${by} | ${account} | ${refusal.count} | ${actors} |`
+      );
     }
     lines.push("");
   }

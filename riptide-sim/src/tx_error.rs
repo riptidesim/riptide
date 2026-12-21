@@ -94,6 +94,50 @@ fn failing_program(logs: &[String]) -> Option<(Pubkey, u32)> {
     })
 }
 
+/// What kind of refusal a failed transaction was, from its logs:
+/// - `account`: an Anchor account or constraint check of the program under
+///   test (error 2000–3999), raised before its own logic ran;
+/// - `program`: the program's own error (6000 and up), its logic refusing;
+/// - `framework`: another Anchor error of the program (instruction data,
+///   program id and the like);
+/// - `token`: a token program refusing through a CPI;
+/// - `runtime`: no program raised a custom error (missing lamports, an account
+///   the runtime could not find, a failed CPI to another program).
+///
+/// With the account Anchor names as the cause, when its log names one.
+pub fn classify_refusal(logs: &[String], program_id: &Pubkey) -> Refusal {
+    let account = logs.iter().find_map(|line| {
+        let (_, after) = line.split_once("AnchorError caused by account: ")?;
+        let (name, _) = after.split_once('.')?;
+        Some(name.to_owned())
+    });
+    let kind = match failing_program(logs) {
+        Some((program, code)) if program == *program_id => match code {
+            2000..=3999 => "account",
+            6000.. => "program",
+            _ => "framework",
+        },
+        Some((program, _))
+            if program == token_program_id() || program == token_2022_program_id() =>
+        {
+            "token"
+        }
+        _ => "runtime",
+    };
+    Refusal {
+        kind: kind.to_owned(),
+        account,
+    }
+}
+
+/// See [`classify_refusal`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Refusal {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
 /// The name of the custom error a failed transaction's logs report, if it can
 /// be named: the program under test's error from `namer` or Anchor's own
 /// `Error Code:` log line, or a token program's `TokenError`.
@@ -142,6 +186,39 @@ mod tests {
         assert_eq!(
             name_custom_error(&failed, &program, Some(namer)).as_deref(),
             Some("DepositTooSmall")
+        );
+    }
+
+    #[test]
+    fn a_refusal_says_whether_an_account_check_or_the_programs_logic_refused() {
+        let program = Pubkey::new_unique();
+        let account_check = logs(&[
+            "Program log: AnchorError caused by account: depositor_account_liquidity. Error Code: AccountNotInitialized. Error Number: 3012. Error Message: The program expected this account to be already initialized.",
+            &format!("Program {program} failed: custom program error: 0xbc4"),
+        ]);
+        assert_eq!(
+            classify_refusal(&account_check, &program),
+            Refusal {
+                kind: "account".into(),
+                account: Some("depositor_account_liquidity".into())
+            }
+        );
+        let logic = logs(&[&format!(
+            "Program {program} failed: custom program error: 0x1772"
+        )]);
+        assert_eq!(classify_refusal(&logic, &program).kind, "program");
+        let token = logs(&[&format!(
+            "Program {} failed: custom program error: 0x1",
+            token_program_id()
+        )]);
+        assert_eq!(classify_refusal(&token, &program).kind, "token");
+        let framework = logs(&[&format!(
+            "Program {program} failed: custom program error: 0x66"
+        )]);
+        assert_eq!(classify_refusal(&framework, &program).kind, "framework");
+        assert_eq!(
+            classify_refusal(&logs(&["Transfer: insufficient lamports"]), &program).kind,
+            "runtime"
         );
     }
 
