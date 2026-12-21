@@ -13,6 +13,7 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { parseToml } from "../toml.js";
 
 export type AnchorTokenFacts =
   | { kind: "mint" }
@@ -119,7 +120,7 @@ async function targetProgramDir(root: string, programName: string | undefined): 
     const wanted = crateKey(programName);
     const matches = [];
     for (const dir of dirs) {
-      const names = [path.basename(dir), ...(await crateNames(path.join(dir, "Cargo.toml")))];
+      const names = (await crateNames(path.join(dir, "Cargo.toml"))) ?? [path.basename(dir)];
       if (names.some((name) => crateKey(name) === wanted)) matches.push(dir);
     }
     if (matches.length === 1) return matches[0];
@@ -128,13 +129,30 @@ async function targetProgramDir(root: string, programName: string | undefined): 
   return dirs.length === 1 ? dirs[0] : undefined;
 }
 
-async function crateNames(manifest: string): Promise<string[]> {
+/**
+ * The crate's `package.name` and `lib.name`, the names its program is built
+ * under; other `name` keys (examples, binaries, dependencies) are not the
+ * program. Null when there is no readable manifest.
+ */
+async function crateNames(manifest: string): Promise<string[] | null> {
+  let raw: string;
   try {
-    const raw = await readFile(manifest, "utf8");
-    return [...raw.matchAll(/^\s*name\s*=\s*"([^"]+)"/gm)].map((match) => match[1]!);
+    raw = await readFile(manifest, "utf8");
   } catch {
-    return [];
+    return null;
   }
+  let doc: unknown;
+  try {
+    doc = parseToml(raw, manifest);
+  } catch {
+    return null;
+  }
+  const table = (value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  const root = table(doc);
+  return [table(root.package).name, table(root.lib).name].filter(
+    (name): name is string => typeof name === "string" && name.length > 0
+  );
 }
 
 function crateKey(name: string): string {

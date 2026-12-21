@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -163,6 +163,29 @@ test("in a workspace with two programs, facts come only from the program the IDL
   const facts = await readAnchorProgramFacts(path.join(root, "target", "idl", "fundraiser.json"));
   const created = accountsCreatedByInstruction(facts);
   assert.ok(created.get("initialize")?.has("vault"), JSON.stringify([...(created.get("initialize") ?? [])]));
+});
+
+test("the program is the crate whose package or lib is named for the IDL, not one with an example of that name", async () => {
+  const root = await fundraiserRepo();
+  // Neither directory is named `fundraiser`. The real program names its lib in
+  // single-quoted TOML; the other only has an example called `fundraiser`.
+  await rename(path.join(root, "programs", "fundraiser"), path.join(root, "programs", "core"));
+  await writeFile(
+    path.join(root, "programs", "core", "Cargo.toml"),
+    "[package]\nname = 'core-program'\n\n[lib]\nname = 'fundraiser'\ncrate-type = ['cdylib', 'lib']\n"
+  );
+  await mkdir(path.join(root, "programs", "tools", "src"), { recursive: true });
+  await writeFile(
+    path.join(root, "programs", "tools", "src", "lib.rs"),
+    "use anchor_lang::prelude::*;\n#[derive(Accounts)]\npub struct Initialize<'info> {\n    pub maker: Signer<'info>,\n}\n"
+  );
+  await writeFile(
+    path.join(root, "programs", "tools", "Cargo.toml"),
+    '[package]\nname = "tools"\n\n[[example]]\nname = "fundraiser"\npath = "examples/fundraiser.rs"\n'
+  );
+
+  const facts = await readAnchorProgramFacts(path.join(root, "target", "idl", "fundraiser.json"));
+  assert.ok(accountsCreatedByInstruction(facts).get("initialize")?.has("vault"));
 });
 
 test("the Anchor workspace is found from the IDL path", async () => {
