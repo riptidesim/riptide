@@ -7,14 +7,15 @@
 // rewrite the artifacts can recompute every digest.
 
 import { existsSync } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { compareCodePoints } from "../compare.js";
 import { canonicalJson, sha256Hex } from "../state-pack/json.js";
 import { parseToml } from "../toml.js";
 
 export const RUN_PROVENANCE_FILE = "run-provenance.json";
-export const RUN_PROVENANCE_SCHEMA = "riptide-run-provenance.v1";
+// v2: `programs` is null for a runtime that did not record them, never `[]`.
+export const RUN_PROVENANCE_SCHEMA = "riptide-run-provenance.v2";
 export const CRATE_INPUTS_SCHEMA = "riptide-crate-inputs.v1";
 
 export interface RunProgram {
@@ -165,6 +166,15 @@ export function runPrograms(runDoc: { programs?: unknown }): RunProgram[] | null
     .map((program) => ({ program_id: program.program_id, path: program.path, sha256: program.sha256 }));
 }
 
+/** sha256 of the crate's Cargo.lock, or null without one. */
+export async function crateLockSha256(crateDir: string): Promise<string | null> {
+  try {
+    return sha256Hex(await readFile(path.join(crateDir, "Cargo.lock")));
+  } catch {
+    return null;
+  }
+}
+
 /** The crate's `package.name`, or null. */
 export async function cratePackageName(crateDir: string): Promise<string | null> {
   const name = record(record(await readTomlRecord(path.join(crateDir, "Cargo.toml"))).package).name;
@@ -215,7 +225,12 @@ function pathDependencies(manifest: Record<string, unknown>, crateDir: string): 
 async function listFiles(dir: string, maxDepth = 32): Promise<string[]> {
   if (!existsSync(dir)) return [];
   const found: string[] = [];
+  // Directories already walked, by real path: a symlink back up the tree is walked once.
+  const seen = new Set<string>();
   const walk = async (current: string, depth: number) => {
+    const real = await realpath(current).catch(() => current);
+    if (seen.has(real)) return;
+    seen.add(real);
     let entries;
     try {
       entries = await readdir(current, { withFileTypes: true });

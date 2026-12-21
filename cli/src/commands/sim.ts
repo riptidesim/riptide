@@ -41,6 +41,7 @@ import type { SetupGapsReport } from "../sim/setup-gaps.js";
 import {
   cratePackageName,
   crateInputsSha256,
+  crateLockSha256,
   crateSourcesSha256,
   posix,
   readRunProvenance,
@@ -700,6 +701,7 @@ async function runCargoSim(
   // run's arguments and its provenance could describe different crates.
   const provenanceDir = command === "sim run" && !firingCheck && options.out ? path.resolve(io.cwd, options.out) : null;
   const sourcesAtStart = provenanceDir ? await crateSourcesSha256(cwd) : null;
+  let lockAfterBuild: string | null = null;
   let declaredSweep: SweepConfig | null;
   try {
     declaredSweep = await readSweepConfig(path.join(cwd, "Riptide.toml"));
@@ -756,6 +758,8 @@ async function runCargoSim(
         { crate: cwd, diagnostics: headLines(build.log, DIAGNOSTIC_LINES) }
       );
     }
+    // The run is --locked: the lockfile the build resolved is the one it must end with.
+    if (provenanceDir) lockAfterBuild = await crateLockSha256(cwd);
     run = await cargo(args, "show-and-record");
   } catch (err) {
     const message = `failed to start cargo: ${errMessage(err)}`;
@@ -776,7 +780,7 @@ async function runCargoSim(
   // Only a run that finished: one stopped by a failure, or by a program that
   // changed mid-run, describes no single version of the crate.
   if (provenanceDir && sourcesAtStart && run.code === 0) {
-    const changed = await writeRunProvenance(provenanceDir, cwd, sourcesAtStart);
+    const changed = await writeRunProvenance(provenanceDir, cwd, sourcesAtStart, lockAfterBuild);
     if (changed) {
       const error = {
         code: "sim_run_inputs_changed",
@@ -1239,7 +1243,12 @@ async function realPath(target: string): Promise<string> {
  * inputs changed during the run (nothing is written then); false when there
  * is no run file to describe or the provenance was written.
  */
-async function writeRunProvenance(runDir: string, crateDir: string, sourcesAtStart: string): Promise<boolean> {
+async function writeRunProvenance(
+  runDir: string,
+  crateDir: string,
+  sourcesAtStart: string,
+  lockAfterBuild: string | null
+): Promise<boolean> {
   let runBytes: Buffer;
   try {
     runBytes = await readFile(path.join(runDir, "guided-sim-run.json"));
@@ -1248,6 +1257,7 @@ async function writeRunProvenance(runDir: string, crateDir: string, sourcesAtSta
     return false;
   }
   if ((await crateSourcesSha256(crateDir)) !== sourcesAtStart) return true;
+  if ((await crateLockSha256(crateDir)) !== lockAfterBuild) return true;
   // Recorded after the run: the fork snapshots it fetched and the lockfile
   // the build resolved are what a rerun would use.
   const provenance: RunProvenance = {

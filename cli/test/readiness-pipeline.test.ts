@@ -87,7 +87,7 @@ async function putSurface(
     guided_sim_crate: path.relative(path.join(root, runDir), crateDir).split(path.sep).join("/"),
     execution_honesty: { surface_sha256: sha(surface) },
     guided_sim_provenance: {
-      schema_version: "riptide-run-provenance.v1",
+      schema_version: "riptide-run-provenance.v2",
       inputs_sha256: await crateInputsSha256(crateDir),
       run_sha256: sha(digest),
       programs: [{ program_id: "Pool111", path: path.relative(crateDir, program).split(path.sep).join("/"), sha256: sha(programBytes) }],
@@ -219,6 +219,11 @@ test("a sim whose programs all come from fork snapshots reaches L5; one from a r
   summary.guided_sim_provenance.programs = [];
   await put(summaryFile, JSON.stringify(summary), 2);
   assert.equal((await inspectAndAnalyzeReadiness(forkOnly)).report.support.current, "L5");
+
+  // A v1 summary wrote `[]` even for a runtime that recorded nothing: not trusted.
+  const v1 = { ...summary, guided_sim_provenance: { ...summary.guided_sim_provenance, schema_version: "riptide-run-provenance.v1" } };
+  await put(summaryFile, JSON.stringify(v1), 2);
+  assert.equal((await inspectAndAnalyzeReadiness(forkOnly)).report.support.current, "L4");
 
   summary.guided_sim_provenance.programs = null;
   await put(summaryFile, JSON.stringify(summary), 2);

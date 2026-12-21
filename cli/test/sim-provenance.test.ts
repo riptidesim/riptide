@@ -95,6 +95,15 @@ test("a fork snapshot is hashed by its configured filename, and the source diges
   assert.equal(await crateSourcesSha256(crate), sources);
 });
 
+test("a symlink back up the source tree is walked once", async () => {
+  const { crate } = await crateWithRuntime();
+  await symlink(".", path.join(crate, "src", "loop-a"));
+  await symlink(".", path.join(crate, "src", "loop-b"));
+  const started = Date.now();
+  await crateInputsSha256(crate);
+  assert.ok(Date.now() - started < 2000, "the walk does not revisit the same directory");
+});
+
 test("a run that loaded no .so is told apart from a runtime that did not record programs", () => {
   assert.deepEqual(runPrograms({ programs: [] }), []);
   assert.equal(runPrograms({}), null);

@@ -13,7 +13,7 @@ import {
   validateAdapter,
 } from "../schemas/adapter.js";
 import { compareCodePoints } from "../compare.js";
-import { crateInputsSha256 } from "../sim/provenance.js";
+import { crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1392,7 +1392,8 @@ function summaryFields(text: string): SummaryFields {
   const honesty = asRecord(parsed.execution_honesty);
   if (typeof honesty?.surface_sha256 === "string") fields.surfaceSha256 = honesty.surface_sha256;
   const provenance = asRecord(parsed.guided_sim_provenance);
-  if (provenance && typeof provenance.inputs_sha256 === "string") {
+  // Only the current schema: an earlier one wrote `[]` for a runtime that recorded no programs.
+  if (provenance && provenance.schema_version === RUN_PROVENANCE_SCHEMA && typeof provenance.inputs_sha256 === "string") {
     fields.provenance = {
       inputs_sha256: provenance.inputs_sha256,
       programs: Array.isArray(provenance.programs)
