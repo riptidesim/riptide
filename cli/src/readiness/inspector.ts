@@ -18,6 +18,7 @@ import {
   crateInputsSha256,
   RUN_PROVENANCE_SCHEMA,
   runPrograms,
+  runFiles,
   runSnapshots,
   type RunFile,
 } from "../sim/provenance.js";
@@ -251,7 +252,7 @@ export interface ReadinessRiskSurfaceInspection extends ReadinessArtifact {
     inputsSha256: string;
     /** False when the surface bytes differ from the hash its summary recorded. */
     surfaceMatchesSummary: boolean;
-    /** The first program or account snapshot the run loaded that no longer hashes the same (root-relative), if any. */
+    /** The first source, program or account snapshot the run used that no longer hashes the same (root-relative), if any. */
     changedFile?: string;
     /** True when the run's runtime did not record the programs and snapshots it loaded. */
     loadsUnrecorded: boolean;
@@ -1382,7 +1383,7 @@ interface SummaryFields {
   crate?: string;
   flowsPerIteration?: number;
   surfaceSha256?: string;
-  provenance?: { inputs_sha256: string; programs: RunFile[] | null; snapshots: RunFile[] | null };
+  provenance?: { inputs_sha256: string; programs: RunFile[] | null; snapshots: RunFile[] | null; compiled: RunFile[] | null };
 }
 
 function summaryFields(text: string): SummaryFields {
@@ -1405,6 +1406,7 @@ function summaryFields(text: string): SummaryFields {
       inputs_sha256: provenance.inputs_sha256,
       programs: runPrograms(provenance),
       snapshots: runSnapshots(provenance),
+      compiled: runFiles(provenance.compiled),
     };
   }
   return fields;
@@ -1418,12 +1420,16 @@ async function checkSurfaceProvenance(
   recordedSurfaceSha256: string | undefined,
   provenance: NonNullable<SummaryFields["provenance"]>
 ): Promise<NonNullable<ReadinessRiskSurfaceInspection["provenance"]>> {
-  const changed = await changedRunFile(crateDir, [...(provenance.programs ?? []), ...(provenance.snapshots ?? [])]);
+  const changed = await changedRunFile(crateDir, [
+    ...(provenance.compiled ?? []),
+    ...(provenance.programs ?? []),
+    ...(provenance.snapshots ?? []),
+  ]);
   return {
     inputsSha256: provenance.inputs_sha256,
     surfaceMatchesSummary: recordedSurfaceSha256 === surfaceSha256,
     ...(changed ? { changedFile: relativeToRoot(rootPath, changed) } : {}),
-    loadsUnrecorded: provenance.programs === null || provenance.snapshots === null,
+    loadsUnrecorded: provenance.programs === null || provenance.snapshots === null || provenance.compiled === null,
   };
 }
 

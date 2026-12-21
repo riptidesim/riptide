@@ -73,7 +73,8 @@ async function putSurface(
   crate: string,
   digest: string,
   step: number,
-  summaryExtra: object = {}
+  summaryExtra: object = {},
+  compiled: Array<{ path: string; sha256: string }> = []
 ): Promise<{ surface: string; summary: string }> {
   const crateDir = path.join(root, crate);
   const program = path.join(root, "target", "deploy", "pool.so");
@@ -87,11 +88,12 @@ async function putSurface(
     guided_sim_crate: path.relative(path.join(root, runDir), crateDir).split(path.sep).join("/"),
     execution_honesty: { surface_sha256: sha(surface) },
     guided_sim_provenance: {
-      schema_version: "riptide-run-provenance.v3",
+      schema_version: "riptide-run-provenance.v4",
       inputs_sha256: await crateInputsSha256(crateDir),
       run_sha256: sha(digest),
       programs: [{ program_id: "Pool111", path: path.relative(crateDir, program).split(path.sep).join("/"), sha256: sha(programBytes) }],
       snapshots: await snapshotsOf(crateDir),
+      compiled,
     },
     ...summaryExtra,
   });
@@ -216,7 +218,7 @@ test("a program rebuilt after the sweep makes the risk surface stale", async () 
   const { report } = await inspectAndAnalyzeReadiness(root);
   assert.equal(report.support.current, "L4");
   const reason = report.support.partialReasons.find((r) => r.code === "risk-surface-stale");
-  assert.match(reason!.message, /target\/deploy\/pool\.so changed after the run behind \.riptide\/runs\/sweep\/risk-surface\.json loaded it/);
+  assert.match(reason!.message, /target\/deploy\/pool\.so changed after the run behind \.riptide\/runs\/sweep\/risk-surface\.json used it/);
 });
 
 test("a sim whose programs all come from fork snapshots reaches L5; one from a runtime that recorded none does not", async () => {
@@ -238,6 +240,22 @@ test("a sim whose programs all come from fork snapshots reaches L5; one from a r
   const legacy = (await inspectAndAnalyzeReadiness(forkOnly)).report;
   assert.equal(legacy.support.current, "L4");
   assert.match(legacy.support.partialReasons.find((r) => r.code === "risk-surface-stale")!.message, /did not record the programs and snapshots it loaded/);
+});
+
+test("a source the sim compiled in from outside src/, edited after the run, makes the surface stale", async () => {
+  const root = await repoAtStage("sim");
+  await put(path.join(root, ".riptide", "strategy.rs"), "// v1\n", 1);
+  const strategy = { path: "../strategy.rs", sha256: sha("// v1\n") };
+  await putAssessment(root, "001", await putSurface(root, ".riptide/runs/sweep", ".riptide/sim", "abc", 2, {}, [strategy]), 3);
+  assert.equal((await inspectAndAnalyzeReadiness(root)).report.support.current, "L6");
+
+  await put(path.join(root, ".riptide", "strategy.rs"), "// v2\n", 4);
+  const { report } = await inspectAndAnalyzeReadiness(root);
+  assert.equal(report.support.current, "L4");
+  assert.match(
+    report.support.partialReasons.find((r) => r.code === "risk-surface-stale")!.message,
+    /\.riptide\/strategy\.rs changed after the run behind \.riptide\/runs\/sweep\/risk-surface\.json used it/
+  );
 });
 
 test("a stale crate is explained by its latest sweep, not an older surface", async () => {
@@ -264,7 +282,7 @@ test("a fork snapshot replaced after the run loaded it makes the surface stale; 
   assert.equal(report.support.current, "L4");
   assert.match(
     report.support.partialReasons.find((r) => r.code === "risk-surface-stale")!.message,
-    /\.riptide\/sim\/fork-cache\/Pool\.json changed after the run behind \.riptide\/runs\/sweep\/risk-surface\.json loaded it/
+    /\.riptide\/sim\/fork-cache\/Pool\.json changed after the run behind \.riptide\/runs\/sweep\/risk-surface\.json used it/
   );
 });
 

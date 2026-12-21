@@ -15,6 +15,7 @@ import { promisify } from "node:util";
 import type { CommandIO } from "../src/contract/index.js";
 import { runSimRun } from "../src/commands/sim.js";
 import { renderRustToolchain } from "../src/sim/generate.js";
+import { changedRunFile, crateInputsSha256, parseDepInfo } from "../src/sim/provenance.js";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(process.cwd(), "..");
@@ -59,7 +60,9 @@ async function fixtureWorkspace(prefix: string, main?: string): Promise<string> 
     path.join(crate, "Cargo.toml"),
     [
       "[package]",
-      'name = "firing-check-sim"',
+      // One package name per fixture: the fixtures share a target directory, and
+      // cargo would take a same-named crate written before another's build as fresh.
+      `name = "firing-check-sim-${prefix}"`,
       'version = "0.1.0"',
       'edition = "2021"',
       "publish = false",
@@ -132,7 +135,12 @@ test("sim run --firing-check --json: one invariant fires, the one wired to the w
 
 test("sim run: declaring violations leaves a normal run's Engine Output byte-identical", async () => {
   const declared = await fixtureWorkspace("declared");
-  const undeclared = await fixtureWorkspace("undeclared", await undeclaredMain());
+  // The second also compiles in a file from outside the crate, which only the compiler's dep-info names.
+  const undeclared = await fixtureWorkspace(
+    "undeclared",
+    (await undeclaredMain()) + '\nconst _NOTES: &str = include_str!("../../notes.txt");\n'
+  );
+  await writeFile(path.join(undeclared, ".riptide", "notes.txt"), "strategy v1\n");
 
   const outputs: string[] = [];
   const inputs: string[] = [];
@@ -146,11 +154,23 @@ test("sim run: declaring violations leaves a normal run's Engine Output byte-ide
     outputs.push(run);
     // The provenance names the crate and the exact run bytes it describes.
     const provenance = JSON.parse(await readFile(path.join(cwd, "out", "run-provenance.json"), "utf8")) as Record<string, unknown>;
-    assert.equal(provenance.schema_version, "riptide-run-provenance.v3");
+    assert.equal(provenance.schema_version, "riptide-run-provenance.v4");
     assert.equal(provenance.crate, "../.riptide/sim");
     assert.equal(provenance.run_sha256, createHash("sha256").update(run).digest("hex"));
     inputs.push(provenance.inputs_sha256 as string);
+    const compiled = (provenance.compiled as Array<{ path: string }>).map((file) => file.path);
+    assert.ok(compiled.includes("src/main.rs"), compiled.join(", "));
+    assert.ok(compiled.some((file) => file.endsWith("riptide-sim/src/world.rs")), compiled.join(", "));
   }
+  // Editing the included file leaves the walked inputs alone; the compiled list catches it.
+  const crate = path.join(undeclared, ".riptide", "sim");
+  const recorded = JSON.parse(await readFile(path.join(undeclared, "out", "run-provenance.json"), "utf8")) as {
+    compiled: Array<{ path: string; sha256: string }>;
+  };
+  assert.ok(recorded.compiled.some((file) => file.path === "../notes.txt"), recorded.compiled.map((file) => file.path).join(", "));
+  await writeFile(path.join(undeclared, ".riptide", "notes.txt"), "strategy v2\n");
+  assert.equal(await crateInputsSha256(crate), inputs[1]);
+  assert.equal(await changedRunFile(crate, recorded.compiled), path.join(undeclared, ".riptide", "notes.txt"));
   assert.equal(outputs[0], outputs[1]);
   assert.doesNotMatch(outputs[0]!, /firing|violation/i);
   // Same run bytes, different sources: the inputs digest tells the two crates apart.
@@ -201,4 +221,9 @@ test("sim run --firing-check cannot be combined with --out", async () => {
     execFileAsync(process.execPath, [cliEntrypoint, "sim", "run", "--firing-check", "--out", "x", "--json"]),
     (err: { stderr: string }) => /--firing-check.*cannot be used with.*--out/.test(err.stderr)
   );
+});
+
+test("dep-info prerequisites are read with escaped spaces and line continuations", () => {
+  const text = "/t/release/sim: /a/src/main.rs /my\\ notes/x.txt \\\n /b/lib.rs\n\n/a/src/main.rs:\n";
+  assert.deepEqual(parseDepInfo(text), ["/a/src/main.rs", "/my notes/x.txt", "/b/lib.rs"]);
 });

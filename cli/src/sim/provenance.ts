@@ -6,6 +6,7 @@
 // This checks local freshness and consistency, not authenticity: whoever can
 // rewrite the artifacts can recompute every digest.
 
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
@@ -14,8 +15,8 @@ import { canonicalJson, sha256Hex } from "../state-pack/json.js";
 import { parseToml } from "../toml.js";
 
 export const RUN_PROVENANCE_FILE = "run-provenance.json";
-// v3: the run records the account snapshots it loaded; fork caches left the inputs digest.
-export const RUN_PROVENANCE_SCHEMA = "riptide-run-provenance.v3";
+// v4: provenance records every source file the compiler read (cargo's dep-info).
+export const RUN_PROVENANCE_SCHEMA = "riptide-run-provenance.v4";
 export const CRATE_INPUTS_SCHEMA = "riptide-crate-inputs.v2";
 
 /** A file the run loaded: the path the runtime read, relative to the sim crate, and its bytes' sha256. */
@@ -38,6 +39,8 @@ export interface RunProvenance {
   package: string | null;
   /** {@link crateInputsSha256} of the crate when it was built and run. */
   inputs_sha256: string;
+  /** Every source file the compiler read to build the sim, as {@link compiledSources} found them. */
+  compiled: RunFile[];
 }
 
 /** Crate-root files that change what the sweep compiles or how it runs. */
@@ -134,12 +137,19 @@ export interface SummaryProvenance {
   programs: RunProgram[] | null;
   /** The account snapshot files the run loaded; null when its runtime did not record them. */
   snapshots: RunFile[] | null;
+  /** The source files the run's binary was compiled from. */
+  compiled: RunFile[] | null;
 }
 
 /** The account snapshot files a run recorded loading, or null from a runtime that did not record them. */
 export function runSnapshots(runDoc: { snapshots?: unknown }): RunFile[] | null {
-  if (!Array.isArray(runDoc.snapshots)) return null;
-  return runDoc.snapshots
+  return runFiles(runDoc.snapshots);
+}
+
+/** A recorded list of files, or null when it is not a list. */
+export function runFiles(value: unknown): RunFile[] | null {
+  if (!Array.isArray(value)) return null;
+  return value
     .map(record)
     .filter((file): file is Record<string, unknown> & RunFile => typeof file.path === "string" && typeof file.sha256 === "string")
     .map((file) => ({ path: file.path, sha256: file.sha256 }));
@@ -205,7 +215,8 @@ export async function readRunProvenance(runDir: string): Promise<RunProvenance |
     value.schema_version !== RUN_PROVENANCE_SCHEMA ||
     typeof value.run_sha256 !== "string" ||
     typeof value.crate !== "string" ||
-    typeof value.inputs_sha256 !== "string"
+    typeof value.inputs_sha256 !== "string" ||
+    !Array.isArray(value.compiled)
   ) {
     return null;
   }
@@ -214,8 +225,92 @@ export async function readRunProvenance(runDir: string): Promise<RunProvenance |
     run_sha256: value.run_sha256,
     crate: value.crate,
     package: typeof value.package === "string" ? value.package : null,
-    inputs_sha256: value.inputs_sha256
+    inputs_sha256: value.inputs_sha256,
+    compiled: runFiles(value.compiled) ?? []
   };
+}
+
+/**
+ * Every file the compiler read to build the crate's binary in release, from
+ * the dep-info cargo writes beside it: the sources of the crate and of its
+ * path dependencies, including files pulled in by `include!`, `include_str!`
+ * or `#[path]` from anywhere. Registry and git dependencies are pinned by
+ * Cargo.lock and not listed. Each is hashed now, its path relative to the
+ * crate's real directory. Null with the reason when the dep-info is not found.
+ */
+export async function compiledSources(crateDir: string): Promise<{ files: RunFile[] } | { missing: string }> {
+  const metadata = await cargoMetadata(crateDir);
+  if (!metadata) return { missing: "`cargo metadata` did not describe the crate" };
+  const realCrate = await realpath(crateDir).catch(() => crateDir);
+  const manifest = path.join(realCrate, "Cargo.toml");
+  const pkg = metadata.packages.find((candidate) => path.resolve(candidate.manifest_path) === manifest)
+    ?? (metadata.packages.length === 1 ? metadata.packages[0] : undefined);
+  const bins = (pkg?.targets ?? []).filter((target) => target.kind.includes("bin"));
+  const bin = bins.find((target) => target.name === pkg?.default_run) ?? (bins.length === 1 ? bins[0] : undefined);
+  if (!bin) return { missing: "the crate has no single binary target to run" };
+  const depInfo = path.join(metadata.target_directory, "release", `${bin.name}.d`);
+  let text: string;
+  try {
+    text = await readFile(depInfo, "utf8");
+  } catch {
+    return { missing: `cargo wrote no dep-info at ${depInfo}` };
+  }
+  const files: RunFile[] = [];
+  for (const absolute of parseDepInfo(text)) {
+    const bytes = await readFile(absolute).catch(() => null);
+    if (!bytes) continue;
+    files.push({ path: posix(path.relative(realCrate, absolute)), sha256: sha256Hex(bytes) });
+  }
+  files.sort((left, right) => compareCodePoints(left.path, right.path));
+  return { files };
+}
+
+/** The prerequisites of a make-style dep-info file's first rule, unescaped. */
+export function parseDepInfo(text: string): string[] {
+  const rule = text.replace(/\\\r?\n/g, " ").split(/\r?\n/)[0] ?? "";
+  const colon = rule.search(/: |:$/);
+  if (colon < 0) return [];
+  const prerequisites: string[] = [];
+  let current = "";
+  const body = rule.slice(colon + 1);
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index]!;
+    if (char === "\\" && (body[index + 1] === " " || body[index + 1] === "\\")) {
+      current += body[index + 1];
+      index += 1;
+    } else if (char === " ") {
+      if (current) prerequisites.push(current);
+      current = "";
+    } else {
+      current += char;
+    }
+  }
+  if (current) prerequisites.push(current);
+  return prerequisites;
+}
+
+interface CargoMetadata {
+  target_directory: string;
+  packages: Array<{ manifest_path: string; default_run?: string | null; targets: Array<{ name: string; kind: string[] }> }>;
+}
+
+function cargoMetadata(crateDir: string): Promise<CargoMetadata | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "cargo",
+      ["metadata", "--no-deps", "--format-version", "1", "--offline"],
+      { cwd: crateDir, maxBuffer: 64 * 1024 * 1024 },
+      (error, stdout) => {
+        if (error) return resolve(null);
+        try {
+          const parsed = JSON.parse(stdout) as CargoMetadata;
+          resolve(typeof parsed.target_directory === "string" && Array.isArray(parsed.packages) ? parsed : null);
+        } catch {
+          resolve(null);
+        }
+      }
+    );
+  });
 }
 
 export function posix(relative: string): string {

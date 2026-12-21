@@ -10,10 +10,11 @@ import {
   posix,
   RUN_PROVENANCE_FILE,
   RUN_PROVENANCE_SCHEMA,
+  type RunFile,
   type RunProvenance
 } from "../src/sim/provenance.js";
 
-export async function proveRun(runDir: string, crateDir: string, options: { asWritten?: boolean } = {}): Promise<void> {
+export async function proveRun(runDir: string, crateDir: string, options: { asWritten?: boolean; compiled?: RunFile[] } = {}): Promise<void> {
   // A current runtime records what it loaded; a stand-in run that loaded nothing records it as none.
   const runFile = path.join(runDir, "guided-sim-run.json");
   const run = JSON.parse(await readFile(runFile, "utf8")) as Record<string, unknown>;
@@ -25,7 +26,8 @@ export async function proveRun(runDir: string, crateDir: string, options: { asWr
     run_sha256: sha256Hex(await readFile(runFile)),
     crate: posix(path.relative(runDir, crateDir)) || ".",
     package: await cratePackageName(crateDir),
-    inputs_sha256: await crateInputsSha256(crateDir)
+    inputs_sha256: await crateInputsSha256(crateDir),
+    compiled: options.compiled ?? []
   };
   await writeFile(path.join(runDir, RUN_PROVENANCE_FILE), `${JSON.stringify(provenance, null, 2)}\n`, "utf8");
 }

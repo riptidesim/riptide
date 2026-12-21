@@ -285,7 +285,7 @@ function surfaceStaleBecause(
     return `${crate.newestSource?.relativePath ?? crate.relativePath} or another input of the crate changed after the run behind ${surface.relativePath}`;
   }
   if (provenance.changedFile) {
-    return `${provenance.changedFile} changed after the run behind ${surface.relativePath} loaded it`;
+    return `${provenance.changedFile} changed after the run behind ${surface.relativePath} used it`;
   }
   if (provenance.loadsUnrecorded) {
     return `the run behind ${surface.relativePath} did not record the programs and snapshots it loaded (a runtime from before runs recorded them)`;

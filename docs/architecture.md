@@ -227,8 +227,9 @@ simulation runs:
   `setup-gaps.json`); a risk surface whose summary carries no
   `guided_sim_provenance` (built before runs recorded it), whose bytes no
   longer match the hash its summary recorded, whose crate's inputs no
-  longer hash as they did when the run ran, or one of whose loaded programs
-  or account snapshots no longer hashes the same; or an assessment whose
+  longer hash as they did when the run ran, or one of whose compiled
+  sources, loaded programs or account snapshots no longer hashes the same;
+  or an assessment whose
   `reproduction.hashes.surface_sha256` and `summary_sha256` do not both
   match a current surface and the `campaign-summary.json` beside it, is
   reported as `sim-crate-stale`, `risk-surface-stale` or
@@ -465,15 +466,20 @@ text output without it is a debugging aid for contributors.
   `guided-sim-run.json`: the run's sha256, the path to the crate, its
   package name and a digest of the crate's inputs (manifests, lockfile,
   toolchain, `src/` and path dependencies such as the runtime, all the way
-  down, and the `[[sim.accounts]]` snapshots). The run itself records the
-  sha256 of every program `.so` and account snapshot it loaded, fork caches
-  included. A run whose every iteration errored records no provenance. These
-  check local freshness and consistency, not authenticity.
+  down, and the `[[sim.accounts]]` snapshots), and, from the dep-info cargo
+  writes beside the release binary, every source file the compiler read,
+  with its sha256: files an `include!`, `include_str!` or `#[path]` pulls in
+  from outside `src/` among them. The run itself records the sha256 of every
+  program `.so` and account snapshot it loaded, fork caches included. A run
+  whose every iteration errored records no provenance. These check local
+  freshness and consistency, not authenticity.
   Failures: `sim_crate_not_found`, `sim_sweep_invalid` (a `[sim.sweep]`
   block `sim lint` rejects), `sim_build_failed` (compiler output as
   `data.diagnostics`, cargo's exit code), `sim_run_failed` (the seed to
   replay as `data.failing_seed`), `sim_run_inputs_changed` (the crate's
-  inputs changed while it ran), `sim_runner_failed` (the runner stopped
+  inputs changed while it ran), `sim_run_sources_unknown` (cargo wrote no
+  dep-info for the crate's single binary, so the sources it was built from
+  cannot be recorded), `sim_runner_failed` (the runner stopped
   before any iteration failed), `sim_cargo_unavailable`.
 - **`sim run --firing-check`**: instead of the simulation, runs init and
   the flows on one seed, then, per invariant the sim's `#[violations]`
@@ -490,10 +496,11 @@ text output without it is a debugging aid for contributors.
   byte-identical to the ones the human path writes. The run must carry the
   `run-provenance.json` `sim run --out` wrote: the surface is attributed to
   the crate it names (`--sim` is optional and, when given, must be that
-  crate), only while the run file, the crate's inputs and every program and
-  snapshot the run loaded still hash as recorded. The summary carries that
-  provenance as `guided_sim_provenance` (the inputs digest, the run's sha256,
-  and the programs and snapshots it loaded). Failures:
+  crate), only while the run file, the crate's inputs, every source the
+  sim was compiled from and every program and snapshot the run loaded still
+  hash as recorded. The summary carries that provenance as
+  `guided_sim_provenance` (the inputs digest, the run's sha256, the compiled
+  sources, and the programs and snapshots it loaded). Failures:
   `sim_surface_run_not_found`, `sim_surface_run_malformed`,
   `sim_surface_run_unverified` (no provenance, or the run changed after it
   was written), `sim_surface_crate_mismatch`, `sim_surface_sweep_missing`,

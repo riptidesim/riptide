@@ -48,6 +48,8 @@ import {
   runPrograms,
   runSnapshots,
   changedRunFile,
+  compiledSources,
+  type RunFile,
   RUN_PROVENANCE_FILE,
   RUN_PROVENANCE_SCHEMA,
   type RunProvenance
@@ -573,6 +575,14 @@ export async function runSimSurface(
         `update the crate's riptide-sim dependency to this CLI's version, then ${rerunSweep}`
       );
     }
+    const changedSource = await changedRunFile(simDir, provenance.compiled);
+    if (changedSource) {
+      throw new SimCommandError(
+        `${changedSource} changed after this run's sim was compiled from it, so the run no longer reflects it`,
+        "sim_surface_run_stale",
+        rerunSweep
+      );
+    }
     const changed = await changedRunFile(simDir, [...(programs ?? []), ...(snapshots ?? [])]);
     if (changed) {
       throw new SimCommandError(
@@ -595,7 +605,8 @@ export async function runSimSurface(
         inputs_sha256: provenance.inputs_sha256,
         run_sha256: provenance.run_sha256,
         programs,
-        snapshots
+        snapshots,
+        compiled: provenance.compiled
       }
     });
     await emitCartographyRoot(artifacts, outDir);
@@ -722,6 +733,7 @@ async function runCargoSim(
   const provenanceDir = command === "sim run" && !firingCheck && options.out ? path.resolve(io.cwd, options.out) : null;
   const sourcesAtStart = provenanceDir ? await crateSourcesSha256(cwd) : null;
   let lockAfterBuild: string | null = null;
+  let compiledAfterBuild: Awaited<ReturnType<typeof compiledSources>> | null = null;
   let declaredSweep: SweepConfig | null;
   try {
     declaredSweep = await readSweepConfig(path.join(cwd, "Riptide.toml"));
@@ -779,7 +791,10 @@ async function runCargoSim(
       );
     }
     // The run is --locked: the lockfile the build resolved is the one it must end with.
-    if (provenanceDir) lockAfterBuild = await crateLockSha256(cwd);
+    if (provenanceDir) {
+      lockAfterBuild = await crateLockSha256(cwd);
+      compiledAfterBuild = await compiledSources(cwd);
+    }
     run = await cargo(args, "show-and-record");
   } catch (err) {
     const message = `failed to start cargo: ${errMessage(err)}`;
@@ -810,7 +825,23 @@ async function runCargoSim(
   // program that changed mid-run, or whose every iteration errored describes
   // no single version of the crate.
   if (provenanceDir && sourcesAtStart && run.code === 0 && !noneCompleted) {
-    const changed = await writeRunProvenance(provenanceDir, cwd, sourcesAtStart, lockAfterBuild);
+    if (compiledAfterBuild && "missing" in compiledAfterBuild) {
+      const error = {
+        code: "sim_run_sources_unknown",
+        message: `the run finished, but ${compiledAfterBuild.missing}, so nothing records which sources it was built from`,
+        next: `build the crate with plain \`cargo build --release\` (no other --target), then rerun \`riptide sim run ${simPath} --out ${options.out} --json\``
+      };
+      if (json) return fail(error, 2, { crate: cwd });
+      stderr(chalk.red(`riptide sim: ${error.message}\n`));
+      return 2;
+    }
+    const changed = await writeRunProvenance(
+      provenanceDir,
+      cwd,
+      sourcesAtStart,
+      lockAfterBuild,
+      compiledAfterBuild?.files ?? []
+    );
     if (changed) {
       const error = {
         code: "sim_run_inputs_changed",
@@ -1269,7 +1300,8 @@ async function writeRunProvenance(
   runDir: string,
   crateDir: string,
   sourcesAtStart: string,
-  lockAfterBuild: string | null
+  lockAfterBuild: string | null,
+  compiled: RunFile[]
 ): Promise<boolean> {
   let runBytes: Buffer;
   try {
@@ -1280,6 +1312,7 @@ async function writeRunProvenance(
   }
   if ((await crateSourcesSha256(crateDir)) !== sourcesAtStart) return true;
   if ((await crateLockSha256(crateDir)) !== lockAfterBuild) return true;
+  if ((await changedRunFile(crateDir, compiled)) !== null) return true;
   // Recorded after the run: the fork snapshots it fetched and the lockfile
   // the build resolved are what a rerun would use.
   const provenance: RunProvenance = {
@@ -1287,7 +1320,8 @@ async function writeRunProvenance(
     run_sha256: sha256Hex(runBytes),
     crate: posix(path.relative(runDir, crateDir)) || ".",
     package: await cratePackageName(crateDir),
-    inputs_sha256: await crateInputsSha256(crateDir)
+    inputs_sha256: await crateInputsSha256(crateDir),
+    compiled
   };
   await writeFile(path.join(runDir, RUN_PROVENANCE_FILE), `${JSON.stringify(provenance, null, 2)}\n`, "utf8");
   return false;

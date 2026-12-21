@@ -473,6 +473,20 @@ test("sim surface attributes a run only to the unchanged crate that produced it"
     /pool\.json changed after this run loaded it/
   );
 
+  // A source compiled in from outside src/, edited after the run.
+  const included = await tempRepo("surface-included-source");
+  await writeGuidedSimWorkspace(included);
+  const includedCrate = path.join(included, ".riptide", "sim");
+  await writeFile(path.join(included, ".riptide", "strategy.rs"), "// v1\n");
+  const strategy = { path: "../strategy.rs", sha256: createHash("sha256").update("// v1\n").digest("hex") };
+  await proveRun(runDir(included), includedCrate, { compiled: [strategy] });
+  assertSuccess(await surface(included), "sim surface");
+  await writeFile(path.join(included, ".riptide", "strategy.rs"), "// v2\n");
+  assert.match(
+    assertFailure(await surface(included), "sim surface", "sim_surface_run_stale", 2).error!.message,
+    /strategy\.rs changed after this run's sim was compiled from it/
+  );
+
   // Crate A's run handed to crate B.
   const other = await tempRepo("surface-other-crate");
   await writeGuidedSimWorkspace(other);
