@@ -9,6 +9,21 @@ export interface GuidedSimSkip {
   count: number;
 }
 
+/** What the checks after every flow step found for one invariant, across a sweep's completed runs. */
+export interface GuidedSimStepCheck {
+  invariant: string;
+  /** Runs in which it was judged after at least one flow step. */
+  runs: number;
+  /** Runs in which it broke after some flow step. */
+  breached_runs: number;
+  /** The flow step it first broke at, over the runs it broke in; null when it never broke. */
+  first_breach_step: { min: number; median: number; max: number } | null;
+  /** Runs in which it broke and held again by the last step judged. */
+  recovered_runs: number;
+  /** Runs in which it could not be judged at any step (an account it reads never existed). */
+  unjudged_runs: number;
+}
+
 export interface GuidedSimRefusal {
   /** The instruction refused, by IDL name (its label when the runtime named none). */
   instruction: string;
@@ -120,6 +135,11 @@ export interface CampaignSummaryJson {
    * sent, most frequent first. Absent when none were skipped.
    */
   guided_sim_skips?: GuidedSimSkip[];
+  /**
+   * Additive, optional: for each invariant declared `check = "every_step"`,
+   * what the checks after every flow step found. Absent when none was.
+   */
+  guided_sim_step_checks?: GuidedSimStepCheck[];
   /**
    * Additive, optional: the execution-honesty gate report for a guided-sim
    * sweep (positive control / lifecycle-executed / determinism). Set only by the

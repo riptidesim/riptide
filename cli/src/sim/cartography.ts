@@ -15,7 +15,8 @@ import type {
   CampaignRetentionManifest,
   CampaignParameterSummary,
   GuidedSimRefusal,
-  GuidedSimSkip
+  GuidedSimSkip,
+  GuidedSimStepCheck
 } from "../campaign/aggregation.js";
 import { AXIS_CONTROLS, type AxisControl, type JsonScalar, type ParameterDistribution, type RetentionLabel } from "../campaign/schema.js";
 import {
@@ -211,6 +212,10 @@ interface GuidedSimIteration {
   parameters?: Record<string, number>;
   metrics?: Record<string, number>;
   invariant_fires?: string[];
+  /** Each change in what the checks after every flow step found. */
+  invariant_steps?: Array<{ invariant: string; step: number; outcome: "held" | "breached" | "unavailable" }>;
+  /** The invariants judged after flow steps; one with no `invariant_steps` entry held throughout. */
+  step_checked_invariants?: string[];
   /** Persona actions skipped before sending, by instruction: an account they read was gone. */
   skipped?: Record<string, number>;
   tx_outcomes?: GuidedSimTxOutcome[];
@@ -560,6 +565,45 @@ export function skippedActions(runDoc: GuidedSimRunDocument): GuidedSimSkip[] {
     .sort((a, b) => b.count - a.count || compareCodePoints(a.instruction, b.instruction));
 }
 
+/**
+ * For each invariant judged after flow steps, across the completed runs: how
+ * often it broke, the step it first broke at, how often it recovered, and how
+ * often it could never be judged. A run that errored is no evidence either way.
+ */
+export function stepChecks(runDoc: GuidedSimRunDocument): GuidedSimStepCheck[] {
+  const tallies = new Map<string, { runs: number; breached: number[]; recovered: number; unjudged: number }>();
+  for (const iteration of runDoc.iterations) {
+    if (iterationStatus(iteration) === "error") continue;
+    for (const invariant of iteration.step_checked_invariants ?? []) {
+      const tally = tallies.get(invariant) ?? { runs: 0, breached: [], recovered: 0, unjudged: 0 };
+      tally.runs += 1;
+      const changes = (iteration.invariant_steps ?? []).filter((entry) => entry.invariant === invariant);
+      const firstBreach = changes.find((entry) => entry.outcome === "breached");
+      if (firstBreach) {
+        tally.breached.push(firstBreach.step);
+        if (changes[changes.length - 1]!.outcome === "held") tally.recovered += 1;
+      }
+      if (changes.length === 1 && changes[0]!.outcome === "unavailable" && changes[0]!.step === 0) tally.unjudged += 1;
+      tallies.set(invariant, tally);
+    }
+  }
+  return [...tallies]
+    .sort(([a], [b]) => compareCodePoints(a, b))
+    .map(([invariant, tally]) => {
+      const steps = [...tally.breached].sort((a, b) => a - b);
+      return {
+        invariant,
+        runs: tally.runs,
+        breached_runs: steps.length,
+        first_breach_step: steps.length
+          ? { min: steps[0]!, median: median(steps)!, max: steps[steps.length - 1]! }
+          : null,
+        recovered_runs: tally.recovered,
+        unjudged_runs: tally.unjudged
+      };
+    });
+}
+
 export function refusedTransactions(runDoc: GuidedSimRunDocument): GuidedSimRefusal[] {
   const groups = new Map<string, { refusal: GuidedSimRefusal; actors: Set<string> }>();
   for (const iteration of runDoc.iterations) {
@@ -716,6 +760,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     ...withDefined("guided_sim_actors", exercisedActors(input.runDoc)),
     ...refusalsField(refusedTransactions(input.runDoc)),
     ...withNonEmpty("guided_sim_skips", skippedActions(input.runDoc)),
+    ...withNonEmpty("guided_sim_step_checks", stepChecks(input.runDoc)),
     ...(input.runDoc.flows_per_iteration !== undefined
       ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
       : {}),

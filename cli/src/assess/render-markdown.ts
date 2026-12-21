@@ -167,6 +167,22 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
     }
     lines.push("");
   }
+  if (model.scope.step_checks) {
+    lines.push(
+      "Invariants checked after every flow step as well as at the end. A break between flows counts as a failed run even when a later flow repaired it:",
+      "",
+      "| Invariant | Runs checked | Broke in | First broke after step | Recovered by the last step | Never checkable |",
+      "| --- | --- | --- | --- | --- | --- |"
+    );
+    for (const check of model.scope.step_checks) {
+      const first = check.first_breach_step;
+      const at = first ? (first.min === first.max ? `${first.min}` : `${first.min}–${first.max} (median ${first.median})`) : "—";
+      lines.push(
+        `| \`${check.invariant}\` | ${check.runs} | ${check.breached_runs} | ${at} | ${check.recovered_runs} | ${check.unjudged_runs} |`
+      );
+    }
+    lines.push("");
+  }
   lines.push("### Out of scope", "");
   pushBullets(model.scope.out_of_scope, "No out-of-scope surfaces were declared.", lines);
   lines.push("### Claim boundary", "");

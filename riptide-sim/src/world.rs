@@ -85,6 +85,9 @@ pub struct World {
     /// one entry each time an invariant's outcome differs from its last one
     /// (an invariant starts out holding). Empty when no step is checked.
     iteration_invariant_steps: Vec<InvariantStep>,
+    /// Per-iteration invariants judged after at least one flow step, sorted:
+    /// one here with no entry in `iteration_invariant_steps` held throughout.
+    iteration_step_checked: Vec<String>,
     /// Per-iteration persona actions skipped before sending, by the
     /// instruction they would have sent: an account they read was gone.
     iteration_skips: BTreeMap<String, u64>,
@@ -177,6 +180,7 @@ impl World {
             iteration_metrics: BTreeMap::new(),
             iteration_invariant_fires: Vec::new(),
             iteration_invariant_steps: Vec::new(),
+            iteration_step_checked: Vec::new(),
             iteration_skips: BTreeMap::new(),
             loaded_programs: BTreeMap::new(),
             loaded_snapshots: BTreeMap::new(),
@@ -236,6 +240,12 @@ impl World {
         if outcome == StepOutcome::Breached {
             self.record_invariant_fire(invariant);
         }
+        if let Err(at) = self
+            .iteration_step_checked
+            .binary_search_by(|name| name.as_str().cmp(invariant))
+        {
+            self.iteration_step_checked.insert(at, invariant.to_owned());
+        }
         if outcome != previous {
             self.iteration_invariant_steps.push(InvariantStep {
                 invariant: invariant.to_owned(),
@@ -247,6 +257,10 @@ impl World {
 
     pub fn iteration_invariant_steps(&self) -> &[InvariantStep] {
         &self.iteration_invariant_steps
+    }
+
+    pub fn iteration_step_checked(&self) -> &[String] {
+        &self.iteration_step_checked
     }
 
     pub fn iteration_parameters(&self) -> &BTreeMap<String, f64> {

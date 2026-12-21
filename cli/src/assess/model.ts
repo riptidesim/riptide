@@ -8,7 +8,8 @@ import type {
   CampaignRetentionRiskSignals,
   CampaignSummaryJson,
   GuidedSimRefusal,
-  GuidedSimSkip
+  GuidedSimSkip,
+  GuidedSimStepCheck
 } from "../campaign/aggregation.js";
 import type {
   RiskSurfaceAxis,
@@ -307,6 +308,8 @@ export interface AssessmentScope {
   refusals?: GuidedSimRefusal[];
   /** Persona actions skipped before sending because an account they read was gone; absent when none. */
   skips?: GuidedSimSkip[];
+  /** What the checks after every flow step found, per invariant declared `every_step`; absent when none. */
+  step_checks?: GuidedSimStepCheck[];
 }
 
 /** One coverage-matrix row. */
@@ -2564,7 +2567,10 @@ function resolveScope(
     ...(isGuidedSimDerived(summary) && summary.guided_sim_refusals?.length
       ? { refusals: summary.guided_sim_refusals }
       : {}),
-    ...(isGuidedSimDerived(summary) && summary.guided_sim_skips?.length ? { skips: summary.guided_sim_skips } : {})
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_skips?.length ? { skips: summary.guided_sim_skips } : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_step_checks?.length
+      ? { step_checks: summary.guided_sim_step_checks }
+      : {})
   };
 }
 

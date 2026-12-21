@@ -538,6 +538,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let metrics = world.iteration_metrics().clone();
         let invariant_fires = world.iteration_invariant_fires().to_vec();
         let invariant_steps = world.iteration_invariant_steps().to_vec();
+        let step_checked_invariants = world.iteration_step_checked().to_vec();
         let skipped = world.iteration_skips().clone();
         let programs = world.loaded_programs().clone();
         let snapshots = world.loaded_snapshots().clone();
@@ -576,6 +577,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 metrics,
                 invariant_fires,
                 invariant_steps,
+                step_checked_invariants,
                 skipped,
             },
         }
@@ -980,6 +982,10 @@ struct GuidedSimIterationArtifact {
     /// a breach, then a recovery, reads as two entries.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     invariant_steps: Vec<crate::world::InvariantStep>,
+    /// The invariants judged after flow steps this iteration; one with no
+    /// entry in `invariant_steps` held at every step.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    step_checked_invariants: Vec<String>,
     /// Persona actions skipped before sending, by instruction: an account
     /// they read was gone. An instruction only ever skipped was never tested.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -2402,6 +2408,10 @@ mod tests {
         assert_eq!(artifact["dispatched_flows"], 4);
         assert_eq!(
             artifact["invariant_fires"],
+            serde_json::json!(["level_floor"])
+        );
+        assert_eq!(
+            artifact["step_checked_invariants"],
             serde_json::json!(["level_floor"])
         );
         assert_eq!(

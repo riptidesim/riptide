@@ -643,3 +643,72 @@ test("sim cartography: invariant failures along an adversary axis are needs_fix,
     await rm(root, { recursive: true, force: true });
   }
 });
+
+/**
+ * The synthetic sweep with `solvency` checked after every flow step: the
+ * 300-bps runs that fire break at step 2 and recover at step 4; the 500-bps
+ * runs break at step 1 and stay broken; one 0-bps run never has the account it
+ * reads; the rest hold throughout.
+ */
+function stepCheckedDoc(): GuidedSimRunDocument {
+  const doc = syntheticSweepDoc();
+  for (const iteration of doc.iterations) {
+    const bps = (iteration.parameters as Record<string, number>).rate_shock_bps;
+    const fired = (iteration.invariant_fires ?? []).length > 0;
+    iteration.step_checked_invariants = ["solvency"];
+    if (fired && bps === 300) {
+      iteration.invariant_steps = [
+        { invariant: "solvency", step: 2, outcome: "breached" },
+        { invariant: "solvency", step: 4, outcome: "held" }
+      ];
+    } else if (fired) {
+      iteration.invariant_steps = [{ invariant: "solvency", step: 1, outcome: "breached" }];
+    } else if (bps === 0 && iteration.iteration === 0) {
+      iteration.invariant_steps = [{ invariant: "solvency", step: 0, outcome: "unavailable" }];
+    }
+  }
+  return doc;
+}
+
+test("sim cartography: the summary says, per step-checked invariant, where it first broke and whether it recovered", () => {
+  const { campaignSummary } = buildCartographyArtifacts({ runDoc: stepCheckedDoc(), sweep: SWEEP, cartography: CARTO });
+  // 12 runs, one errored (100 bps, seed 2) and left out: 11 checked.
+  assert.deepEqual(campaignSummary.guided_sim_step_checks, [
+    {
+      invariant: "solvency",
+      runs: 11,
+      breached_runs: 4,
+      first_breach_step: { min: 1, median: 1, max: 2 },
+      recovered_runs: 1,
+      unjudged_runs: 1
+    }
+  ]);
+  // A sweep with no step checks carries no such field.
+  const plain = buildCartographyArtifacts({ runDoc: syntheticSweepDoc(), sweep: SWEEP, cartography: CARTO });
+  assert.equal(plain.campaignSummary.guided_sim_step_checks, undefined);
+});
+
+test("sim cartography: the Assessment shows what the checks after every flow step found", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-steps-"));
+  let markdown: string;
+  try {
+    await emitCartographyRoot(
+      buildCartographyArtifacts({
+        runDoc: stepCheckedDoc(),
+        sweep: SWEEP,
+        cartography: CARTO,
+        positiveControl: { parameter: "rate_shock_bps", value: 0 },
+        lifecycle: { required_flows: ["open_swap", "settle_period", "liquidate_position"] }
+      }),
+      root
+    );
+    let stdout = "";
+    const exitCode = await runAssess(root, {}, { stdoutWrite: (chunk) => (stdout += chunk), stderrWrite: () => {}, color: false });
+    assert.equal(exitCode, 0, stdout);
+    markdown = await readFile(path.join(root, "assessment.md"), "utf8");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+  assert.match(markdown, /Invariants checked after every flow step as well as at the end\./);
+  assert.match(markdown, /\| `solvency` \| 11 \| 4 \| 1–2 \(median 1\) \| 1 \| 1 \|/);
+});
