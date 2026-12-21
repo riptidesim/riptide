@@ -80,11 +80,65 @@ export async function readAnchorProgramFacts(idlPath: string): Promise<AnchorPro
   if (!root) return NO_ANCHOR_FACTS;
   const instructions = await idlInstructionNames(idlPath);
   if (instructions.length === 0) return NO_ANCHOR_FACTS;
-  const files = await rustFiles(path.join(root, "programs"));
+  const program = await targetProgramDir(root, await idlProgramName(idlPath));
+  if (!program) return NO_ANCHOR_FACTS;
+  const files = await rustFiles(program);
   return readAnchorFacts(
     await Promise.all(files.map((file) => readFile(file, "utf8").catch(() => ""))),
     instructions
   );
+}
+
+async function idlProgramName(idlPath: string): Promise<string | undefined> {
+  try {
+    const idl = JSON.parse(await readFile(idlPath, "utf8")) as { name?: unknown; metadata?: { name?: unknown } };
+    const name = idl.metadata?.name ?? idl.name;
+    return typeof name === "string" ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The program crate under `programs/` the IDL describes: the one whose package
+ * or lib name (or, without a Cargo.toml, directory name) is the IDL's program
+ * name, `-` and `_` alike. A workspace with one program uses it. Otherwise
+ * `undefined`: two programs can each declare an `Initialize` struct, and facts
+ * read from the wrong one would name the wrong creator.
+ */
+async function targetProgramDir(root: string, programName: string | undefined): Promise<string | undefined> {
+  const programsDir = path.join(root, "programs");
+  let entries;
+  try {
+    entries = (await readdir(programsDir, { withFileTypes: true })).filter((entry) => entry.isDirectory());
+  } catch {
+    return undefined;
+  }
+  const dirs = entries.map((entry) => path.join(programsDir, entry.name));
+  if (programName) {
+    const wanted = crateKey(programName);
+    const matches = [];
+    for (const dir of dirs) {
+      const names = [path.basename(dir), ...(await crateNames(path.join(dir, "Cargo.toml")))];
+      if (names.some((name) => crateKey(name) === wanted)) matches.push(dir);
+    }
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) return undefined;
+  }
+  return dirs.length === 1 ? dirs[0] : undefined;
+}
+
+async function crateNames(manifest: string): Promise<string[]> {
+  try {
+    const raw = await readFile(manifest, "utf8");
+    return [...raw.matchAll(/^\s*name\s*=\s*"([^"]+)"/gm)].map((match) => match[1]!);
+  } catch {
+    return [];
+  }
+}
+
+function crateKey(name: string): string {
+  return name.replace(/-/g, "_").toLowerCase();
 }
 
 async function idlInstructionNames(idlPath: string): Promise<string[]> {

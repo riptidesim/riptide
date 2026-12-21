@@ -137,6 +137,34 @@ async function fundraiserRepo(): Promise<string> {
   return root;
 }
 
+test("in a workspace with two programs, facts come only from the program the IDL describes", async () => {
+  const root = await fundraiserRepo();
+  // A second program whose `Initialize` creates nothing: read by mistake, it
+  // would hide that the fundraiser's `initialize` creates the vault.
+  await mkdir(path.join(root, "programs", "other", "src"), { recursive: true });
+  await writeFile(
+    path.join(root, "programs", "other", "src", "lib.rs"),
+    [
+      "use anchor_lang::prelude::*;",
+      "#[program]",
+      "pub mod other {",
+      "    pub fn initialize(_ctx: Context<Initialize>) -> Result<()> { Ok(()) }",
+      "}",
+      "#[derive(Accounts)]",
+      "pub struct Initialize<'info> {",
+      "    pub maker: Signer<'info>,",
+      "}",
+      ""
+    ].join("\n")
+  );
+  await writeFile(path.join(root, "programs", "fundraiser", "Cargo.toml"), '[package]\nname = "fundraiser"\n');
+  await writeFile(path.join(root, "programs", "other", "Cargo.toml"), '[package]\nname = "other"\n');
+
+  const facts = await readAnchorProgramFacts(path.join(root, "target", "idl", "fundraiser.json"));
+  const created = accountsCreatedByInstruction(facts);
+  assert.ok(created.get("initialize")?.has("vault"), JSON.stringify([...(created.get("initialize") ?? [])]));
+});
+
 test("the Anchor workspace is found from the IDL path", async () => {
   const root = await fundraiserRepo();
   const facts = await readAnchorProgramFacts(path.join(root, "target", "idl", "fundraiser.json"));
