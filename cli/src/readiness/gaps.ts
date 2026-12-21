@@ -56,8 +56,11 @@ interface ReadinessFacts {
   unrunCratePaths: string[];
   riskSurfacePaths: string[];
   assessmentPaths: string[];
-  /** The least advanced sim crate, whose next step is the workspace's, and its current surface. */
-  focus: { crate: string; surface?: string } | null;
+  /**
+   * The least advanced sim crate, whose next step is the workspace's, its
+   * current surface, and the flows per iteration its last sweep ran.
+   */
+  focus: { crate: string; surface?: string; flows?: number } | null;
   /** Where the next Assessment goes. */
   nextAssessmentDir: string;
   /** Outputs that exist but were made from inputs that have changed since. */
@@ -196,6 +199,7 @@ function collectFacts(inspection: ReadinessInspection): ReadinessFacts {
       ? {
           crate: focus.crate.relativePath,
           ...(focus.surfaces[0] ? { surface: focus.surfaces[0].relativePath } : {}),
+          ...(focus.lastFlows !== undefined ? { flows: focus.lastFlows } : {}),
         }
       : null,
     nextAssessmentDir: nextAssessmentDir(allAssessments.map((assessment) => assessment.relativePath)),
@@ -214,6 +218,8 @@ interface CrateStage {
   staleSurface?: { output: string; changed: string };
   /** Assessments built from one of `surfaces` and the summary beside it. */
   assessments: string[];
+  /** Flows per iteration of this crate's last sweep, current or not. */
+  lastFlows?: number;
 }
 
 /**
@@ -231,10 +237,12 @@ function crateStage(
   allSurfaces: ReadinessRiskSurfaceInspection[],
   allAssessments: ReadinessAssessmentInspection[]
 ): CrateStage {
-  const changed = simCrateChangedInput(crate);
-  if (changed) return { crate, rank: 0, changed, surfaces: [], assessments: [] };
   const dir = path.posix.dirname(crate.relativePath);
   const own = allSurfaces.filter((surface) => surface.simCrateDir === dir);
+  const flows = own.find((surface) => surface.flowsPerIteration !== undefined)?.flowsPerIteration;
+  const lastFlows = flows !== undefined ? { lastFlows: flows } : {};
+  const changed = simCrateChangedInput(crate);
+  if (changed) return { crate, rank: 0, changed, surfaces: [], assessments: [], ...lastFlows };
   const surfaces = own.filter((surface) => surfaceStaleBecause(surface, crate) === undefined);
   if (surfaces.length === 0) {
     const first = own[0];
@@ -244,6 +252,7 @@ function crateStage(
       surfaces,
       ...(first ? { staleSurface: { output: first.relativePath, changed: surfaceStaleBecause(first, crate)! } } : {}),
       assessments: [],
+      ...lastFlows,
     };
   }
   const assessments = allAssessments
@@ -256,7 +265,7 @@ function crateStage(
       )
     )
     .map((assessment) => assessment.relativePath);
-  return { crate, rank: assessments.length > 0 ? 3 : 2, surfaces, assessments };
+  return { crate, rank: assessments.length > 0 ? 3 : 2, surfaces, assessments, ...lastFlows };
 }
 
 /** Why a crate's surface no longer reflects it, as the clause after "so"; undefined while it does. */
@@ -504,6 +513,8 @@ function buildNextActions(facts: ReadinessFacts, reasons: ReadinessReason[]): Re
   const runDir = `${simDir}/artifacts/sweep`;
   const surfaceDir = facts.focus?.surface ? path.posix.dirname(facts.focus.surface) : runDir;
   const generateDir = simDir === ".riptide/sim" ? "" : ` --dir ${simDir}`;
+  // A rerun repeats the last sweep's flows: fewer can leave a required flow unrun.
+  const flowsFlag = facts.focus?.flows !== undefined ? ` --flows ${facts.focus.flows}` : "";
 
   for (const reason of reasons) {
     switch (reason.code) {
@@ -534,7 +545,7 @@ function buildNextActions(facts: ReadinessFacts, reasons: ReadinessReason[]): Re
       case "risk-surface-stale":
         add(
           "surface",
-          `Run \`riptide sim run ${simDir} --out ${runDir} --json\`, then \`riptide sim surface ${runDir} --sim ${simDir} --out ${runDir} --json\`.`
+          `Run \`riptide sim run ${simDir}${flowsFlag} --out ${runDir} --json\`, then \`riptide sim surface ${runDir} --sim ${simDir} --out ${runDir} --json\`.`
         );
         break;
       case "assessment-missing":

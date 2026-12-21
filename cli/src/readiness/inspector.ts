@@ -233,6 +233,8 @@ export interface ReadinessRiskSurfaceInspection extends ReadinessArtifact {
   summarySha256?: string;
   /** Root-relative directory of the sim crate whose sweep built it, when its summary names one. */
   simCrateDir?: string;
+  /** Flows per iteration of the sweep behind it, so a rerun repeats it. */
+  flowsPerIteration?: number;
   /**
    * What `sim surface` verified the run came from, read from the summary, and
    * whether the files still agree: absent for a surface built before
@@ -1359,6 +1361,7 @@ async function inspectRiskSurfaces(rootPath: string, riptidePath: string): Promi
         sha256,
         ...(summary ? { summarySha256: createHash("sha256").update(summary).digest("hex") } : {}),
         ...(crateDir !== undefined ? { simCrateDir: relativeToRoot(rootPath, crateDir) } : {}),
+        ...(parsed.flowsPerIteration !== undefined ? { flowsPerIteration: parsed.flowsPerIteration } : {}),
         ...(provenance ? { provenance } : {}),
       });
     } catch {
@@ -1370,6 +1373,7 @@ async function inspectRiskSurfaces(rootPath: string, riptidePath: string): Promi
 
 interface SummaryFields {
   crate?: string;
+  flowsPerIteration?: number;
   surfaceSha256?: string;
   provenance?: { inputs_sha256: string; programs: Array<{ path: string; sha256: string }> | null };
 }
@@ -1383,6 +1387,8 @@ function summaryFields(text: string): SummaryFields {
   }
   const fields: SummaryFields = {};
   if (typeof parsed.guided_sim_crate === "string") fields.crate = parsed.guided_sim_crate;
+  const flows = parsed.guided_sim_flows_per_iteration;
+  if (typeof flows === "number" && Number.isInteger(flows) && flows > 0) fields.flowsPerIteration = flows;
   const honesty = asRecord(parsed.execution_honesty);
   if (typeof honesty?.surface_sha256 === "string") fields.surfaceSha256 = honesty.surface_sha256;
   const provenance = asRecord(parsed.guided_sim_provenance);

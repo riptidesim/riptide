@@ -230,10 +230,16 @@ test("a sim whose programs all come from fork snapshots reaches L5; one from a r
 test("a surface without verified provenance, or edited after it was built, does not count", async () => {
   const legacy = await repoAtStage("sim");
   await put(path.join(legacy, ".riptide", "runs", "sweep", "risk-surface.json"), JSON.stringify({ surface_digest: "abc" }), 2);
-  await put(path.join(legacy, ".riptide", "runs", "sweep", "campaign-summary.json"), JSON.stringify({ guided_sim_crate: "../../sim" }), 2);
+  await put(
+    path.join(legacy, ".riptide", "runs", "sweep", "campaign-summary.json"),
+    JSON.stringify({ guided_sim_crate: "../../sim", guided_sim_flows_per_iteration: 6 }),
+    2
+  );
   const old = (await inspectAndAnalyzeReadiness(legacy)).report;
   assert.equal(old.support.current, "L4");
   assert.match(old.support.partialReasons.find((r) => r.code === "risk-surface-stale")!.message, /was built before runs recorded which crate and inputs produced them/);
+  // The rebuild repeats the old sweep's flows, so a flow it needed still runs.
+  assert.match(old.nextActions[0]!.action, /riptide sim run \.riptide\/sim --flows 6 --out \.riptide\/sim\/artifacts\/sweep --json/);
 
   const edited = await repoAtStage("surface");
   await put(path.join(edited, ".riptide", "runs", "sweep", "risk-surface.json"), JSON.stringify({ surface_digest: "hand-edited" }), 2);
