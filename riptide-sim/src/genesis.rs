@@ -286,9 +286,68 @@ fn pubkey_of(bytes: &[u8]) -> Pubkey {
     Pubkey::new_from_array(bytes.try_into().expect("32 bytes"))
 }
 
+/// A recipe number the run's sweep sets (`{ sweep = "<axis>", scale, default }`):
+/// the swept value times `scale`, rounded down, or `default` times `scale` in
+/// a run that sweeps nothing. A run that sweeps other axes is an error rather
+/// than the default, so a misspelt axis cannot leave every coordinate equal.
+pub fn swept<T: TryFrom<u64>>(world: &World, axis: &str, scale: f64, default: f64) -> Result<T> {
+    let value = match world.sweep_value(axis) {
+        Some(value) => value,
+        None if world.iteration_parameters().is_empty() => default,
+        None => {
+            let swept: Vec<&str> = world
+                .iteration_parameters()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            bail!(
+                "the recipe reads the sweep axis `{axis}`, but this run sweeps {}: name `{axis}` in [sim.sweep] in Riptide.toml, or fix the recipe's `sweep`",
+                swept.join(", ")
+            );
+        }
+    };
+    let scaled = (value * scale).floor();
+    if !(0.0..=u64::MAX as f64).contains(&scaled) {
+        bail!("sweep axis `{axis}` = {value} times {scale} is {scaled}, which is not an unsigned integer");
+    }
+    // In range by the check above; the cast saturates at the top.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let whole = scaled as u64;
+    T::try_from(whole).map_err(|_| {
+        anyhow::anyhow!(
+            "sweep axis `{axis}` = {value} times {scale} is {whole}, too large for {}",
+            std::any::type_name::<T>()
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swept_value_scales_the_coordinate_and_refuses_an_axis_the_run_does_not_sweep() {
+        let mut world = World::default();
+        assert_eq!(
+            swept::<u64>(&world, "taker_funding_pct", 2_500_000.0, 150.0).unwrap(),
+            375_000_000
+        );
+        world.record_parameter("taker_funding_pct", 99.5);
+        assert_eq!(
+            swept::<u64>(&world, "taker_funding_pct", 2_500_000.0, 150.0).unwrap(),
+            248_750_000
+        );
+        assert_eq!(
+            swept::<u16>(&world, "taker_funding_pct", 1000.0, 0.0)
+                .unwrap_err()
+                .to_string(),
+            "sweep axis `taker_funding_pct` = 99.5 times 1000 is 99500, too large for u16"
+        );
+        assert_eq!(
+            swept::<u64>(&world, "taker_fundng_pct", 1.0, 150.0).unwrap_err().to_string(),
+            "the recipe reads the sweep axis `taker_fundng_pct`, but this run sweeps taker_funding_pct: name `taker_fundng_pct` in [sim.sweep] in Riptide.toml, or fix the recipe's `sweep`"
+        );
+    }
 
     #[test]
     fn a_binding_is_per_actor_and_instruction_and_checked_against_a_derivation() {

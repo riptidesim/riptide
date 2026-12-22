@@ -209,6 +209,14 @@ from = "@pool.pool"
 - **Values.** `args` gives every instruction argument; `args_for` overrides
   them per actor. `{ gen = "pubkey", name = "amm_id" }` names a value
   generated from the seed, so each iteration's setup is reproducible.
+- **Swept values.** A token account's `amount`, an actor's `lamports` or an
+  unsigned integer arg can come from the sweep:
+  `amount = { sweep = "taker_funding_pct", scale = 20_000, default = 150 }`
+  is the run's `taker_funding_pct` coordinate times 20 000, rounded down, so
+  with an offer asking 2 000 000, `100` funds a taker exactly. `default` is
+  used only in a run that sweeps nothing; a run that sweeps a different axis
+  fails setup naming both, so a misspelt axis cannot leave every coordinate
+  the same. Declare the axis in `[sim.sweep]` in the crate's `Riptide.toml`.
 - **Checks.** Each `expect` entry checks an account after its step
   (`exists`, `closed`, `owner = "program" | "token" | "system"`, `mint`,
   `authority`, `amount`, `amount_gt`). Write one for every account a later

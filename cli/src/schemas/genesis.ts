@@ -15,13 +15,24 @@ export type GenesisAddress = z.infer<typeof AddressSchema>;
 
 const GeneratedSchema = z.object({ gen: z.enum(["pubkey", "u64"]), name: Ident }).strict();
 const ValueRefSchema = z.object({ ref: z.string().min(1) }).strict();
-const StepArgSchema = z.union([ArgLiteralSchema, GeneratedSchema, ValueRefSchema]);
+/**
+ * A number the run's `[sim.sweep]` sets: the swept value times `scale`,
+ * rounded down, or `default` times `scale` in a run that sweeps nothing.
+ */
+const SweptSchema = z.object({
+  sweep: Ident,
+  scale: z.number().positive().default(1),
+  default: z.number().nonnegative()
+}).strict();
+export type GenesisSwept = z.infer<typeof SweptSchema>;
+const AmountSchema = z.union([ArgLiteralSchema, SweptSchema]);
+const StepArgSchema = z.union([ArgLiteralSchema, GeneratedSchema, ValueRefSchema, SweptSchema]);
 export type GenesisArg = z.infer<typeof StepArgSchema>;
 
 const ActorSchema = z.object({
   id: Ident,
   persona: z.string().min(1),
-  lamports: ArgLiteralSchema.optional()
+  lamports: AmountSchema.optional()
 }).strict();
 
 const MintFixtureSchema = z.object({
@@ -40,7 +51,7 @@ const TokenAccountFixtureSchema = z.object({
   address: z.string().min(1).optional(),
   for_each: z.array(z.string().min(1)).optional(),
   owner: z.string().min(1),
-  amount: ArgLiteralSchema.default(0)
+  amount: AmountSchema.default(0)
 }).strict();
 
 const FixtureSchema = z.discriminatedUnion("kind", [MintFixtureSchema, TokenAccountFixtureSchema]);
@@ -201,7 +212,7 @@ export function genesisProblems(
     const definedHere = new Set<string>();
     for (const [at, args] of argSets) {
       for (const [arg, value] of Object.entries(args)) {
-        if (typeof value !== "object") continue;
+        if (typeof value !== "object" || "sweep" in value) continue;
         if ("gen" in value) {
           if (scope.generated.has(value.name) || definedHere.has(value.name)) {
             problems.push(`${at}.${arg}: generated value \`${value.name}\` is already defined`);

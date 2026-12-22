@@ -73,3 +73,12 @@ test("a binding cannot sign for the acting actor", () => {
     "genesis.bindings[0].accounts.trader: `trader` is a signer seat of `swap_exact_tokens_for_tokens`, which the acting actor fills; a binding cannot sign for it"
   ]);
 });
+
+test("a swept value gives only an unsigned integer arg", () => {
+  const raw = tokenSwap();
+  const [amm] = steps(raw);
+  amm!.args = { id: { sweep: "pool_id", default: 1 }, fee: { sweep: "fee_bps", default: 30 } };
+  assert.deepEqual(problems(raw), [
+    "genesis.steps[0] (`amm`).args.id: a swept value is an unsigned integer, so it cannot give the IDL type pubkey"
+  ]);
+});

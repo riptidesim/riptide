@@ -11,6 +11,7 @@ import { compileRecipe } from "../src/sim/render-genesis.js";
 import { renderExecutor } from "../src/sim/render-flows.js";
 import { renderMain } from "../src/sim/render-main.js";
 import { parseToml } from "../src/toml.js";
+import { recipeIdlProblems } from "../src/sim/recipe-idl.js";
 
 const FIXTURES = path.resolve(process.cwd(), "..", "fixtures");
 const IDL = GenericIdlSchema.parse(JSON.parse(readFileSync(path.join(FIXTURES, "idls", "swap_example.json"), "utf8")));
@@ -100,4 +101,23 @@ test("the fundraiser recipe names the maker refund cannot derive, and leaves the
   const contribute = executor.slice(executor.indexOf("fn build_contribute("), executor.indexOf("fn exec_contribute("));
   assert.doesNotMatch(contribute, /require_account/);
   assert.match(executor, /maker: match self\.bindings\.get\(actor, "refund", "maker"\)/);
+});
+
+test("a recipe amount the sweep sets reads the run's coordinate, and only an unsigned arg can be swept", () => {
+  const { compiled } = escrow((raw) => {
+    const b = raw.genesis.fixtures!.find((fixture) => fixture.id === "b_ata")!;
+    b.amount = { sweep: "taker_funding_pct", scale: 20_000, default: 150 };
+  });
+  assert.deepEqual(compiled.problems, []);
+  assert.match(
+    compiled.genesisRs!,
+    /spl_associated_token_account\(actor_ben, fixture_b, riptide_sim::genesis::swept::<u64>\(&sim\.world, "taker_funding_pct", 20000\.0, 150\.0\)\?\)\?;/
+  );
+
+  const { adapter } = escrow((raw) => {
+    const offer = raw.genesis.steps!.find((step) => step.id === "offer")!;
+    (offer.args as Record<string, unknown>).token_b_wanted_amount = { sweep: "wanted", default: 2_000_000 };
+  });
+  assert.deepEqual(recipeIdlProblems(adapter.genesis!, adapter.instructions, ESCROW_IDL), []);
+  assert.match(compileRecipe(adapter, ESCROW_IDL).genesisRs!, /token_b_wanted_amount: riptide_sim::genesis::swept::<u64>\(&sim\.world, "wanted", 1\.0, 2000000\.0\)\?/);
 });

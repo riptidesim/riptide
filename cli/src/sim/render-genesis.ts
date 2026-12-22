@@ -8,6 +8,7 @@ import {
   type Genesis,
   type GenesisAddress,
   type GenesisArg,
+  type GenesisSwept,
   type GenesisStep
 } from "../schemas/genesis.js";
 import type { GenericIdl, GenericInstruction } from "./idl.js";
@@ -380,6 +381,7 @@ function reference(value: string, actor: Actor, current?: { step: string; actor:
 }
 
 function argExpr(value: GenesisArg, ty: string, actor: Actor): string {
+  if (typeof value === "object" && "sweep" in value) return swept(value, ty);
   if (typeof value === "object") {
     if ("gen" in value) return generatedLocal(generatedLabel(value.name, actor));
     const match = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[(\$actor|[A-Za-z_][A-Za-z0-9_]*)\])?$/.exec(value.ref)!;
@@ -396,8 +398,18 @@ function generatedLabel(name: string, actor: Actor): string {
   return actor ? `${name}[${actor}]` : name;
 }
 
-function u64(value: number | string | boolean): string {
+function u64(value: number | string | boolean | GenesisSwept): string {
+  if (typeof value === "object") return swept(value, "u64");
   return `${BigInt(value as number | string)}_u64`;
+}
+
+/** The run's swept value for `value.sweep`, scaled into an integer of type `ty`. */
+function swept(value: GenesisSwept, ty: string): string {
+  return `riptide_sim::genesis::swept::<${ty}>(&sim.world, ${str(value.sweep)}, ${rustF64(value.scale)}, ${rustF64(value.default)})?`;
+}
+
+function rustF64(value: number): string {
+  return Number.isInteger(value) ? `${value}.0` : String(value);
 }
 
 const actorLocal = (id: string) => `actor_${rustIdent(id)}`;

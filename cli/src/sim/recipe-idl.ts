@@ -118,7 +118,7 @@ export function recipeIdlProblems(
 
   genesis.fixtures.forEach((fixture, index) => {
     if (fixture.kind !== "token_account") return;
-    const problem = integerProblem(fixture.amount, "u64");
+    const problem = typeof fixture.amount === "object" ? undefined : integerProblem(fixture.amount, "u64");
     if (problem) problems.push(`genesis.fixtures[${index}] (\`${fixture.id}\`).amount: ${problem}`);
   });
 
@@ -152,6 +152,9 @@ function argValueProblem(
     return `the arg's IDL type is ${JSON.stringify(type)}, which a recipe cannot give yet`;
   }
   const ty = argRustType(type);
+  if (typeof value === "object" && "sweep" in value) {
+    return isNumericRustType(ty) && ty.startsWith("u") ? undefined : `a swept value is an unsigned integer, so it cannot give the IDL type ${type}`;
+  }
   if (typeof value === "object") {
     const kind = "gen" in value ? value.gen : generatedKind.get(value.ref.replace(/\[.*\]$/, ""));
     const wants = ty === "Pubkey" ? "pubkey" : ty === "u64" ? "u64" : undefined;
