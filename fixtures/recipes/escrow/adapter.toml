@@ -69,8 +69,9 @@ takes = []
 [observations.auto]
 accounts = ["offer"]
 
-# Read from accounts by the generated sim: the open offer's escrowed tokens,
-# and each actor's own token A balance.
+# Read from accounts by the generated sim: the open offer's escrowed tokens
+# (unavailable once the vault closes), and each actor's own token A balance
+# (0 while that token account does not exist).
 [observations.vault_a]
 type = "uint"
 from = "vault.amount"
@@ -78,6 +79,7 @@ from = "vault.amount"
 [observations.my_a_balance]
 type = "uint"
 from = "maker_token_account_a.amount"
+missing = "zero"
 
 [personas.maker]
 label = "Maker refunding its offer"

@@ -301,6 +301,11 @@ const ObservationShapeSchema = z.object({
   type: ObservationTypeSchema,
   /** `<[accounts] role>.<field>`: the generated sim reads the observation from that account. */
   from: z.string().min(1).optional(),
+  /**
+   * `"zero"`: an account `from` names that does not exist reads as 0 (a token
+   * balance). Without it the observation is unavailable, and no trigger on it fires.
+   */
+  missing: z.literal("zero").optional(),
 }).strict();
 const AutoObservationDefinitionSchema = z.object({
   accounts: z.array(z.string().min(1)).default([]),
@@ -659,6 +664,8 @@ function validateAdapterIdentifiers(adapter: Adapter, path: string): void {
     }
     if (isObservationShapeDefinition(definition) && definition.from !== undefined) {
       checkObservationSource(path, scope, definition, adapter.accounts);
+    } else if (isObservationShapeDefinition(definition) && definition.missing !== undefined) {
+      throw new Error(`${path}: \`${scope}.missing\`: it says how an account \`from\` names reads when it does not exist, so it needs a \`from\``);
     }
   }
   for (const [personaName, persona] of Object.entries(adapter.personas)) {
@@ -912,7 +919,7 @@ function checkObservationSource(
 
 function isObservationShapeDefinition(
   value: unknown
-): value is { type: z.infer<typeof ObservationTypeSchema>; label?: string; from?: string } {
+): value is { type: z.infer<typeof ObservationTypeSchema>; label?: string; from?: string; missing?: "zero" } {
   return value !== null && typeof value === "object" && !Array.isArray(value) && "type" in value;
 }
 

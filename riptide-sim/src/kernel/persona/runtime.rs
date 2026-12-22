@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 
@@ -23,6 +23,9 @@ pub struct AgentObservation {
     pub liquidation_threshold: f64,
     pub can_liquidate: bool,
     pub custom_observations: BTreeMap<String, ObservationValue>,
+    /// Observations declared but unavailable this step (the account they are
+    /// read from does not exist): a trigger on one does not fire.
+    pub unavailable_observations: BTreeSet<String>,
 }
 
 impl AgentObservation {
@@ -44,6 +47,7 @@ impl AgentObservation {
             liquidation_threshold: DEFAULT_LIQUIDATION_THRESHOLD,
             can_liquidate: false,
             custom_observations: BTreeMap::new(),
+            unavailable_observations: BTreeSet::new(),
         }
     }
 

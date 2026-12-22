@@ -8,7 +8,7 @@
 //! (3) populate an evaluator [`Context`] from on-chain state and fire declared
 //! invariants — replacing hand-rolled `ensure!` blocks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Result};
 use solana_sdk::pubkey::Pubkey;
@@ -150,6 +150,7 @@ pub struct ObservationBuilder {
     portfolio_drawdown: f64,
     available_liquidity: f64,
     custom: BTreeMap<String, ObservationValue>,
+    unavailable: BTreeSet<String>,
 }
 
 impl ObservationBuilder {
@@ -188,7 +189,19 @@ impl ObservationBuilder {
     /// Record a custom observation a `TriggerCondition::ObservationCompare`
     /// trigger can match against.
     pub fn observe(mut self, key: impl Into<String>, value: ObservationValue) -> Self {
-        self.custom.insert(key.into(), value);
+        let key = key.into();
+        self.unavailable.remove(&key);
+        self.custom.insert(key, value);
+        self
+    }
+
+    /// Mark an observation as unavailable this step (the account it is read
+    /// from does not exist): no trigger on it fires, and unlike a key nothing
+    /// provides, a trigger on it is not an error.
+    pub fn unavailable(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.custom.remove(&key);
+        self.unavailable.insert(key);
         self
     }
 
@@ -202,6 +215,7 @@ impl ObservationBuilder {
             self.available_liquidity,
         );
         observation.custom_observations = self.custom;
+        observation.unavailable_observations = self.unavailable;
         observation
     }
 }
@@ -471,7 +485,8 @@ fn missing_trigger_observation(agent: &Agent, observation: &AgentObservation) ->
         .iter()
         .find_map(|trigger| match &trigger.condition {
             TriggerCondition::ObservationCompare { key, .. }
-                if !observation.custom_observations.contains_key(key) =>
+                if !observation.custom_observations.contains_key(key)
+                    && !observation.unavailable_observations.contains(key) =>
             {
                 Some(key.clone())
             }
@@ -663,7 +678,7 @@ mod tests {
         let mut idle = policy("open_swap");
         idle.action_weights.insert("no_op".into(), 1_000.0);
         idle.triggers = vec![compare_trigger("vault_a")];
-        let step = |provide: bool| {
+        let step = |provide: Option<bool>| {
             let mut world = World::new(Pubkey::new_unique());
             let mut agents = vec![Agent::new("a", idle.clone(), 1_000.0)];
             let decisions = step_personas(
@@ -673,13 +688,12 @@ mod tests {
                 &[Pubkey::new_unique()],
                 |_world, _agent| {
                     let builder = ObservationBuilder::new(1);
-                    if provide {
-                        builder
-                            .observe("vault_a", ObservationValue::UInt(10))
-                            .build()
-                    } else {
-                        builder.build()
+                    match provide {
+                        Some(true) => builder.observe("vault_a", ObservationValue::UInt(10)),
+                        Some(false) => builder.unavailable("vault_a"),
+                        None => builder,
                     }
+                    .build()
                 },
                 &mut CountingExecutor {
                     space: vec![RuntimeAction::Custom("open_swap".into())],
@@ -689,12 +703,17 @@ mod tests {
             decisions.map(|decisions| decisions[0].chosen.clone())
         };
 
-        let err = step(false).unwrap_err().to_string();
+        let err = step(None).unwrap_err().to_string();
         assert!(err.contains("trigger on observation `vault_a`"), "{err}");
         assert_eq!(
-            step(true).unwrap(),
+            step(Some(true)).unwrap(),
             RuntimeAction::Custom("open_swap".into()),
             "a fired trigger's response wins over the heavy no_op weight"
+        );
+        assert_eq!(
+            step(Some(false)).unwrap(),
+            RuntimeAction::NoOp,
+            "an unavailable observation (its account does not exist) fires no trigger and is no error"
         );
     }
 

@@ -25,8 +25,10 @@ test("the executor reads a shared and a per-actor observation from their token a
   assert.match(executor, /let obs_vault = sim\.accounts\.vault\.try_get\("vault"\);/);
   assert.match(executor, /\.filter_map\(\|\(idx, agent\)\| sim\.accounts\.maker_token_account_a\.try_agent\(idx\)\.map\(\|account\| \(agent\.agent_id\.clone\(\), account\)\)\)/);
   // An SPL token account's amount sits at byte 64, eight bytes wide.
-  assert.match(executor, /if let Some\(value\) = obs_vault\.and_then\(\|addr\| observed_uint\(world, &addr, 64, 8\)\) \{\s+builder = builder\.observe\("vault_a", ObservationValue::UInt\(value\)\);/);
-  assert.match(executor, /obs_maker_token_account_a\.get\(&agent\.agent_id\)\.copied\(\)\.and_then\(\|addr\| observed_uint\(world, &addr, 64, 8\)\)/);
+  // A closed vault leaves `vault_a` unavailable, so no trigger on it fires; a token
+  // account that does not exist reads 0 where the adapter says so (`missing = "zero"`).
+  assert.match(executor, /if let Some\(addr\) = obs_vault \{\s+if world\.get_account\(&addr\)\.is_none\(\) \{\s+builder = builder\.unavailable\("vault_a"\);\s+\} else if let Some\(value\) = observed_uint\(world, &addr, 64, 8\) \{\s+builder = builder\.observe\("vault_a", ObservationValue::UInt\(value\)\);/);
+  assert.match(executor, /if let Some\(addr\) = obs_maker_token_account_a\.get\(&agent\.agent_id\)\.copied\(\) \{\s+if world\.get_account\(&addr\)\.is_none\(\) \{\s+builder = builder\.observe\("my_a_balance", ObservationValue::UInt\(0\)\);/);
   assert.match(executor, /use riptide_sim::kernel::types::\{[^}]*ObservationValue/);
   // flows.rs hands the declared builder to `observe`, so a later `from` needs no flows.rs change.
   assert.match(renderRecipeFlows(), /let declared = declared_observations\(sim\);\s+drive_personas\(sim, move \|world, agent\| \{\s+let builder = declared\(world, agent\);\s+observe\(world, agent, builder\)/);
@@ -60,4 +62,10 @@ test("the adapter refuses a from that names no role or is not a number", () => {
   const shape = escrowRaw();
   shape.observations!.vault_a = { type: "uint", from: "vault" };
   assert.throws(() => validateAdapter(shape, ESCROW), /write it as `<account role>\.<field>`/);
+});
+
+test("`missing` says how a `from` account that does not exist reads, so it needs a `from`", () => {
+  const raw = escrowRaw();
+  raw.observations!.lonely = { type: "uint", missing: "zero" };
+  assert.throws(() => validateAdapter(raw, ESCROW), /`\[observations\]\.lonely\.missing`: .*so it needs a `from`/);
 });

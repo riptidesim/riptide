@@ -337,7 +337,10 @@ Every key a trigger compares must be observed. Declare it read from an
 account and the generated sim reads it, with no Rust: `[observations.vault_a]
 type = "uint", from = "vault.amount"` reads the `vault` role's `amount` through
 its decoder or the IDL layout. A per-actor role (`kind = "agent"`) reads the
-deciding actor's own account, and an account that does not exist reads as 0.
+deciding actor's own account. While an account does not exist (never
+created, or closed) its observation is unavailable and no trigger on it
+fires; add `missing = "zero"` when a missing account means 0, as a token
+balance does.
 Numeric `[observations.auto]` fields (`"offer.token_b_wanted_amount"`) are
 read the same way. A key that no account holds (a price, a ratio) is added
 with `.observe(..)` in `observe` in `flows.rs`; a missing key fails the flow
