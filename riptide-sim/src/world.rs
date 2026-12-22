@@ -1280,10 +1280,16 @@ fn enforce_expected_success(outcome: TxOutcome, label: Option<&str>) -> Result<T
     if outcome.ok {
         Ok(outcome)
     } else {
+        let error = outcome.error.as_deref().unwrap_or("unknown error");
+        // The program's own name for the error leads: `InsufficientFunds`
+        // says what to fix, `Custom(1)` does not.
+        let reason = match outcome.error_name.as_deref() {
+            Some(name) => format!("{name} ({error})"),
+            None => error.to_owned(),
+        };
         Err(anyhow!(
-            "transaction `{}` failed: {}",
-            label.unwrap_or("unlabelled"),
-            outcome.error.as_deref().unwrap_or("unknown error")
+            "transaction `{}` failed: {reason}",
+            label.unwrap_or("unlabelled")
         ))
     }
 }
@@ -1373,6 +1379,30 @@ fn relative_to_cwd(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_required_transaction_that_fails_names_the_program_error_first() {
+        let named = super::TxOutcome {
+            error: Some("InstructionError(0, Custom(1))".to_owned()),
+            error_name: Some("TokenError::InsufficientFunds".to_owned()),
+            ..Default::default()
+        };
+        let err =
+            super::enforce_expected_success(named, Some("genesis make_offer[ana]")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "transaction `genesis make_offer[ana]` failed: TokenError::InsufficientFunds (InstructionError(0, Custom(1)))"
+        );
+        let unnamed = super::TxOutcome {
+            error: Some("InstructionError(0, Custom(9))".to_owned()),
+            ..Default::default()
+        };
+        let err = super::enforce_expected_success(unnamed, Some("deposit")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "transaction `deposit` failed: InstructionError(0, Custom(9))"
+        );
+    }
+
     #[test]
     fn a_token_account_is_not_a_mint_and_keeps_its_mint() {
         let mut world = World::default();
