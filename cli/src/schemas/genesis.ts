@@ -209,8 +209,12 @@ export function genesisProblems(
     scope.outputs.set(id, { kind, ...(forEach ? { forEach } : {}) });
   };
   const checkForEach = (forEach: string[] | undefined, where: string) => {
+    if (forEach?.length === 0) problems.push(`${where}.for_each: name at least one actor, or leave for_each out`);
+    const seen = new Set<string>();
     for (const actor of forEach ?? []) {
       if (!scope.actors.has(actor)) problems.push(`${where}.for_each: \`${actor}\` is not a [[genesis.actors]] id`);
+      if (seen.has(actor)) problems.push(`${where}.for_each: \`${actor}\` is listed twice`);
+      seen.add(actor);
     }
   };
 

@@ -196,3 +196,30 @@ test("a struct arg that leaves out, misnames or mistypes a field is refused fiel
     "genesis.steps[0] (`amm`).args.fee: is 30, but `FeeConfig` is a struct: give a table of its fields (`bps`, `mode`, `tiers`, `caps`)"
   ]);
 });
+
+test("two recipe things whose Rust names read alike get distinct locals", () => {
+  // `usdc_ata` for Ben and a shared fixture `usdc_ata_ben` both read `fixture_usdc_ata_ben`.
+  const compiled = recipe((raw) => {
+    raw.genesis.fixtures!.push({ id: "usdc_ata_ben", kind: "token_account", mint: "@usdc", owner: "ben", address: "fresh:spare", amount: 7 });
+  });
+  assert.deepEqual(compiled.problems, []);
+  const rs = compiled.genesisRs!;
+  assert.match(rs, /let fixture_usdc_ata_ben = sim\.world\.spl_associated_token_account\(actor_ben, fixture_usdc, 20000000000_u64\)\?;/);
+  assert.match(rs, /let fixture_usdc_ata_ben_2 = fresh_spare;\n\s*sim\.world\.spl_token_account\(fixture_usdc_ata_ben_2, fixture_usdc, actor_ben, 7_u64\)\?;/);
+  assert.equal((rs.match(/let fixture_usdc_ata_ben = /g) ?? []).length, 1, "one binding per name");
+});
+
+test("a for_each that is empty or names an actor twice is refused", () => {
+  const problems = (forEach: string[]) => {
+    const raw = parseToml(readFileSync(ADAPTER, "utf8"), ADAPTER) as { genesis: Record<string, Array<Record<string, unknown>>> };
+    raw.genesis.fixtures![2]!.for_each = forEach;
+    try {
+      validateAdapter(raw, ADAPTER);
+      return "";
+    } catch (error) {
+      return String(error);
+    }
+  };
+  assert.match(problems(["ana", "ben", "ana"]), /genesis\.fixtures\[2\] \(`usdc_ata`\)\.for_each: `ana` is listed twice/);
+  assert.match(problems([]), /genesis\.fixtures\[2\] \(`usdc_ata`\)\.for_each: name at least one actor, or leave for_each out/);
+});

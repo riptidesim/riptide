@@ -127,6 +127,7 @@ function repeatedOver(genesis: Genesis, name: string): string[] | undefined {
 }
 
 function emit(genesis: Genesis, idl: GenericIdl): string {
+  locals = new Locals();
   const lines: string[] = [];
   const out = (line = "") => lines.push(line ? `    ${line}` : "");
   const actorIds = genesis.actors.map((actor) => actor.id);
@@ -248,7 +249,7 @@ function emitStep(
 ): void {
   const label = actor ? `${step.id}[${actor}]` : step.id;
   const pascal = pascalCase(instruction.name);
-  const builder = `step_${rustIdent(step.id)}${actor ? `_${rustIdent(actor)}` : ""}`;
+  const builder = builderLocal(step.id, actor);
   out(`// step \`${label}\`: ${instruction.name}`);
 
   const args = { ...step.args, ...(actor ? (step.args_for[actor] ?? {}) : {}) };
@@ -452,12 +453,39 @@ export function plainDecimal(value: number): string {
   return `${digits.slice(0, point)}.${digits.slice(point)}`;
 }
 
-const actorLocal = (id: string) => `actor_${rustIdent(id)}`;
-const freshLocal = (label: string) => `fresh_${rustIdent(label.slice("fresh:".length))}`;
-const fixtureLocal = (id: string, actor: Actor) => `fixture_${rustIdent(id)}${actor ? `_${rustIdent(actor)}` : ""}`;
+/**
+ * The Rust locals of one genesis.rs, one per thing they name. A name is read
+ * from its parts (`fixture_b_ata_ben`), so two things can read alike (fixture
+ * `b_ata` for Ben and a shared fixture `b_ata_ben`, or ids that differ only in
+ * case); the second gets a suffix instead of shadowing the first.
+ */
+class Locals {
+  private readonly byThing = new Map<string, string>();
+  private readonly taken = new Set<string>();
+
+  name(thing: unknown[], readable: string): string {
+    const key = JSON.stringify(thing);
+    const known = this.byThing.get(key);
+    if (known) return known;
+    let local = readable;
+    for (let n = 2; this.taken.has(local); n++) local = `${readable}_${n}`;
+    this.byThing.set(key, local);
+    this.taken.add(local);
+    return local;
+  }
+}
+
+let locals = new Locals();
+
+const actorLocal = (id: string) => locals.name(["actor", id], `actor_${rustIdent(id)}`);
+const freshLocal = (label: string) => locals.name(["fresh", label], `fresh_${rustIdent(label.slice("fresh:".length))}`);
+const fixtureLocal = (id: string, actor: Actor) =>
+  locals.name(["fixture", id, actor ?? null], `fixture_${rustIdent(id)}${actor ? `_${rustIdent(actor)}` : ""}`);
 const stepLocal = (id: string, actor: Actor, slot: string) =>
-  `step_${rustIdent(id)}${actor ? `_${rustIdent(actor)}` : ""}_${rustIdent(slot)}`;
-const generatedLocal = (label: string) => `gen_${rustIdent(label)}`;
+  locals.name(["step", id, actor ?? null, slot], `step_${rustIdent(id)}${actor ? `_${rustIdent(actor)}` : ""}_${rustIdent(slot)}`);
+const builderLocal = (id: string, actor: Actor) =>
+  locals.name(["builder", id, actor ?? null], `step_${rustIdent(id)}${actor ? `_${rustIdent(actor)}` : ""}`);
+const generatedLocal = (label: string) => locals.name(["generated", label], `gen_${rustIdent(label)}`);
 
 function str(value: string): string {
   return JSON.stringify(value);
