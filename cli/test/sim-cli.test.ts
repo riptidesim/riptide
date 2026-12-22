@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -345,4 +346,44 @@ enabled = true
       return true;
     }
   );
+});
+
+test("an interrupted sim run stops the sim and leaves no temporary run folder", async () => {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "riptide-sim-interrupt-"));
+  const dir = path.join(cwd, ".riptide", "sim");
+  await mkdir(path.join(dir, "src"), { recursive: true });
+  await writeFile(path.join(dir, "Cargo.toml"), '[package]\nname = "stand-in-sim"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n');
+  await writeFile(
+    path.join(dir, "src", "main.rs"),
+    'fn main() {\n    std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/pid"), std::process::id().to_string()).unwrap();\n' +
+      "    std::thread::sleep(std::time::Duration::from_secs(120));\n}\n"
+  );
+  await writeFile(path.join(dir, "Riptide.toml"), '[sim.sweep]\nname = "donation_multiple"\nvalues = [0, 1]\n');
+  const pidFile = path.join(dir, "pid");
+  const child = spawn(process.execPath, [cliEntrypoint, "sim", "run", ".riptide/sim", "--json"], { cwd, stdio: "ignore" });
+  const exited = new Promise<NodeJS.Signals | null>((resolve) => child.once("exit", (_code, signal) => resolve(signal)));
+  try {
+    for (let waited = 0; !existsSync(pidFile); waited += 100) {
+      assert.ok(waited < 180_000, "the sim started");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    child.kill("SIGINT");
+    assert.equal(await exited, "SIGINT", "the CLI ends as the signal asks");
+    const pid = Number(await readFile(pidFile, "utf8"));
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (let waited = 0; alive() && waited < 5_000; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(alive(), false, "the sim it started stopped too");
+    const left = (await readdir(path.join(dir, "target"))).filter((name) => name.startsWith("riptide-run-"));
+    assert.deepEqual(left, []);
+  } finally {
+    child.kill("SIGKILL");
+    await rm(cwd, { recursive: true, force: true });
+  }
 });

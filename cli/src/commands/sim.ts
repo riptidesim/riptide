@@ -5,9 +5,9 @@
 // setup piece comes back as the error shape with a `next` action naming
 // the repair. Without `--json` the human output is unchanged.
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -751,11 +751,58 @@ async function runCargoSim(
     await mkdir(target, { recursive: true });
     summaryOut = await mkdtemp(path.join(target, "riptide-run-"));
   }
+  // Interrupted, the run stops its cargo and removes the folder before exiting as the signal asks.
+  const interrupted = summaryOut ? removeOnSignal(summaryOut) : null;
   try {
     return await runCargoSimIn(command, simPath, options, io, summaryOut);
   } finally {
+    interrupted?.();
     if (summaryOut) await rm(summaryOut, { recursive: true, force: true });
   }
+}
+
+/** The cargo processes running now, so an interrupt can stop them first. */
+const runningCargo = new Set<ChildProcess>();
+
+/**
+ * Until the returned function is called, SIGINT or SIGTERM stops any running
+ * cargo (forcibly after 5 s), removes `dir`, and ends the process with that
+ * signal. A second signal ends it at once.
+ */
+function removeOnSignal(dir: string): () => void {
+  const handlers = new Map<NodeJS.Signals, () => void>();
+  const remove = () => {
+    for (const [signal, handler] of handlers) process.off(signal, handler);
+  };
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    const handler = () => {
+      remove();
+      void stopCargo(signal).then(() => {
+        rmSync(dir, { recursive: true, force: true });
+        process.kill(process.pid, signal);
+      });
+    };
+    handlers.set(signal, handler);
+    process.once(signal, handler);
+  }
+  return remove;
+}
+
+async function stopCargo(signal: NodeJS.Signals): Promise<void> {
+  await Promise.all(
+    [...runningCargo].map(
+      (child) =>
+        new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) return resolve();
+          const force = setTimeout(() => child.kill("SIGKILL"), 5_000);
+          child.once("close", () => {
+            clearTimeout(force);
+            resolve();
+          });
+          child.kill(signal);
+        })
+    )
+  );
 }
 
 async function runCargoSimIn(
@@ -1426,10 +1473,17 @@ function spawnCargo(
       stdio: output === "show" && !io.injected ? "inherit" : ["ignore", "pipe", "pipe"],
       env: { ...process.env }
     });
+    runningCargo.add(child);
     child.stdout?.setEncoding("utf8").on("data", handle(io.stdout));
     child.stderr?.setEncoding("utf8").on("data", handle(io.stderr));
-    child.once("error", reject);
-    child.once("close", (closeCode) => resolve({ code: closeCode ?? 1, log }));
+    child.once("error", (error) => {
+      runningCargo.delete(child);
+      reject(error);
+    });
+    child.once("close", (closeCode) => {
+      runningCargo.delete(child);
+      resolve({ code: closeCode ?? 1, log });
+    });
   });
 }
 
