@@ -67,3 +67,18 @@ test("an iteration an invariant stopped is counted as a breach, not as an errore
   });
   assert.equal(lines[0], "2 iterations × 2 flows: 1 breached an invariant, 1 errored");
 });
+
+test("a refusal the IDL names no error for shows the program's code", () => {
+  const lines = renderRunSummary({
+    flows_per_iteration: 1,
+    iterations: [
+      { iteration: 0, status: "passed", tx_outcomes: [{ label: "deposit", ok: false, error: "InstructionError(0, Custom(4))" }] },
+      { iteration: 1, status: "passed", tx_outcomes: [{ label: "deposit", ok: false, error: "InstructionError(0, Custom(4))" }] }
+    ]
+  });
+  assert.deepEqual(lines, [
+    "2 iterations × 1 flows: 2 passed",
+    "sent: deposit 0 ok, refused 2 Custom(4)",
+    "  (list the program's errors under `errors` in its IDL to name the codes)"
+  ]);
+});

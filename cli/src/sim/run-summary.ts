@@ -8,6 +8,7 @@ interface TxOutcome {
   ok?: boolean;
   expected_error?: boolean;
   error_name?: string | null;
+  error?: string | null;
 }
 
 interface SkipReason {
@@ -53,12 +54,14 @@ export function renderRunSummary(doc: { iterations?: Iteration[]; flows_per_iter
   }
 
   const sent = new Map<string, { ok: number; refused: Map<string, number> }>();
+  let unnamed = false;
   for (const outcome of iterations.flatMap((iteration) => iteration.tx_outcomes ?? [])) {
     const label = outcome.label?.startsWith("genesis ") ? "setup" : (outcome.label ?? "?");
     const entry = sent.get(label) ?? { ok: 0, refused: new Map<string, number>() };
     if (outcome.ok) entry.ok += 1;
     else {
-      const name = outcome.error_name ?? (outcome.expected_error ? "expected error" : "unnamed error");
+      const name = outcome.error_name ?? (outcome.expected_error ? "expected error" : unnamedError(outcome.error));
+      if (!outcome.error_name && !outcome.expected_error) unnamed = true;
       entry.refused.set(name, (entry.refused.get(name) ?? 0) + 1);
     }
     sent.set(label, entry);
@@ -71,6 +74,7 @@ export function renderRunSummary(doc: { iterations?: Iteration[]; flows_per_iter
         return `${label} ${ok} ok${refusals ? `, refused ${refusals}` : ""}`;
       });
     lines.push(`sent: ${parts.join(" · ")}`);
+    if (unnamed) lines.push("  (list the program's errors under `errors` in its IDL to name the codes)");
   } else {
     lines.push("sent: nothing — no flow sent a transaction");
   }
@@ -94,4 +98,10 @@ export function renderRunSummary(doc: { iterations?: Iteration[]; flows_per_iter
     );
   }
   return lines;
+}
+
+/** What refused a transaction the IDL names no error for: `Custom(4)` from `InstructionError(0, Custom(4))`. */
+function unnamedError(error: string | null | undefined): string {
+  if (!error) return "unnamed error";
+  return /^InstructionError\(\d+, (.+)\)$/.exec(error)?.[1] ?? error;
 }
