@@ -390,6 +390,18 @@ test("assess --json: every known failure path carries a stable code and a next a
   assert.match(String(runOnly.error?.next), /`riptide sim surface \.riptide\/sim\/artifacts\/smoke --out \.riptide\/sim\/artifacts\/smoke --json`/);
   assert.match(String(runOnly.error?.next), /`riptide assess \.riptide --json`$/);
 
+  // A surface whose crate changed after its run describes a sim that no longer exists.
+  const edited = await surfaced(true);
+  await writeFile(path.join(edited, ".riptide", "sim", "Riptide.toml"), "# edited after the run\n", { flag: "a" });
+  const stale = assertFailure(
+    await drive(edited, (io) => runAssess(".riptide", { json: true }, io)),
+    "assess",
+    "assess_evidence_stale",
+    1
+  );
+  assert.match(String(stale.error?.message), /an input of the sim crate \.riptide\/sim changed after the run/);
+  assert.match(String(stale.error?.next), /`riptide sim run \.riptide\/sim --out <run> --json`/);
+
   const cwd = await surfaced(true);
   assertFailure(
     await drive(cwd, (io) => runAssess(".riptide", { json: true, input: "missing.json" }, io)),

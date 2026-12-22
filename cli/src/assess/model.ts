@@ -30,6 +30,7 @@ import {
 } from "./protocol-settings.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 import { compareCodePoints } from "../compare.js";
+import { changedRunFile, crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
 
 /**
  * assessment.v1 — the deterministic protocol-assessment model + ingestion.
@@ -839,6 +840,7 @@ export interface IngestAssessmentOptions {
 export type AssessmentIngestErrorCode =
   | "assess_no_evidence"
   | "assess_run_not_surfaced"
+  | "assess_evidence_stale"
   | "assess_artifact_unreadable"
   | "assess_artifact_malformed"
   | "assess_artifact_schema_mismatch"
@@ -891,6 +893,7 @@ export async function ingestAssessment(options: IngestAssessmentOptions): Promis
       "assess_artifact_schema_mismatch"
     );
   }
+  await refuseStaleGuidedSim(root, summary, options.campaignRootLabel ?? options.campaignRoot);
   const surfaceRawBytes = await readRaw(
     path.join(root, RISK_SURFACE_FILE),
     RISK_SURFACE_FILE,
@@ -913,6 +916,43 @@ export async function ingestAssessment(options: IngestAssessmentOptions): Promis
     retentionManifest,
     inputs: options.inputs
   });
+}
+
+/**
+ * Refuse a guided-sim surface whose run came from a crate that has changed
+ * since: its Assessment would describe a sim that no longer exists. A summary
+ * from before runs recorded their provenance is left to readiness, which
+ * already counts it stale.
+ */
+async function refuseStaleGuidedSim(root: string, summary: CampaignSummaryJson, label: string): Promise<void> {
+  const provenance = summary.guided_sim_provenance;
+  if (summary.guided_sim_crate === undefined || !provenance || provenance.schema_version !== RUN_PROVENANCE_SCHEMA) return;
+  const crateDir = path.resolve(root, summary.guided_sim_crate);
+  const crate = path.normalize(path.join(label, summary.guided_sim_crate));
+  let what: string | undefined;
+  if (!existsSync(crateDir)) {
+    what = `the sim crate ${crate} is gone`;
+  } else {
+    const changed = await changedRunFile(crateDir, [
+      ...(provenance.compiled ?? []),
+      ...(provenance.programs ?? []),
+      ...(provenance.snapshots ?? [])
+    ]);
+    if (changed) {
+      const inCrate = path.relative(crateDir, changed);
+      const shown = inCrate.startsWith("..") ? changed : path.join(crate, inCrate);
+      what = `${shown.split(path.sep).join("/")} changed after the run used it`;
+    }
+    else if ((await crateInputsSha256(crateDir)) !== provenance.inputs_sha256) {
+      what = `an input of the sim crate ${crate} changed after the run`;
+    }
+  }
+  if (!what) return;
+  throw new AssessmentIngestError(
+    `${label} was surfaced from a run that no longer matches its sim crate: ${what}, so an Assessment would describe a version of the sim that no longer exists.`,
+    `rerun the sweep with \`riptide sim run ${crate} --out <run> --json\` and \`riptide sim surface <run> --out ${label} --json\`, then rerun \`riptide assess ${label} --json\``,
+    "assess_evidence_stale"
+  );
 }
 
 const GUIDED_SIM_FILE = "guided-sim-run.json";

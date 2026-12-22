@@ -67,6 +67,11 @@ setup repair: fix the positive control, make the required lifecycle flows
 execute, or restore determinism, then rerun `sim run`, `sim surface` and
 `assess`.
 
+`assess_evidence_stale` means the sim crate, a program or a snapshot changed
+after the run behind the surface: rerun `sim run --out`, `sim surface` and
+`assess`, never assess the old surface. `assess_run_not_surfaced` means the
+folder holds a run without its surface: run `sim surface` on it first.
+
 ### Budget
 
 Each failure gets the repair attempts the Depth allows (see
