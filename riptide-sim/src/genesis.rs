@@ -308,7 +308,13 @@ fn pubkey_of(bytes: &[u8]) -> Pubkey {
 /// `scale` and `default` are the recipe's decimals as written, and the swept
 /// value is read back as the shortest decimal that names it, so the product
 /// is exact: `0.29` times `100` is `29`, not the `28` binary floats give.
-pub fn swept<T: TryFrom<u64>>(world: &World, axis: &str, scale: &str, default: &str) -> Result<T> {
+pub fn swept<T: TryFrom<u64>>(
+    world: &World,
+    axis: &str,
+    scale: &str,
+    default: &str,
+    site: Option<&str>,
+) -> Result<T> {
     let value = match world.sweep_coordinate(axis) {
         Some(value) => format!("{value}"),
         None if world.iteration_parameters().is_empty() => default.to_owned(),
@@ -329,8 +335,8 @@ pub fn swept<T: TryFrom<u64>>(world: &World, axis: &str, scale: &str, default: &
             "sweep axis `{axis}` = {value} times {scale} is not an unsigned integer that fits in u64"
         )
     })?;
-    if world.sweep_coordinate(axis).is_some() {
-        world.record_recipe_sweep_value(axis, whole);
+    if let (Some(site), Some(_)) = (site, world.sweep_coordinate(axis)) {
+        world.record_recipe_sweep_value(axis, site, whole);
     }
     T::try_from(whole).map_err(|_| {
         anyhow::anyhow!(
@@ -374,36 +380,51 @@ mod tests {
     fn a_swept_value_is_the_exact_decimal_product_rounded_down() {
         let mut world = World::default();
         world.record_parameter("pct", 0.29);
-        assert_eq!(swept::<u64>(&world, "pct", "100", "0").unwrap(), 29);
+        assert_eq!(swept::<u64>(&world, "pct", "100", "0", None).unwrap(), 29);
         world.record_parameter("pct", 1_000_000_001.0);
         assert_eq!(
-            swept::<u64>(&world, "pct", "9999999999", "0").unwrap(),
+            swept::<u64>(&world, "pct", "9999999999", "0", None).unwrap(),
             10_000_000_008_999_999_999
         );
         world.record_parameter("pct", 18_446_744_073_709_551_616.0);
         assert_eq!(
-            swept::<u64>(&world, "pct", "1", "0").unwrap_err().to_string(),
+            swept::<u64>(&world, "pct", "1", "0", None).unwrap_err().to_string(),
             "sweep axis `pct` = 18446744073709552000 times 1 is not an unsigned integer that fits in u64"
         );
         world.record_parameter("pct", -1.0);
-        assert!(swept::<u64>(&world, "pct", "1", "0").is_err());
+        assert!(swept::<u64>(&world, "pct", "1", "0", None).is_err());
         world.record_parameter("pct", 3.0);
-        assert_eq!(swept::<u64>(&world, "pct", "0.5", "0").unwrap(), 1);
+        assert_eq!(swept::<u64>(&world, "pct", "0.5", "0", None).unwrap(), 1);
     }
 
     #[test]
     fn a_recipe_value_records_what_it_gave_not_a_read_of_the_axis() {
         let mut world = World::default();
         world.record_parameter("funding", 101.0);
-        assert_eq!(swept::<u64>(&world, "funding", "0.01", "0").unwrap(), 1);
-        assert_eq!(swept::<u64>(&world, "funding", "10", "0").unwrap(), 1010);
+        assert_eq!(
+            swept::<u64>(&world, "funding", "0.01", "0", Some("small")).unwrap(),
+            1
+        );
+        assert_eq!(
+            swept::<u64>(&world, "funding", "10", "0", Some("large")).unwrap(),
+            1010
+        );
+        assert_eq!(
+            swept::<u64>(&world, "funding", "10", "0", None).unwrap(),
+            1010,
+            "an expected amount"
+        );
         assert!(
             world.sweep_axes_read().is_empty(),
             "only sweep_value is a read"
         );
         assert_eq!(
             world.recipe_sweep_values(),
-            BTreeMap::from([("funding".to_owned(), vec![1, 1010])])
+            BTreeMap::from([(
+                "funding".to_owned(),
+                BTreeMap::from([("large".to_owned(), 1010), ("small".to_owned(), 1)])
+            )]),
+            "each site's value, and none for a check"
         );
     }
 
@@ -411,22 +432,22 @@ mod tests {
     fn a_swept_value_scales_the_coordinate_and_refuses_an_axis_the_run_does_not_sweep() {
         let mut world = World::default();
         assert_eq!(
-            swept::<u64>(&world, "taker_funding_pct", "2500000", "150").unwrap(),
+            swept::<u64>(&world, "taker_funding_pct", "2500000", "150", None).unwrap(),
             375_000_000
         );
         world.record_parameter("taker_funding_pct", 99.5);
         assert_eq!(
-            swept::<u64>(&world, "taker_funding_pct", "2500000", "150").unwrap(),
+            swept::<u64>(&world, "taker_funding_pct", "2500000", "150", None).unwrap(),
             248_750_000
         );
         assert_eq!(
-            swept::<u16>(&world, "taker_funding_pct", "1000", "0")
+            swept::<u16>(&world, "taker_funding_pct", "1000", "0", None)
                 .unwrap_err()
                 .to_string(),
             "sweep axis `taker_funding_pct` = 99.5 times 1000 is 99500, too large for u16"
         );
         assert_eq!(
-            swept::<u64>(&world, "taker_fundng_pct", "1", "150").unwrap_err().to_string(),
+            swept::<u64>(&world, "taker_fundng_pct", "1", "150", None).unwrap_err().to_string(),
             "the recipe reads the sweep axis `taker_fundng_pct`, but this run sweeps taker_funding_pct: name `taker_fundng_pct` in [sim.sweep] in Riptide.toml, or fix the recipe's `sweep`"
         );
     }

@@ -996,11 +996,11 @@ struct GuidedSimIterationArtifact {
     /// none: a swept axis missing here varied nothing. Omitted outside a sweep.
     #[serde(skip_serializing_if = "Option::is_none")]
     sweep_axes_read: Option<Vec<String>>,
-    /// In a swept iteration, the values recipe `{ sweep = .. }` values took,
-    /// by axis: a recipe varies an axis only if these differ between
-    /// coordinates. Omitted outside a sweep.
+    /// In a swept iteration, the value each recipe `{ sweep = .. }` site
+    /// gave, by axis and site: a recipe varies an axis only if one site's
+    /// value differs between coordinates. Omitted outside a sweep.
     #[serde(skip_serializing_if = "Option::is_none")]
-    recipe_sweep_values: Option<BTreeMap<String, Vec<u64>>>,
+    recipe_sweep_values: Option<BTreeMap<String, BTreeMap<String, u64>>>,
     /// Outcome metrics a flow recorded for risk-surface cell percentiles.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     metrics: BTreeMap<String, f64>,

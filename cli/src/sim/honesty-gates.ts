@@ -315,6 +315,48 @@ export function evaluatePersonasActed(runDoc: GuidedSimRunDocument, acting: stri
   };
 }
 
+/** `its a, b came out 0, its c came out 7`: sites listed once per value, in order. */
+function sameValueGroups(sites: Array<{ site: string; value: number }>): string {
+  const groups = new Map<number, string[]>();
+  for (const { site, value } of sites) groups.set(value, [...(groups.get(value) ?? []), site]);
+  return [...groups].map(([value, names]) => `its ${names.join(", ")} came out ${value}`).join(", ");
+}
+
+/**
+ * What a recipe's swept values on `axis` did across the iterations: each
+ * site (a setup value such as `fixture b_ata[ben] amount`) with the distinct
+ * coordinates that reached it and, when it never changed, its one value.
+ * The axis varied the run if one site gave different values. A site is
+ * compared only across iterations that reached it, so one stopped early by
+ * a setup failure neither proves nor hides variation.
+ */
+function recipeSites(
+  iterations: GuidedSimRunDocument["iterations"],
+  axis: string
+): { varied: boolean; coordinates: number; sites: Array<{ site: string; coordinates: number; value: number }> } {
+  const bySite = new Map<string, Map<string, number>>();
+  const all = new Set<string>();
+  for (const iteration of iterations) {
+    const coordinate = JSON.stringify(Object.entries(iteration.parameters ?? {}).sort(([a], [b]) => compareCodePoints(a, b)));
+    all.add(coordinate);
+    const recorded = iteration.recipe_sweep_values;
+    if (!recorded || !Object.hasOwn(recorded, axis)) continue;
+    for (const [site, value] of Object.entries(recorded[axis]!)) {
+      const values = bySite.get(site) ?? new Map<string, number>();
+      values.set(coordinate, value);
+      bySite.set(site, values);
+    }
+  }
+  const sites = [...bySite.entries()]
+    .sort(([a], [b]) => compareCodePoints(a, b))
+    .map(([site, values]) => ({ site, coordinates: values.size, distinct: new Set(values.values()) }));
+  return {
+    varied: sites.some((site) => site.distinct.size > 1),
+    coordinates: all.size,
+    sites: sites.map((site) => ({ site: site.site, coordinates: site.coordinates, value: [...site.distinct][0]! }))
+  };
+}
+
 /**
  * Whether the sim read every axis the sweep varied. One it never asked for
  * with `sweep_value` (in flows or through a recipe's `{ sweep = .. }`) left
@@ -330,29 +372,24 @@ export function evaluateSweepRead(runDoc: GuidedSimRunDocument, sweptAxes: strin
     .filter((axis) => sweptAxes.includes(axis))
     .sort(compareCodePoints);
   if (axes.length === 0) return null;
-  // A recipe value on the axis varies the run only if it took different values at different coordinates.
-  const recipeValues = (axis: string) => [
-    ...new Set(
-      swept
-        .map((iteration) => iteration.recipe_sweep_values?.[axis])
-        .filter((values): values is number[] => values !== undefined)
-        .map((values) => values.join(", "))
-    )
-  ];
+  const recipe = (axis: string) => recipeSites(swept, axis);
   const unread = axes.filter(
-    (axis) => !swept.some((iteration) => iteration.sweep_axes_read?.includes(axis)) && recipeValues(axis).length < 2
+    (axis) => !swept.some((iteration) => iteration.sweep_axes_read?.includes(axis)) && !recipe(axis).varied
   );
-  const constant = unread.find((axis) => recipeValues(axis).length === 1);
-  if (constant) {
-    return {
-      id: "sweep_read",
-      status: "fail",
-      detail:
-        `the recipe reads \`${constant}\`, but its values came out ${recipeValues(constant)[0]} at every coordinate: ` +
-        "each `scale` rounds every coordinate down to the same amount, and no flow read the axis, so every coordinate " +
-        "ran the same sim and the surface is one point repeated. Raise the `scale` in the adapter, then `riptide sim refresh` " +
-        `and rerun, or read the axis in a flow with \`world.sweep_value("${constant}")\`.`
-    };
+  const judged = unread.find((axis) => recipe(axis).sites.length > 0);
+  if (judged) {
+    const { sites, coordinates } = recipe(judged);
+    const thin = sites.filter((site) => site.coordinates < coordinates);
+    const detail =
+      thin.length > 0
+        ? `the recipe reads \`${judged}\`, but ${thin.map((site) => `its ${site.site} was reached at only ${site.coordinates} of ${coordinates} coordinates`).join(", ")} ` +
+          "(setup stopped before it at the others), and no recipe value or flow showed the axis changing the run. " +
+          "Fix the setup failures the run reports, then rerun"
+        : `the recipe reads \`${judged}\`, but ${sameValueGroups(sites)} ` +
+          "at every coordinate: each `scale` rounds every coordinate down to the same amount, and no flow read the axis, so " +
+          "every coordinate ran the same sim and the surface is one point repeated. Raise the `scale` in the adapter, then " +
+          `\`riptide sim refresh\` and rerun, or read the axis in a flow with \`world.sweep_value("${judged}")\``;
+    return { id: "sweep_read", status: "fail", detail: `${detail}.` };
   }
   if (unread.length > 0) {
     const names = unread.map((axis) => `\`${axis}\``).join(", ");

@@ -1,9 +1,8 @@
 // A recipe value `{ sweep = "<axis>", scale }` is the axis coordinate times
 // `scale`, rounded down. A scale too small for the coordinates the manifest
-// sweeps gives every coordinate the same value. When every recipe value on an
-// axis does, and nothing else reads it, the sweep repeats one setup while
-// `sweep_read` still sees the axis read: `sim run` refuses that, and warns
-// about one constant value beside others that vary.
+// sweeps gives every coordinate the same value. `sim run` warns about one
+// before the build; the `sweep_read` gate judges the run itself, from the
+// value each recipe site gave at each coordinate.
 import type { Genesis, GenesisSwept } from "../schemas/genesis.js";
 import type { SweepConfig } from "./cartography.js";
 import { plainDecimal } from "./render-genesis.js";

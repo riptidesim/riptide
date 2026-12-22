@@ -317,21 +317,54 @@ test("sweep-read gate: passes when the sim read the swept axis, fails when it ne
   assert.equal(evaluateSweepRead(healthyDoc(), ["nav_markdown_bps"]), null, "a run that recorded no reads cannot be judged");
 });
 
-test("sweep-read gate: a recipe value counts only if it came out different at different coordinates", () => {
-  const recipe = (values: (index: number) => number[], flowRead = false) => {
+test("sweep-read gate: a recipe value counts only if the same site came out different at different coordinates", () => {
+  // Each iteration's coordinate is its own nav_markdown_bps value.
+  const recipe = (values: (coordinate: number) => Record<string, number> | undefined, flowRead = false) => {
     const doc = healthyDoc();
-    doc.iterations.forEach((it, index) => {
+    for (const it of doc.iterations) {
       it.sweep_axes_read = flowRead ? ["nav_markdown_bps"] : [];
-      it.recipe_sweep_values = { nav_markdown_bps: values(index) };
-    });
+      const recorded = values(it.parameters!.nav_markdown_bps!);
+      if (recorded) it.recipe_sweep_values = { nav_markdown_bps: recorded };
+    }
     return evaluateSweepRead(doc, ["nav_markdown_bps"]);
   };
-  assert.equal(recipe((index) => [index * 10, 7])?.status, "pass", "varied by the recipe");
-  const constant = recipe(() => [1, 7]);
+  const coordinates = [...new Set(healthyDoc().iterations.map((it) => it.parameters!.nav_markdown_bps!))];
+  assert.ok(coordinates.length >= 2);
+  assert.equal(recipe((at) => ({ "fixture a amount": at * 10, "actor ana lamports": 7 }))?.status, "pass", "one site varied");
+
+  const constant = recipe(() => ({ "fixture a amount": 1, "actor ana lamports": 7 }));
   assert.equal(constant?.status, "fail");
-  assert.match(constant!.detail, /^the recipe reads `nav_markdown_bps`, but its values came out 1, 7 at every coordinate/);
+  assert.match(constant!.detail, /^the recipe reads `nav_markdown_bps`, but its actor ana lamports came out 7, its fixture a amount came out 1 at every coordinate/);
   assert.match(constant!.detail, /Raise the `scale` in the adapter/);
-  assert.equal(recipe(() => [1], true)?.status, "pass", "a flow that read the axis varies the run itself");
+  assert.match(
+    recipe(() => ({ "fixture b_ata[ana] amount": 0, "fixture b_ata[ben] amount": 0 }))!.detail,
+    /its fixture b_ata\[ana\] amount, fixture b_ata\[ben\] amount came out 0 at every coordinate/
+  );
+  assert.equal(recipe(() => ({ "fixture a amount": 1 }), true)?.status, "pass", "a flow that read the axis varies the run itself");
+
+  // Two sites that trade values between coordinates: the value set is the same, yet each site changed.
+  const [first] = coordinates;
+  assert.equal(
+    recipe((at) => (at === first ? { left: 0, right: 1 } : { left: 1, right: 0 }))?.status,
+    "pass",
+    "a site's change is not hidden by another site"
+  );
+
+  // A coordinate whose setup stopped before a site neither proves nor hides variation.
+  const early = recipe((at): Record<string, number> => (at === first ? { a: 0 } : { a: 0, b: 1 }));
+  assert.equal(early?.status, "fail");
+  assert.match(early!.detail, new RegExp(`its b was reached at only ${coordinates.length - 1} of ${coordinates.length} coordinates \\(setup stopped before it at the others\\)`));
+  assert.doesNotMatch(early!.detail, /Raise the `scale`/);
+});
+
+test("sweep-read gate: an axis named like an object property is judged like any other", () => {
+  const doc = healthyDoc();
+  for (const it of doc.iterations) {
+    it.parameters = { constructor: it.parameters!.nav_markdown_bps! };
+    it.sweep_axes_read = [];
+    it.recipe_sweep_values = {};
+  }
+  assert.match(evaluateSweepRead(doc, ["constructor"])!.detail, /^the sweep varies `constructor`, but the sim never read it/);
 });
 
 test("assess blocks a guided-sim surface whose swept axis the sim never read", async () => {

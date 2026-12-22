@@ -140,7 +140,7 @@ function emit(genesis: Genesis, idl: GenericIdl): string {
   for (const actor of genesis.actors) {
     const local = actorLocal(actor.id);
     out(`let ${local} = sim.world.register_keypair(named_keypair(&seed, ${str(actor.id)}));`);
-    out(`sim.world.airdrop(&${local}, ${u64(actor.lamports ?? 1_000_000_000)})?;`);
+    out(`sim.world.airdrop(&${local}, ${u64(actor.lamports ?? 1_000_000_000, `actor ${actor.id} lamports`)})?;`);
     out(`sim.actors.push(${local});`);
   }
 
@@ -167,10 +167,10 @@ function emit(genesis: Genesis, idl: GenericIdl): string {
       const mint = reference(fixture.mint, actor);
       const owner = identity(fixture.owner, actor);
       if (fixture.ata) {
-        out(`let ${local} = sim.world.spl_associated_token_account(${owner}, ${mint}, ${u64(fixture.amount)})?;`);
+        out(`let ${local} = sim.world.spl_associated_token_account(${owner}, ${mint}, ${u64(fixture.amount, `fixture ${generatedLabel(fixture.id, actor)} amount`)})?;`);
       } else {
         out(`let ${local} = ${identity(fixture.address!, actor)};`);
-        out(`sim.world.spl_token_account(${local}, ${mint}, ${owner}, ${u64(fixture.amount)})?;`);
+        out(`sim.world.spl_token_account(${local}, ${mint}, ${owner}, ${u64(fixture.amount, `fixture ${generatedLabel(fixture.id, actor)} amount`)})?;`);
       }
     }
   }
@@ -257,7 +257,7 @@ function emitStep(
     }
   }
   const argFields = instruction.args
-    .map((arg) => `${rustIdent(arg.name)}: ${argExpr(args[arg.name]!, argRustType(arg.type), actor)}`)
+    .map((arg) => `${rustIdent(arg.name)}: ${argExpr(args[arg.name]!, argRustType(arg.type), actor, `step ${label} arg ${arg.name}`)}`)
     .join(", ");
   const bound = new Map<string, string>();
   for (const [slot, value] of Object.entries(step.signers)) bound.set(slot, identity(value, actor));
@@ -380,8 +380,8 @@ function reference(value: string, actor: Actor, current?: { step: string; actor:
   return fixtureLocal(parsed.name, who);
 }
 
-function argExpr(value: GenesisArg, ty: string, actor: Actor): string {
-  if (typeof value === "object" && "sweep" in value) return swept(value, ty);
+function argExpr(value: GenesisArg, ty: string, actor: Actor, site: string): string {
+  if (typeof value === "object" && "sweep" in value) return swept(value, ty, site);
   if (typeof value === "object") {
     if ("gen" in value) return generatedLocal(generatedLabel(value.name, actor));
     const match = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[(\$actor|[A-Za-z_][A-Za-z0-9_]*)\])?$/.exec(value.ref)!;
@@ -398,14 +398,15 @@ function generatedLabel(name: string, actor: Actor): string {
   return actor ? `${name}[${actor}]` : name;
 }
 
-function u64(value: number | string | boolean | GenesisSwept): string {
-  if (typeof value === "object") return swept(value, "u64");
+/** A u64 literal or swept value; `site` names the setup value a swept one sets, recorded by the run. */
+function u64(value: number | string | boolean | GenesisSwept, site?: string): string {
+  if (typeof value === "object") return swept(value, "u64", site);
   return `${BigInt(value as number | string)}_u64`;
 }
 
-/** The run's swept value for `value.sweep`, scaled into an integer of type `ty`. */
-function swept(value: GenesisSwept, ty: string): string {
-  return `riptide_sim::genesis::swept::<${ty}>(&sim.world, ${str(value.sweep)}, ${str(plainDecimal(value.scale))}, ${str(plainDecimal(value.default))})?`;
+/** The run's swept value for `value.sweep`, scaled into an integer of type `ty`, recorded under `site` when it sets up the run. */
+function swept(value: GenesisSwept, ty: string, site?: string): string {
+  return `riptide_sim::genesis::swept::<${ty}>(&sim.world, ${str(value.sweep)}, ${str(plainDecimal(value.scale))}, ${str(plainDecimal(value.default))}, ${site === undefined ? "None" : `Some(${str(site)})`})?`;
 }
 
 /** A non-negative number as a plain decimal, never in exponent form: `1e21` is `1000000000000000000000`. */

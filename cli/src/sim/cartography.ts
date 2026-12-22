@@ -228,8 +228,8 @@ interface GuidedSimIteration {
   parameters?: Record<string, number>;
   /** In a swept iteration, every axis the sim read with `sweep_value`; absent from older runtimes. */
   sweep_axes_read?: string[];
-  /** In a swept iteration, the values recipe values on each axis took; absent from older runtimes. */
-  recipe_sweep_values?: Record<string, number[]>;
+  /** In a swept iteration, the value each recipe site on each axis gave; absent from older runtimes. */
+  recipe_sweep_values?: Record<string, Record<string, number>>;
   /** Each trigger key an actor decided on this iteration, and whether it ever had a value. */
   trigger_observations?: Array<{ actor: string; persona: string; key: string; observed: boolean }>;
   metrics?: Record<string, number>;

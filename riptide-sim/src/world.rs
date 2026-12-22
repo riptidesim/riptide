@@ -86,9 +86,10 @@ pub struct World {
     /// Every axis `sweep_value` was asked for this iteration: a swept axis
     /// nothing reads leaves every coordinate the same sim.
     sweep_reads: RefCell<BTreeSet<String>>,
-    /// Every value a recipe's `{ sweep = .. }` gave this iteration, by axis:
-    /// the read counts only if these differ between coordinates.
-    recipe_sweep_values: RefCell<BTreeMap<String, BTreeSet<u64>>>,
+    /// The value each recipe `{ sweep = .. }` site gave this iteration, by
+    /// axis and site: the read counts only if a site's value differs
+    /// between coordinates.
+    recipe_sweep_values: RefCell<BTreeMap<String, BTreeMap<String, u64>>>,
     /// Per-iteration outcome metrics a flow records (e.g. `bad_debt`,
     /// `liquidations`) for the risk-surface cell metrics. Empty by default.
     iteration_metrics: BTreeMap<String, f64>,
@@ -276,21 +277,17 @@ impl World {
         self.iteration_parameters.get(name).copied()
     }
 
-    pub(crate) fn record_recipe_sweep_value(&self, axis: &str, value: u64) {
+    pub(crate) fn record_recipe_sweep_value(&self, axis: &str, site: &str, value: u64) {
         self.recipe_sweep_values
             .borrow_mut()
             .entry(axis.to_owned())
             .or_default()
-            .insert(value);
+            .insert(site.to_owned(), value);
     }
 
-    /// The values recipe values on each axis took this iteration, sorted.
-    pub fn recipe_sweep_values(&self) -> BTreeMap<String, Vec<u64>> {
-        self.recipe_sweep_values
-            .borrow()
-            .iter()
-            .map(|(axis, values)| (axis.clone(), values.iter().copied().collect()))
-            .collect()
+    /// The value each recipe site on each axis gave this iteration.
+    pub fn recipe_sweep_values(&self) -> BTreeMap<String, BTreeMap<String, u64>> {
+        self.recipe_sweep_values.borrow().clone()
     }
 
     /// Record an outcome metric for this iteration (e.g. `bad_debt`,

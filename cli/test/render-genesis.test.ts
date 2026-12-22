@@ -111,7 +111,7 @@ test("a recipe amount the sweep sets reads the run's coordinate, and only an uns
   assert.deepEqual(compiled.problems, []);
   assert.match(
     compiled.genesisRs!,
-    /spl_associated_token_account\(actor_ben, fixture_b, riptide_sim::genesis::swept::<u64>\(&sim\.world, "taker_funding_pct", "20000", "150"\)\?\)\?;/
+    /spl_associated_token_account\(actor_ben, fixture_b, riptide_sim::genesis::swept::<u64>\(&sim\.world, "taker_funding_pct", "20000", "150", Some\("fixture b_ata\[ben\] amount"\)\)\?\)\?;/
   );
 
   const { adapter } = escrow((raw) => {
@@ -119,7 +119,7 @@ test("a recipe amount the sweep sets reads the run's coordinate, and only an uns
     (offer.args as Record<string, unknown>).token_b_wanted_amount = { sweep: "wanted", default: 2_000_000 };
   });
   assert.deepEqual(recipeIdlProblems(adapter.genesis!, adapter.instructions, ESCROW_IDL), []);
-  assert.match(compileRecipe(adapter, ESCROW_IDL).genesisRs!, /token_b_wanted_amount: riptide_sim::genesis::swept::<u64>\(&sim\.world, "wanted", "1", "2000000"\)\?/);
+  assert.match(compileRecipe(adapter, ESCROW_IDL).genesisRs!, /token_b_wanted_amount: riptide_sim::genesis::swept::<u64>\(&sim\.world, "wanted", "1", "2000000", Some\("step offer\[ana\] arg token_b_wanted_amount"\)\)\?/);
 });
 
 test("a swept scale reaches the runtime as the decimal written, never in exponent form", () => {
