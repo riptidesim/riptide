@@ -429,7 +429,7 @@ export function pascalCase(value: string): string {
     .join("");
 }
 
-function rustTypeName(value: string): string {
+export function rustTypeName(value: string): string {
   return pascalCase(value.replace(/[<>:,]+/g, " "));
 }
 

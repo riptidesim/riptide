@@ -4,6 +4,7 @@
 // the executor reads. Regenerated on every `sim generate`.
 import type { Adapter } from "../schemas/adapter.js";
 import {
+  genesisLeaves,
   parseGenesisReference,
   type Genesis,
   type GenesisAddress,
@@ -11,10 +12,10 @@ import {
   type GenesisSwept,
   type GenesisStep
 } from "../schemas/genesis.js";
-import type { GenericIdl, GenericInstruction } from "./idl.js";
+import { definedTypeOf, type GenericIdl, type GenericInstruction, type GenericTypeRef } from "./idl.js";
 import { argRustType, executorAccountRoles, findIdlInstruction } from "./render-flows.js";
 import { wellKnownPubkey } from "./well-known.js";
-import { pascalCase, rustIdent } from "./render-types.js";
+import { pascalCase, rustIdent, rustTypeName } from "./render-types.js";
 import { renderSemantics } from "./render-invariants.js";
 import { planInstructionResolution } from "./resolve-plan.js";
 
@@ -181,7 +182,7 @@ function emit(genesis: Genesis, idl: GenericIdl): string {
     const plan = planInstructionResolution(instruction, idl)!;
     for (const actor of step.for_each ?? [undefined]) {
       out();
-      emitStep(out, step, instruction, new Set(plan.free), actor, outputs.get(step.id) ?? new Set());
+      emitStep(out, step, instruction, new Set(plan.free), actor, outputs.get(step.id) ?? new Set(), idl);
     }
   }
 
@@ -242,7 +243,8 @@ function emitStep(
   instruction: GenericInstruction,
   free: Set<string>,
   actor: Actor,
-  outputs: Set<string>
+  outputs: Set<string>,
+  idl: GenericIdl
 ): void {
   const label = actor ? `${step.id}[${actor}]` : step.id;
   const pascal = pascalCase(instruction.name);
@@ -250,14 +252,16 @@ function emitStep(
   out(`// step \`${label}\`: ${instruction.name}`);
 
   const args = { ...step.args, ...(actor ? (step.args_for[actor] ?? {}) : {}) };
-  for (const value of Object.values(args)) {
-    if (typeof value === "object" && "gen" in value) {
-      const name = generatedLabel(value.name, actor);
-      out(`let ${generatedLocal(name)} = ${value.gen === "pubkey" ? "named_pubkey" : "named_u64"}(&seed, ${str(name)});`);
+  for (const [argName, whole] of Object.entries(args)) {
+    for (const { value } of genesisLeaves(whole, argName)) {
+      if (typeof value === "object" && "gen" in value) {
+        const name = generatedLabel(value.name, actor);
+        out(`let ${generatedLocal(name)} = ${value.gen === "pubkey" ? "named_pubkey" : "named_u64"}(&seed, ${str(name)});`);
+      }
     }
   }
   const argFields = instruction.args
-    .map((arg) => `${rustIdent(arg.name)}: ${argExpr(args[arg.name]!, argRustType(arg.type), actor, `step ${label} arg ${arg.name}`)}`)
+    .map((arg) => `${rustIdent(arg.name)}: ${argExpr(args[arg.name]!, arg.type, actor, `step ${label} arg ${arg.name}`, idl)}`)
     .join(", ");
   const bound = new Map<string, string>();
   for (const [slot, value] of Object.entries(step.signers)) bound.set(slot, identity(value, actor));
@@ -380,11 +384,38 @@ function reference(value: string, actor: Actor, current?: { step: string; actor:
   return fixtureLocal(parsed.name, who);
 }
 
-function argExpr(value: GenesisArg, ty: string, actor: Actor, site: string): string {
-  if (typeof value === "object" && "sweep" in value) return swept(value, ty, site);
-  if (typeof value === "object") {
-    if ("gen" in value) return generatedLocal(generatedLabel(value.name, actor));
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[(\$actor|[A-Za-z_][A-Za-z0-9_]*)\])?$/.exec(value.ref)!;
+/**
+ * `value` as a Rust expression of IDL type `type`: a struct literal of the
+ * types.rs struct, an enum variant, an array or vec of its entries, or a
+ * leaf. A swept leaf records under `site`, extended by its path
+ * (`step open arg config.ltv_bps`).
+ */
+function argExpr(value: GenesisArg, type: GenericTypeRef, actor: Actor, site: string, idl: GenericIdl): string {
+  if (typeof type === "object" && type !== null) {
+    const defined = definedTypeOf(idl, type);
+    if (defined?.type.kind === "struct") {
+      const table = value as Record<string, GenesisArg>;
+      const fields = defined.type.fields.map(
+        (field) => `${rustIdent(field.name)}: ${argExpr(table[field.name]!, field.type, actor, `${site}.${field.name}`, idl)}`
+      );
+      return `crate::types::${rustTypeName(defined.name)} { ${fields.join(", ")} }`;
+    }
+    if (defined?.type.kind === "enum") return `crate::types::${rustTypeName(defined.name)}::${rustTypeName(String(value))}`;
+    if ("array" in type || "vec" in type) {
+      const inner = "array" in type ? type.array[0] : type.vec;
+      const entries = (value as GenesisArg[]).map((entry, index) => argExpr(entry, inner, actor, `${site}[${index}]`, idl));
+      return "array" in type ? `[${entries.join(", ")}]` : `vec![${entries.join(", ")}]`;
+    }
+  }
+  return leafExpr(value, argRustType(type), actor, site);
+}
+
+function leafExpr(value: GenesisArg, ty: string, actor: Actor, site: string): string {
+  if (typeof value === "object" && !Array.isArray(value) && "sweep" in value) return swept(value as GenesisSwept, ty, site);
+  if (typeof value === "object" && !Array.isArray(value)) {
+    const leaf = value as { gen?: string; name?: string; ref?: string };
+    if (leaf.gen !== undefined) return generatedLocal(generatedLabel(leaf.name!, actor));
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[(\$actor|[A-Za-z_][A-Za-z0-9_]*)\])?$/.exec(leaf.ref!)!;
     const who = match[2] === "$actor" ? actor : match[2];
     return generatedLocal(generatedLabel(match[1]!, who));
   }

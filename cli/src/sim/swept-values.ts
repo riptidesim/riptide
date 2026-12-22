@@ -4,6 +4,7 @@
 // before the build; the `sweep_read` gate judges the run itself, from the
 // value each recipe site gave at each coordinate.
 import type { Genesis, GenesisSwept } from "../schemas/genesis.js";
+import { genesisLeaves } from "../schemas/genesis.js";
 import type { SweepConfig } from "./cartography.js";
 import { plainDecimal } from "./render-genesis.js";
 
@@ -47,11 +48,14 @@ export function checkSweptValues(genesis: Genesis, sweep: SweepConfig): SweptVal
     const actors = step.for_each ?? [];
     const overriddenByAll = (arg: string) =>
       actors.length > 0 && actors.every((actor) => step.args_for[actor]?.[arg] !== undefined);
-    for (const [arg, value] of Object.entries(step.args)) {
-      if (!overriddenByAll(arg)) check(`step ${step.id} arg ${arg}`, value);
+    for (const [arg, whole] of Object.entries(step.args)) {
+      if (overriddenByAll(arg)) continue;
+      for (const { path, value } of genesisLeaves(whole, arg)) check(`step ${step.id} arg ${path}`, value);
     }
     for (const [actor, args] of Object.entries(step.args_for)) {
-      for (const [arg, value] of Object.entries(args)) check(`step ${step.id} arg ${arg} for ${actor}`, value);
+      for (const [arg, whole] of Object.entries(args)) {
+        for (const { path, value } of genesisLeaves(whole, arg)) check(`step ${step.id} arg ${path} for ${actor}`, value);
+      }
     }
   }
   return {

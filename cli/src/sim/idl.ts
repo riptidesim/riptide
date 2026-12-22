@@ -169,3 +169,17 @@ function toAnchorSnakeCase(value: string): string {
   }
   return out;
 }
+
+/**
+ * The struct or enum a `{ defined }` type reference names, as types.rs
+ * renders it (only a definition with a `type`), or undefined.
+ */
+export function definedTypeOf(
+  idl: Pick<GenericIdl, "types">,
+  ref: GenericTypeRef
+): { name: string; type: GenericTypeDefinition } | undefined {
+  if (typeof ref !== "object" || ref === null || !("defined" in ref)) return undefined;
+  const name = typeof ref.defined === "string" ? ref.defined : ref.defined.name;
+  const found = idl.types.find((definition) => definition.name === name);
+  return found?.type ? { name, type: found.type } : undefined;
+}

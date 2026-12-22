@@ -34,8 +34,49 @@ const SweptSchema = z.object({
 }).strict();
 export type GenesisSwept = z.infer<typeof SweptSchema>;
 const AmountSchema = z.union([ArgLiteralSchema, SweptSchema]);
-const StepArgSchema = z.union([ArgLiteralSchema, GeneratedSchema, ValueRefSchema, SweptSchema]);
-export type GenesisArg = z.infer<typeof StepArgSchema>;
+/** One value a recipe gives: a literal, a generated value, a reference to one, or a swept number. */
+export type GenesisLeaf =
+  | z.infer<typeof ArgLiteralSchema>
+  | z.infer<typeof GeneratedSchema>
+  | z.infer<typeof ValueRefSchema>
+  | GenesisSwept;
+/**
+ * A step arg: a leaf, or, for an IDL struct, array or vec, a table of fields
+ * or a list whose entries are args themselves (`config = { ltv_bps = 7500,
+ * deposit_limit = { sweep = "cap", scale = 1 } }`).
+ */
+export type GenesisArg = GenesisLeaf | GenesisArg[] | { [field: string]: GenesisArg };
+const StepArgSchema: z.ZodType<GenesisArg> = z.lazy(() =>
+  z.union([
+    ArgLiteralSchema,
+    GeneratedSchema,
+    ValueRefSchema,
+    SweptSchema,
+    z.array(StepArgSchema),
+    z.record(z.string(), StepArgSchema)
+  ])
+);
+
+/** Whether `value` is a leaf the recipe names by its own keys: `gen`, `ref` or `sweep`. */
+export function isSpecialLeaf(
+  value: GenesisArg
+): value is z.infer<typeof GeneratedSchema> | z.infer<typeof ValueRefSchema> | GenesisSwept {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  return GeneratedSchema.safeParse(value).success || ValueRefSchema.safeParse(value).success || SweptSchema.safeParse(value).success;
+}
+
+/**
+ * Every leaf of `value`, with its path below the arg (`config.ltv_bps`,
+ * `weights[2]`): the one walk every reader of step args uses, so a value
+ * nested in a struct is checked, generated and swept like a top-level one.
+ */
+export function genesisLeaves(value: GenesisArg, path: string): Array<{ path: string; value: GenesisLeaf }> {
+  if (Array.isArray(value)) return value.flatMap((entry, index) => genesisLeaves(entry, `${path}[${index}]`));
+  if (value !== null && typeof value === "object" && !isSpecialLeaf(value)) {
+    return Object.entries(value).flatMap(([field, entry]) => genesisLeaves(entry, `${path}.${field}`));
+  }
+  return [{ path, value: value as GenesisLeaf }];
+}
 
 const ActorSchema = z.object({
   id: Ident,
@@ -219,15 +260,17 @@ export function genesisProblems(
     ];
     const definedHere = new Set<string>();
     for (const [at, args] of argSets) {
-      for (const [arg, value] of Object.entries(args)) {
-        if (typeof value !== "object" || "sweep" in value) continue;
-        if ("gen" in value) {
-          if (scope.generated.has(value.name) || definedHere.has(value.name)) {
-            problems.push(`${at}.${arg}: generated value \`${value.name}\` is already defined`);
+      for (const [arg, whole] of Object.entries(args)) {
+        for (const { path, value } of genesisLeaves(whole, arg)) {
+          if (typeof value !== "object" || "sweep" in value) continue;
+          if ("gen" in value) {
+            if (scope.generated.has(value.name) || definedHere.has(value.name)) {
+              problems.push(`${at}.${path}: generated value \`${value.name}\` is already defined`);
+            }
+            definedHere.add(value.name);
+          } else {
+            checkValueRef(value.ref, `${at}.${path}`, step.for_each, scope, problems);
           }
-          definedHere.add(value.name);
-        } else {
-          checkValueRef(value.ref, `${at}.${arg}`, step.for_each, scope, problems);
         }
       }
     }

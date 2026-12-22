@@ -208,9 +208,14 @@ from = "@pool.pool"
   derive must be bound under `accounts`.
 - **Values.** `args` gives every instruction argument; `args_for` overrides
   them per actor. `{ gen = "pubkey", name = "amm_id" }` names a value
-  generated from the seed, so each iteration's setup is reproducible.
+  generated from the seed, so each iteration's setup is reproducible. An
+  arg whose IDL type is a struct is a table of every field, an array or vec
+  a list, an enum the name of a variant with no fields:
+  `config = { ltv_bps = 7500, mode = "Isolated", caps = [1_000, 2_000] }`.
+  Each field takes any value an arg does, a swept one included, so a pool's
+  `ltv_bps` can be the sweep's axis.
 - **Swept values.** A token account's `amount`, an actor's `lamports` or an
-  unsigned integer arg can come from the sweep:
+  unsigned integer arg or struct field can come from the sweep:
   `amount = { sweep = "taker_funding_pct", scale = 20_000, default = 150 }`
   is the run's `taker_funding_pct` coordinate times 20 000, rounded down, so
   with an offer wanting 2 000 000, `100` funds a taker exactly. `default` is

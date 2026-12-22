@@ -128,3 +128,71 @@ test("a swept scale reaches the runtime as the decimal written, never in exponen
     ["20000", "0.29", "0.01", "1000000000000000000000", "0.0000001", "0.00000015", "0"]
   );
 });
+
+// create_amm's fee as a struct: a swept field, an enum, a fixed array and a vec.
+const STRUCT_IDL = GenericIdlSchema.parse({
+  ...JSON.parse(readFileSync(path.join(FIXTURES, "idls", "swap_example.json"), "utf8")),
+  instructions: JSON.parse(readFileSync(path.join(FIXTURES, "idls", "swap_example.json"), "utf8")).instructions.map(
+    (instruction: { name: string; args: Array<{ name: string; type: unknown }> }) =>
+      instruction.name === "create_amm"
+        ? { ...instruction, args: [instruction.args[0], { name: "fee", type: { defined: { name: "FeeConfig" } } }] }
+        : instruction
+  ),
+  types: [
+    ...JSON.parse(readFileSync(path.join(FIXTURES, "idls", "swap_example.json"), "utf8")).types,
+    {
+      name: "FeeConfig",
+      type: {
+        kind: "struct",
+        fields: [
+          { name: "bps", type: "u16" },
+          { name: "mode", type: { defined: { name: "FeeMode" } } },
+          { name: "tiers", type: { array: ["u16", 2] } },
+          { name: "caps", type: { vec: "u64" } }
+        ]
+      }
+    },
+    { name: "FeeMode", type: { kind: "enum", variants: [{ name: "Flat" }, { name: "Tiered" }, { name: "Custom", fields: ["u8"] }] } }
+  ]
+});
+
+function structAdapter(fee: unknown) {
+  const raw = parseToml(readFileSync(ADAPTER, "utf8"), ADAPTER) as { genesis: Record<string, Array<Record<string, unknown>>> };
+  (raw.genesis.steps![0]!.args as Record<string, unknown>).fee = fee;
+  return validateAdapter(raw, ADAPTER);
+}
+
+function structRecipe(fee: unknown) {
+  return compileRecipe(structAdapter(fee), STRUCT_IDL);
+}
+
+/** What `sim generate` checks before it compiles the recipe. */
+function structProblems(fee: unknown) {
+  const adapter = structAdapter(fee);
+  return recipeIdlProblems(adapter.genesis!, adapter.instructions, STRUCT_IDL);
+}
+
+test("a struct arg is given as a table of its fields and built as the IDL's struct", () => {
+  const compiled = structRecipe({ bps: { sweep: "fee_bps", default: 30 }, mode: "Tiered", tiers: [10, 20], caps: [1, 2, 3] });
+  assert.deepEqual(compiled.problems, []);
+  assert.ok(
+    compiled.genesisRs!.includes(
+      'fee: crate::types::FeeConfig { bps: riptide_sim::genesis::swept::<u16>(&sim.world, "fee_bps", "1", "30", Some("step amm arg fee.bps"))?, ' +
+        "mode: crate::types::FeeMode::Tiered, tiers: [10_u16, 20_u16], caps: vec![1_u64, 2_u64, 3_u64] }"
+    ),
+    compiled.genesisRs!
+  );
+});
+
+test("a struct arg that leaves out, misnames or mistypes a field is refused field by field", () => {
+  assert.deepEqual(structProblems({ bps: "x", tiers: [1, 2, 3], caps: 4, extra: 1, mode: "Custom" }), [
+    'genesis.steps[0] (`amm`).args.fee.bps: is "x", not an integer (write one above 9007199254740991 as a decimal string)',
+    "genesis.steps[0] (`amm`).args.fee.mode: variant `Custom` of `FeeMode` carries fields, which a recipe cannot give yet",
+    "genesis.steps[0] (`amm`).args.fee.tiers: has 3 entries; the IDL type holds exactly 2",
+    "genesis.steps[0] (`amm`).args.fee.caps: is 4, not a list",
+    "genesis.steps[0] (`amm`).args.fee.extra: `FeeConfig` has no field `extra` (it has `bps`, `mode`, `tiers`, `caps`)"
+  ]);
+  assert.deepEqual(structProblems(30), [
+    "genesis.steps[0] (`amm`).args.fee: is 30, but `FeeConfig` is a struct: give a table of its fields (`bps`, `mode`, `tiers`, `caps`)"
+  ]);
+});
