@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { renderRunSummary } from "../src/sim/run-summary.js";
+import { refusedActionWarnings, renderRunSummary } from "../src/sim/run-summary.js";
 
 test("a passing run names what was sent, refused and skipped", () => {
   const lines = renderRunSummary({
@@ -81,4 +81,34 @@ test("a refusal the IDL names no error for shows the program's code", () => {
     "sent: deposit 0 ok, refused 2 Custom(4)",
     "  (list the program's errors under `errors` in its IDL to name the codes)"
   ]);
+});
+
+test("a run whose actions the program refused every time says what it never exercised", () => {
+  const sent = (...outcomes: Array<[string, boolean, string?]>) => ({
+    iterations: [
+      {
+        tx_outcomes: [
+          { label: "genesis open", ok: true },
+          ...outcomes.map(([label, ok, error]) => ({ label, ok, error: error ?? null }))
+        ]
+      }
+    ]
+  });
+  // The cold read this caught: every deposit refused UninitializedPool, and the run said it passed.
+  assert.deepEqual(
+    refusedActionWarnings(sent(["deposit", false, "InstructionError(0, Custom(4))"], ["deposit", false, "InstructionError(0, Custom(4))"], ["borrow", false, "InstructionError(0, Custom(4))"])),
+    [
+      "no action succeeded in any iteration: the program refused `borrow` 1× (1 Custom(4)), `deposit` 2× (2 Custom(4)), so the run exercised none of its behaviour; one error for every action usually means state the program needs was never initialized: build tick 0 with a [genesis] recipe whose steps run the initializers (program_account fixtures for a native program's accounts)"
+    ]
+  );
+  assert.deepEqual(
+    refusedActionWarnings(sent(["deposit", true], ["liquidate", false, "InstructionError(0, Custom(7))"], ["liquidate", false, "InstructionError(0, Custom(7))"])),
+    ["every `liquidate` 2× (2 Custom(7)) was refused, so the run never exercised it; check the setup and the scenario reach its precondition"]
+  );
+  assert.deepEqual(refusedActionWarnings(sent(["deposit", true], ["liquidate", false, "x"], ["liquidate", true])), []);
+  assert.deepEqual(
+    refusedActionWarnings({ iterations: [{ tx_outcomes: [{ label: "take_offer", ok: false, expected_error: true }] }] }),
+    [],
+    "a refusal the flow expected is the behaviour it exercises"
+  );
 });

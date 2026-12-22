@@ -100,6 +100,48 @@ export function renderRunSummary(doc: { iterations?: Iteration[]; flows_per_iter
   return lines;
 }
 
+/**
+ * What a run that passed did not exercise: no action the program accepted in
+ * any iteration, or an instruction it refused every time. A run of nothing
+ * but refusals passes, since a refusal is not a failure, yet it shows none of
+ * the program's behaviour; the same refusal every time is usually setup the
+ * program needs (an account no initializer filled) or a scenario that never
+ * reaches the instruction's precondition.
+ */
+export function refusedActionWarnings(doc: { iterations?: Iteration[] }): string[] {
+  const byLabel = new Map<string, { ok: number; refused: Map<string, number> }>();
+  for (const outcome of (doc.iterations ?? []).flatMap((iteration) => iteration.tx_outcomes ?? [])) {
+    if (!outcome.label || outcome.label.startsWith("genesis ") || outcome.expected_error) continue;
+    const entry = byLabel.get(outcome.label) ?? { ok: 0, refused: new Map<string, number>() };
+    if (outcome.ok) entry.ok += 1;
+    else {
+      const name = outcome.error_name ?? unnamedError(outcome.error);
+      entry.refused.set(name, (entry.refused.get(name) ?? 0) + 1);
+    }
+    byLabel.set(outcome.label, entry);
+  }
+  const never = [...byLabel.entries()]
+    .filter(([, entry]) => entry.ok === 0 && entry.refused.size > 0)
+    .sort(([a], [b]) => compareCodePoints(a, b));
+  const describe = ([label, entry]: (typeof never)[number]) => {
+    const refusals = [...entry.refused.entries()].sort(([, a], [, b]) => b - a);
+    const total = refusals.reduce((sum, [, count]) => sum + count, 0);
+    return `\`${label}\` ${total}× (${refusals.map(([name, count]) => `${count} ${name}`).join(", ")})`;
+  };
+  if (never.length > 0 && never.length === byLabel.size) {
+    const errors = new Set(never.flatMap(([, entry]) => [...entry.refused.keys()]));
+    return [
+      `no action succeeded in any iteration: the program refused ${never.map(describe).join(", ")}, so the run exercised none of its behaviour` +
+        (errors.size === 1
+          ? "; one error for every action usually means state the program needs was never initialized: build tick 0 with a [genesis] recipe whose steps run the initializers (program_account fixtures for a native program's accounts)"
+          : "; read the errors against the setup and the actions' preconditions")
+    ];
+  }
+  return never.map(
+    (entry) => `every ${describe(entry)} was refused, so the run never exercised it; check the setup and the scenario reach its precondition`
+  );
+}
+
 /** What refused a transaction the IDL names no error for: `Custom(4)` from `InstructionError(0, Custom(4))`. */
 function unnamedError(error: string | null | undefined): string {
   if (!error) return "unnamed error";

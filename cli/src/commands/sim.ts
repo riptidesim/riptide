@@ -42,7 +42,7 @@ import type { SetupGapsReport } from "../sim/setup-gaps.js";
 import { generatedActingPersonas, generatedAdapter, staleGeneration } from "../sim/generated-from.js";
 import { checkSweptValues } from "../sim/swept-values.js";
 import { draftRecipe } from "../sim/draft-recipe.js";
-import { renderRunSummary } from "../sim/run-summary.js";
+import { refusedActionWarnings, renderRunSummary } from "../sim/run-summary.js";
 import {
   cratePackageName,
   crateInputsSha256,
@@ -1047,6 +1047,10 @@ async function runCargoSimIn(
   const kept = command === "sim run" && !options.out && summaryOut ? await keepMetricsFile(cwd, summaryOut) : { path: null };
   const runArtifact = options.out ? outDir && path.join(outDir, "guided-sim-run.json") : kept.path;
   const runWarnings = kept.warning ? [kept.warning] : [];
+  const runDocument = command === "sim run" && run.code === 0 && outDir ? path.join(outDir, "guided-sim-run.json") : null;
+  if (runDocument && existsSync(runDocument)) {
+    runWarnings.push(...refusedActionWarnings(JSON.parse(await readFile(runDocument, "utf8"))));
+  }
   if (!json) {
     if (kept.path) stderr(`  run document kept at ${path.relative(io.cwd, kept.path) || kept.path} ([sim.metrics] filename)\n`);
     for (const warning of runWarnings) stderr(chalk.yellow(`  warning: ${warning}\n`));
