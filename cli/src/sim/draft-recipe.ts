@@ -125,8 +125,11 @@ export function draftRecipe(adapter: Adapter, idl: GenericIdl): RecipeDraft {
   const actors = Object.keys(adapter.personas).map((persona) => ({ id: persona, persona }));
   if (actors.length > 0) decisions.push("one actor per persona: name them and add more actors as the scenario needs");
   else decisions.push("the adapter declares no personas: add one and an actor running it");
-  const fixtures: Array<Record<string, TomlValue>> = [...mints].sort().map((id) => ({ id, kind: "mint", decimals: 6 }));
-  if (mints.size > 0) decisions.push(`mint decimals default to 6 (${[...mints].sort().join(", ")}): set what the program expects`);
+  // Decimals change what every raw amount means, so the draft never guesses them.
+  const fixtures: Array<Record<string, TomlValue>> = [...mints]
+    .sort()
+    .map((id) => ({ id, kind: "mint", decimals: placeholder(`decimals of the ${id} mint, 0 to 9`) }));
+  if (mints.size > 0) decisions.push(`mint decimals (${[...mints].sort().join(", ")}): set what the program and its token amounts assume`);
   decisions.push("token accounts the actors spend from are not drafted: add a token_account fixture with for_each over the actors");
 
   const exports: Array<Record<string, TomlValue>> = [];

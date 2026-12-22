@@ -34,6 +34,11 @@ test("the token-swap draft orders create_amm before create_pool and compiles onc
   assert.ok(draft.toml.indexOf('instruction = "create_amm"') < draft.toml.indexOf('instruction = "create_pool"'));
   assert.match(draft.toml, /accounts = \{ amm = "@create_amm\.amm", mint_a = "@mint_a", mint_b = "@mint_b" \}/);
   assert.match(draft.toml, /fee = "<decide: u16 value>"/);
+  // Decimals decide what every raw amount means, so the draft leaves them to be chosen.
+  assert.match(draft.toml, /id = "mint_a"\nkind = "mint"\ndecimals = "<decide: decimals of the mint_a mint, 0 to 9>"/);
+  const unfilled = parseToml(readFileSync(path.join(FIXTURES, "recipes", "token-swap", "adapter.toml"), "utf8"), "a") as Record<string, unknown>;
+  unfilled.genesis = (parseToml(draft.toml, "draft") as Record<string, unknown>).genesis;
+  assert.throws(() => validateAdapter(unfilled, "adapter.toml"), /decimals/);
   assert.match(draft.toml, /role = "pool_authority"\nfrom = "@create_pool\.pool_authority"/);
   assert.ok(draft.decisions.includes("set `create_amm`'s `fee` (u16): the IDL does not say what value tick 0 needs"));
   assert.deepEqual(problems, []);
