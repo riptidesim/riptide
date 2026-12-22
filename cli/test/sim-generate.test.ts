@@ -925,7 +925,7 @@ test("the stub flows.rs written before any action was mapped is replaced once ac
   // Checked out with CRLF line endings, it is still the untouched stub.
   await writeFile(flows, renderFlowsStub().replace(/\n/g, "\r\n"));
   await generateQuiet(untouched, derivableAdapter);
-  assert.match(await readFile(flows, "utf8"), /drive_personas\(sim, observe\)/, "the stub sent nothing; the persona flow replaces it");
+  assert.match(await readFile(flows, "utf8"), /drive_personas\(sim, move \|world, agent\|/, "the stub sent nothing; the persona flow replaces it");
 
   const edited = await mkdtemp(path.join(os.tmpdir(), "riptide-stub-edited-"));
   const authored = path.join(edited, ".riptide", "sim", "src", "flows.rs");
@@ -956,6 +956,8 @@ test("an adapter trigger reaches its persona as an ObservationCompare trigger", 
     /condition: TriggerCondition::ObservationCompare \{\n\s+key: "treasury\.total"\.to_string\(\),\n\s+op: ComparisonOp::Lt,\n\s+value: TriggerValue::UInt\(500\),\n\s+\},\n\s+response: "withdraw"\.to_string\(\),/
   );
   assert.match(executor, /weight_boost: Some\(5f64\),/);
-  assert.match(executor, /use riptide_sim::kernel::types::\{ComparisonOp, Policy, PositionSizing, PositionSizingStrategy, Trigger, TriggerCondition, TriggerValue\};/);
+  // The trigger's observation is an [observations.auto] field, so the generated sim reads it.
+  assert.match(executor, /builder = builder\.observe\("treasury\.total", ObservationValue::UInt\(value\)\);/);
+  assert.match(executor, /use riptide_sim::kernel::types::\{ComparisonOp, ObservationValue, Policy, PositionSizing, PositionSizingStrategy, Trigger, TriggerCondition, TriggerValue\};/);
   assert.doesNotMatch(executor, /TODO\(triggers\)/);
 });

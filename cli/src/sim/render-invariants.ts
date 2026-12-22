@@ -392,6 +392,48 @@ function readFields(expr: string, derived: Record<string, string>, seen = new Se
   return keys;
 }
 
+/** Where `account.field` sits in the account's bytes and how wide a number it is, or why it cannot be read. */
+export type FieldPlacement =
+  | { layout: { offset: number; width: number; signed: boolean }; problem?: undefined }
+  | { layout?: undefined; problem: string };
+
+/**
+ * Place one field of an `[accounts]` role: through the adapter's decoder
+ * (a layout block or an spl preset), else the IDL account's layout.
+ */
+export function placeAccountField(
+  adapter: Adapter,
+  layouts: AccountLayouts,
+  account: string,
+  fieldName: string
+): FieldPlacement {
+  const definition = adapter.accounts[account];
+  const name = `${account}.${fieldName}`;
+  const placed = resolveFieldLayout(definition, fieldName, account, layouts);
+  const preset = typeof definition?.decoder === "string" ? PRESET_FIELDS[definition.decoder] : undefined;
+  if (!placed && preset) {
+    return {
+      problem: `it reads ${name}, but the ${String(definition?.decoder)} decoder provides only ${Object.keys(preset).join(", ")}; use one of those field names`
+    };
+  }
+  if (!placed) {
+    return {
+      problem:
+        `it reads ${name}, which neither the adapter's decoder nor the IDL account layout places ` +
+        "(a field missing from the IDL, or one after a variable-length field); " +
+        "declare its offset in the account's decoder block or fix the role field name"
+    };
+  }
+  const stored = placed.type === "publicKey" ? "pubkey" : placed.type;
+  const size = scalarSize(stored);
+  if (size === undefined) {
+    return {
+      problem: `it reads ${name}, a ${stored} rather than a number; declare a scalar field inside it in the account's decoder block`
+    };
+  }
+  return { layout: { offset: placed.offset, width: Math.min(size, MAX_READ_WIDTH), signed: /^i\d+$/.test(stored) } };
+}
+
 function resolveRoleFields(
   semantics: Semantics,
   adapter: Adapter,
@@ -414,39 +456,7 @@ function resolveRoleFields(
         ...(role.missing ? { declaredMissing: role.missing } : {}),
         stepMissing
       };
-      const name = `${account}.${fieldName}`;
-      const placed = resolveFieldLayout(definition, fieldName, account, layouts);
-      const preset = typeof definition?.decoder === "string" ? PRESET_FIELDS[definition.decoder] : undefined;
-      if (!placed && preset) {
-        resolved.push({
-          ...field,
-          problem: `it reads ${name}, but the ${String(definition?.decoder)} decoder provides only ${Object.keys(preset).join(", ")}; use one of those field names`
-        });
-        continue;
-      }
-      if (!placed) {
-        resolved.push({
-          ...field,
-          problem:
-            `it reads ${name}, which neither the adapter's decoder nor the IDL account layout places ` +
-            "(a field missing from the IDL, or one after a variable-length field); " +
-            "declare its offset in the account's decoder block or fix the role field name"
-        });
-        continue;
-      }
-      const stored = placed.type === "publicKey" ? "pubkey" : placed.type;
-      const size = scalarSize(stored);
-      if (size === undefined) {
-        resolved.push({
-          ...field,
-          problem: `it reads ${name}, a ${stored} rather than a number; declare a scalar field inside it in the account's decoder block`
-        });
-      } else {
-        resolved.push({
-          ...field,
-          layout: { offset: placed.offset, width: Math.min(size, MAX_READ_WIDTH), signed: /^i\d+$/.test(stored) }
-        });
-      }
+      resolved.push({ ...field, ...placeAccountField(adapter, layouts, account, fieldName) });
     }
   }
   return resolved;

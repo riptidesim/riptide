@@ -1,0 +1,56 @@
+// An observation the adapter reads from an account (`from = "<role>.<field>"`)
+// reaches personas through the generated executor, with no hand-written Rust.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import { validateAdapter } from "../src/schemas/adapter.js";
+import { GenericIdlSchema } from "../src/sim/idl.js";
+import { declaredObservationReads, renderExecutor, renderRecipeFlows } from "../src/sim/render-flows.js";
+import { parseToml } from "../src/toml.js";
+
+const FIXTURES = path.resolve(process.cwd(), "..", "fixtures");
+const ESCROW = path.join(FIXTURES, "recipes", "escrow", "adapter.toml");
+const ESCROW_IDL = GenericIdlSchema.parse(JSON.parse(readFileSync(path.join(FIXTURES, "idls", "escrow.json"), "utf8")));
+
+function escrowRaw(): Record<string, Record<string, unknown>> {
+  return parseToml(readFileSync(ESCROW, "utf8"), ESCROW) as Record<string, Record<string, unknown>>;
+}
+
+test("the executor reads a shared and a per-actor observation from their token accounts", () => {
+  const adapter = validateAdapter(escrowRaw(), ESCROW);
+  const executor = renderExecutor(adapter, ESCROW_IDL);
+  // The vault is one account; each actor reads its own token A account.
+  assert.match(executor, /let obs_vault = sim\.accounts\.vault\.try_get\("vault"\);/);
+  assert.match(executor, /\.filter_map\(\|\(idx, agent\)\| sim\.accounts\.maker_token_account_a\.try_agent\(idx\)\.map\(\|account\| \(agent\.agent_id\.clone\(\), account\)\)\)/);
+  // An SPL token account's amount sits at byte 64, eight bytes wide.
+  assert.match(executor, /if let Some\(value\) = obs_vault\.and_then\(\|addr\| observed_uint\(world, &addr, 64, 8\)\) \{\s+builder = builder\.observe\("vault_a", ObservationValue::UInt\(value\)\);/);
+  assert.match(executor, /obs_maker_token_account_a\.get\(&agent\.agent_id\)\.copied\(\)\.and_then\(\|addr\| observed_uint\(world, &addr, 64, 8\)\)/);
+  assert.match(executor, /use riptide_sim::kernel::types::\{[^}]*ObservationValue/);
+  // flows.rs hands the declared builder to `observe`, so a later `from` needs no flows.rs change.
+  assert.match(renderRecipeFlows(), /let declared = declared_observations\(sim\);\s+drive_personas\(sim, move \|world, agent\| \{\s+let builder = declared\(world, agent\);\s+observe\(world, agent, builder\)/);
+});
+
+test("an observation whose field no layout places is a named problem, not a zero", () => {
+  const raw = escrowRaw();
+  raw.observations!.vault_a = { type: "uint", from: "vault.balance" };
+  const { reads, problems } = declaredObservationReads(validateAdapter(raw, ESCROW), ESCROW_IDL);
+  assert.deepEqual(problems, [
+    "[observations].vault_a: it reads vault.balance, but the spl_token_account decoder provides only amount; use one of those field names"
+  ]);
+  // The others are still read: the per-actor balance and the offer's numeric [observations.auto] fields.
+  assert.deepEqual(reads.map((read) => read.name), ["my_a_balance", "offer.bump", "offer.id", "offer.token_b_wanted_amount"]);
+});
+
+test("the adapter refuses a from that names no role or is not a number", () => {
+  const unknown = escrowRaw();
+  unknown.observations!.vault_a = { type: "uint", from: "treasury.amount" };
+  assert.throws(() => validateAdapter(unknown, ESCROW), /`\[observations\]\.vault_a\.from`: `treasury` is not an \[accounts\] role/);
+  const pubkey = escrowRaw();
+  pubkey.observations!.vault_a = { type: "pubkey", from: "vault.owner" };
+  assert.throws(() => validateAdapter(pubkey, ESCROW), /an observation read from an account is a number, so its type is `uint` or `int`/);
+  const shape = escrowRaw();
+  shape.observations!.vault_a = { type: "uint", from: "vault" };
+  assert.throws(() => validateAdapter(shape, ESCROW), /write it as `<account role>\.<field>`/);
+});

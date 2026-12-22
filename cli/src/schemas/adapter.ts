@@ -299,6 +299,8 @@ export const ObservationTypeSchema = z.enum(["int", "uint", "bool", "pubkey", "m
 const ObservationShapeSchema = z.object({
   label: z.string().min(1).optional(),
   type: ObservationTypeSchema,
+  /** `<[accounts] role>.<field>`: the generated sim reads the observation from that account. */
+  from: z.string().min(1).optional(),
 }).strict();
 const AutoObservationDefinitionSchema = z.object({
   accounts: z.array(z.string().min(1)).default([]),
@@ -655,6 +657,9 @@ function validateAdapterIdentifiers(adapter: Adapter, path: string): void {
     if (isObservationShapeDefinition(definition) && definition.label !== undefined) {
       checkLabel(path, `${scope}.label`, definition.label);
     }
+    if (isObservationShapeDefinition(definition) && definition.from !== undefined) {
+      checkObservationSource(path, scope, definition, adapter.accounts);
+    }
   }
   for (const [personaName, persona] of Object.entries(adapter.personas)) {
     checkIdentifier(path, `[personas].${personaName}`, personaName);
@@ -887,9 +892,27 @@ function isAutoObservationDefinition(value: unknown): value is { accounts: strin
   return value !== null && typeof value === "object" && !Array.isArray(value) && "accounts" in value && !("type" in value);
 }
 
+function checkObservationSource(
+  path: string,
+  scope: string,
+  definition: { type: string; from?: string },
+  accounts: Record<string, unknown>
+): void {
+  const [role, field, ...rest] = (definition.from ?? "").split(".");
+  if (!role || !field || rest.length > 0) {
+    throw new Error(`${path}: \`${scope}.from\`: write it as \`<account role>.<field>\`, such as \`vault.amount\``);
+  }
+  if (!(role in accounts)) {
+    throw new Error(`${path}: \`${scope}.from\`: \`${role}\` is not an [accounts] role; declare it there or name one that is`);
+  }
+  if (definition.type !== "uint" && definition.type !== "int") {
+    throw new Error(`${path}: \`${scope}.from\`: an observation read from an account is a number, so its type is \`uint\` or \`int\``);
+  }
+}
+
 function isObservationShapeDefinition(
   value: unknown
-): value is { type: z.infer<typeof ObservationTypeSchema>; label?: string } {
+): value is { type: z.infer<typeof ObservationTypeSchema>; label?: string; from?: string } {
   return value !== null && typeof value === "object" && !Array.isArray(value) && "type" in value;
 }
 

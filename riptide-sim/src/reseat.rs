@@ -416,7 +416,8 @@ pub fn step_personas(
         if let Some(key) = missing_trigger_observation(agent, &observation) {
             bail!(
                 "persona `{}` has a trigger on observation `{key}`, but observe() did not provide it: \
-                 add `.observe(\"{key}\", ObservationValue::..)` to the ObservationBuilder in flows.rs `observe`",
+                 declare it in the adapter read from an account (`[observations.{key}] type = \"uint\", from = \"<account>.<field>\"`) and rerun `riptide sim generate`, \
+                 or add `.observe(\"{key}\", ObservationValue::..)` to the ObservationBuilder in flows.rs `observe`",
                 agent.policy.persona_id
             );
         }

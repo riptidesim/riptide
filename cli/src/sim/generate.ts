@@ -20,7 +20,7 @@ import {
 } from "./setup-gaps.js";
 import { renderBootstrapManifest } from "./render-manifest.js";
 import { renderInvariants, renderSemantics, renderViolations, uncheckedInvariants } from "./render-invariants.js";
-import { argLiteralProblems, renderExecutor, renderFlows, renderFlowsStub, renderRecipeFlows } from "./render-flows.js";
+import { argLiteralProblems, declaredObservationReads, renderExecutor, renderFlows, renderFlowsStub, renderRecipeFlows } from "./render-flows.js";
 import { compileRecipe } from "./render-genesis.js";
 import { generationFingerprint, writeGeneratedFrom } from "./generated-from.js";
 import { recipeIdlProblems } from "./recipe-idl.js";
@@ -127,6 +127,14 @@ export async function generateSim(
   options: SimGenerateOptions
 ): Promise<SimGenerateResult> {
   const { resolved, idl, idlPath } = await loadSimInputs(cwd, options.adapter);
+  const unreadObservations = declaredObservationReads(resolved.adapter, idl).problems;
+  if (unreadObservations.length > 0) {
+    throw new SimGenerateError(
+      `${resolved.path}: an observation cannot be read from its account: ${unreadObservations.join("; ")}`,
+      "sim_adapter_invalid",
+      `fix each named [observations] entry's \`from\` in ${resolved.path}, then rerun`
+    );
+  }
   let recipe: string | undefined;
   if (resolved.adapter.genesis) {
     const compiled = recipeIdlProblems(resolved.adapter.genesis, resolved.adapter.instructions, idl);

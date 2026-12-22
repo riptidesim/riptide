@@ -69,17 +69,27 @@ takes = []
 [observations.auto]
 accounts = ["offer"]
 
+# Read from accounts by the generated sim: the open offer's escrowed tokens,
+# and each actor's own token A balance.
+[observations.vault_a]
+type = "uint"
+from = "vault.amount"
+
+[observations.my_a_balance]
+type = "uint"
+from = "maker_token_account_a.amount"
+
 [personas.maker]
 label = "Maker refunding its offer"
 action_rate_multiplier = 1
 action_weights = { refund_offer = 1, no_op = 3 }
-triggers = []
+triggers = [{ if = "my_a_balance < 1", then = "refund_offer", weight_boost = 2 }]
 
 [personas.taker]
 label = "Taker"
 action_rate_multiplier = 1
 action_weights = { take_offer = 1, no_op = 1 }
-triggers = []
+triggers = [{ if = "vault_a > 0", then = "take_offer", weight_boost = 2 }]
 
 [[genesis.actors]]
 id = "ana"

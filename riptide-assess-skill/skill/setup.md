@@ -325,9 +325,15 @@ persona that should act only now and then (a maker that rarely cancels, a
 whale that rarely moves). A trigger, `triggers = [{ if = "vault_a > 0", then =
 "take_offer", weight_boost = 2 }]`, compares an observation with a constant
 (`<`, `>` or `==`) each flow; while it holds, its response is taken outright.
-`observe` in `flows.rs` must provide every key a trigger compares, read from
-the world (the comment above it shows how to pass it addresses from
-`sim.accounts`); a missing key fails the flow and names it.
+Every key a trigger compares must be observed. Declare it read from an
+account and the generated sim reads it, with no Rust: `[observations.vault_a]
+type = "uint", from = "vault.amount"` reads the `vault` role's `amount` through
+its decoder or the IDL layout. A per-actor role (`kind = "agent"`) reads the
+deciding actor's own account, and an account that does not exist reads as 0.
+Numeric `[observations.auto]` fields (`"offer.token_b_wanted_amount"`) are
+read the same way. A key that no account holds (a price, a ratio) is added
+with `.observe(..)` in `observe` in `flows.rs`; a missing key fails the flow
+and names it. `generate` refuses a `from` field no layout places.
 The order personas act in within a flow is drawn from the seed too, so
 whoever reaches a contested offer or position first changes from seed to seed.
 A persona action whose account is already gone (an offer taken, a position

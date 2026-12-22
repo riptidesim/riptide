@@ -12,6 +12,9 @@ import {
 } from "./genesis.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount, GenericTypeRef } from "./idl.js";
 import { planInstructionResolution, type ResolvePlan } from "./resolve-plan.js";
+import { AccountLayouts } from "./account-layout.js";
+import { placeAccountField } from "./render-invariants.js";
+import { compareCodePoints } from "../compare.js";
 import { actorFillsSignerSeat } from "./signer-seats.js";
 import { decodeBase58 } from "./manifest.js";
 import { wellKnownPubkey } from "./well-known.js";
@@ -54,6 +57,15 @@ export function renderFlows(adapter: Adapter, idl: GenericIdl, plan?: GenesisPla
  * authored half is `after_genesis` (anything the recipe cannot express),
  * the persona observation and `guided_flow`.
  */
+const OBSERVE_FN = `/// What each persona sees before it decides. \`declared\` already holds every
+/// observation the adapter reads with \`from = "<account>.<field>"\`
+/// (\`[observations.vault_a] type = "uint", from = "vault.amount"\`). Add any
+/// other observation a trigger compares with \`.observe(..)\`; one that is
+/// missing fails the flow, naming the key.
+fn observe(_world: &mut World, _agent: &Agent, declared: ObservationBuilder) -> AgentObservation {
+    declared.build()
+}`;
+
 export function renderRecipeFlows(): string {
   return `// Persona-driven flows over the tick 0 the adapter's [genesis] recipe builds.
 //
@@ -63,8 +75,8 @@ export function renderRecipeFlows(): string {
 #![allow(dead_code)]
 use riptide_sim::anyhow::Result;
 use riptide_sim::kernel::persona::{Agent, AgentObservation};
-use riptide_sim::World;
-use crate::executor::{drive_personas, minimal_observation};
+use riptide_sim::{ObservationBuilder, World};
+use crate::executor::{declared_observations, drive_personas};
 use crate::Simulation;
 
 /// Runs once, after every recipe step and its checks: setup the recipe cannot
@@ -73,15 +85,112 @@ pub fn after_genesis(_sim: &mut Simulation) -> Result<()> {
     Ok(())
 }
 
-/// What each persona sees before it decides. Every observation an adapter
-/// trigger compares (\`if = "vault_a < 50"\`) must be here, read from the world.
-fn observe(world: &mut World, agent: &Agent) -> AgentObservation {
-    minimal_observation(world, agent)
-}
+${OBSERVE_FN}
 
 /// One flow: every actor observes, decides and executes once.
 pub fn guided_flow(sim: &mut Simulation) -> Result<()> {
-    drive_personas(sim, observe)
+    let declared = declared_observations(sim);
+    drive_personas(sim, move |world, agent| {
+        let builder = declared(world, agent);
+        observe(world, agent, builder)
+    })
+}
+`;
+}
+
+/** An adapter observation the generated sim reads from an account: `[observations.<name>] from = "<role>.<field>"`. */
+export interface ObservationRead {
+  name: string;
+  account: string;
+  isAgent: boolean;
+  layout: { offset: number; width: number; signed: boolean };
+}
+
+function observationType(definition: unknown): string | undefined {
+  if (typeof definition === "string") return definition;
+  if (definition && typeof definition === "object" && "type" in definition) return String(definition.type);
+  return undefined;
+}
+
+/** Every `from` observation and readable `[observations.auto]` field, placed in its account's bytes, and why each one that cannot be is not. */
+export function declaredObservationReads(adapter: Adapter, idl: GenericIdl): { reads: ObservationRead[]; problems: string[] } {
+  const layouts = new AccountLayouts(idl);
+  const reads: ObservationRead[] = [];
+  const problems: string[] = [];
+  for (const [name, definition] of Object.entries(adapter.observations).sort(([a], [b]) => compareCodePoints(a, b))) {
+    if (!definition || typeof definition !== "object" || !("from" in definition) || typeof definition.from !== "string") continue;
+    const [account, field] = definition.from.split(".") as [string, string];
+    const placed = placeAccountField(adapter, layouts, account, field);
+    if (placed.layout) reads.push({ name, account, isAgent: adapter.accounts[account]?.kind === "agent", layout: placed.layout });
+    else problems.push(`[observations].${name}: ${placed.problem}`);
+  }
+  // [observations.auto] fields are named `<account>.<field>` already: read each
+  // numeric one an [accounts] role holds and a layout places.
+  for (const [key, name] of Object.entries(adapter.state_mapping).sort(([a], [b]) => compareCodePoints(a, b))) {
+    const [account, field, ...rest] = key.split(".");
+    const type = observationType(adapter.observations[name]);
+    if (!account || !field || rest.length > 0 || !(account in adapter.accounts) || (type !== "uint" && type !== "int")) continue;
+    if (reads.some((read) => read.name === name)) continue;
+    const placed = placeAccountField(adapter, layouts, account, field);
+    if (placed.layout) reads.push({ name, account, isAgent: adapter.accounts[account]?.kind === "agent", layout: placed.layout });
+  }
+  return { reads, problems };
+}
+
+function renderDeclaredObservations(reads: ObservationRead[]): string {
+  const accounts = [...new Map(reads.map((read) => [read.account, read.isAgent])).entries()];
+  const captures = accounts
+    .map(([account, isAgent]) =>
+      isAgent
+        ? `    let obs_${rustIdent(account)}: BTreeMap<String, Pubkey> = sim
+        .agents
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, agent)| sim.accounts.${rustIdent(account)}.try_agent(idx).map(|account| (agent.agent_id.clone(), account)))
+        .collect();`
+        : `    let obs_${rustIdent(account)} = sim.accounts.${rustIdent(account)}.try_get(${rustStr(account)});`
+    )
+    .join("\n");
+  const observes = reads
+    .map((read) => {
+      const address = read.isAgent ? `obs_${rustIdent(read.account)}.get(&agent.agent_id).copied()` : `obs_${rustIdent(read.account)}`;
+      const [helper, variant] = read.layout.signed ? ["observed_int", "Int"] : ["observed_uint", "UInt"];
+      return `        if let Some(value) = ${address}.and_then(|addr| ${helper}(world, &addr, ${read.layout.offset}, ${read.layout.width})) {
+            builder = builder.observe(${rustStr(read.name)}, ObservationValue::${variant}(value));
+        }`;
+    })
+    .join("\n");
+  const closure =
+    reads.length === 0
+      ? "    move |_world, _agent| ObservationBuilder::new(1)"
+      : `    move |world, agent| {
+        let mut builder = ObservationBuilder::new(1);
+${observes}
+        builder
+    }`;
+  return `/// The observations the adapter reads from accounts (\`[observations.<name>]
+/// from = "<role>.<field>"\`), as a builder flows.rs \`observe\` adds its own to.
+/// A per-actor role reads the deciding actor's account. An account that does
+/// not exist (closed, or never created) reads as 0; one too short for the
+/// field is left out, so a trigger on it names the key.
+pub fn declared_observations(sim: &Simulation) -> impl Fn(&mut World, &Agent) -> ObservationBuilder + 'static {
+${captures ? `${captures}\n` : ""}${closure}
+}
+
+fn observed_uint(world: &World, addr: &Pubkey, offset: usize, width: usize) -> Option<u64> {
+    if world.get_account(addr).is_none() {
+        return Some(0);
+    }
+    world.read_uint(addr, offset, width).map(|value| u64::try_from(value).unwrap_or(u64::MAX))
+}
+
+fn observed_int(world: &World, addr: &Pubkey, offset: usize, width: usize) -> Option<i64> {
+    if world.get_account(addr).is_none() {
+        return Some(0);
+    }
+    world
+        .read_int(addr, offset, width)
+        .map(|value| i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX }))
 }
 `;
 }
@@ -89,7 +198,7 @@ pub fn guided_flow(sim: &mut Simulation) -> Result<()> {
 /** The generated half of the sim crate, `src/executor.rs`. See {@link renderFlows}. */
 export function renderExecutor(adapter: Adapter, idl: GenericIdl): string {
   const model = analyzeExecutor(adapter, idl);
-  return model ? assembleExecutor(model) : renderExecutorStub();
+  return model ? assembleExecutor(model, declaredObservationReads(adapter, idl).reads) : renderExecutorStub();
 }
 
 interface ExecutorModel {
@@ -492,7 +601,7 @@ ${build}
     }`;
 }
 
-function assembleExecutor(input: ExecutorModel): string {
+function assembleExecutor(input: ExecutorModel, observationReads: ObservationRead[]): string {
   const structSharedFields = [...input.sharedFields.keys()]
     .map((ident) => `    ${ident}: ${input.recipe ? "Option<Pubkey>" : "Pubkey"},`)
     .concat(input.recipe ? ["    bindings: riptide_sim::genesis::Bindings,"] : [])
@@ -598,6 +707,7 @@ function assembleExecutor(input: ExecutorModel): string {
   const kernelTypes = [
     usesArgLiteral ? "ArgLiteral" : null,
     usesTriggers ? "ComparisonOp" : null,
+    observationReads.length > 0 ? "ObservationValue" : null,
     "Policy",
     "PositionSizing",
     "PositionSizingStrategy",
@@ -642,6 +752,7 @@ pub fn minimal_observation(_world: &mut World, _agent: &Agent) -> AgentObservati
     ObservationBuilder::new(1).build()
 }
 
+${renderDeclaredObservations(observationReads)}
 /// Generated action sink: turns a chosen [\`RuntimeAction\`] into a real
 /// transaction against the program via the generated instruction builders.
 struct GeneratedExecutor {
@@ -798,28 +909,16 @@ use riptide_sim::solana_sdk::signature::Keypair;
 
   const body = `${genesisHelpers}${initBody}
 
-/// What each persona sees before it decides. Every observation an adapter
-/// trigger compares (\`if = "vault_a < 50"\`) must be here, read from the world.
-/// Pass the addresses it reads from \`guided_flow\`, which can see \`sim.accounts\`:
-///
-///     fn observe(world: &mut World, _agent: &Agent, vault: Pubkey) -> AgentObservation {
-///         ObservationBuilder::new(1)
-///             .observe("vault_a", ObservationValue::UInt(token_amount(world, &vault)))
-///             .build()
-///     }
-///
-///     let vault = sim.accounts.vault.get("vault");
-///     drive_personas(sim, move |world, agent| observe(world, agent, vault))
-///
-/// A trigger whose observation is missing fails the flow, naming the key.
-fn observe(world: &mut World, agent: &Agent) -> AgentObservation {
-    minimal_observation(world, agent)
-}
+${OBSERVE_FN}
 
 /// One flow: the persona roster observes, decides and executes once. Advance
 /// the clock, move an oracle or run an adversary here.
 pub fn guided_flow(sim: &mut Simulation) -> Result<()> {
-    drive_personas(sim, observe)
+    let declared = declared_observations(sim);
+    drive_personas(sim, move |world, agent| {
+        let builder = declared(world, agent);
+        observe(world, agent, builder)
+    })
 }
 `;
   const fromStrImport = body.includes("Pubkey::from_str(") ? "use std::str::FromStr;\n" : "";
@@ -835,9 +934,9 @@ ${headerNote}
 
 ${fromStrImport}use riptide_sim::anyhow::Result;
 use riptide_sim::kernel::persona::{Agent, AgentObservation};
-${genesisImports}use riptide_sim::World;
+${genesisImports}use riptide_sim::{ObservationBuilder, World};
 
-use crate::executor::{build_agents, build_runtime, drive_personas, minimal_observation};
+use crate::executor::{build_agents, build_runtime, declared_observations, drive_personas};
 use crate::Simulation;
 
 ${body}`;
