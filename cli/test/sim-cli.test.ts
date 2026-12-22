@@ -360,7 +360,9 @@ test("an interrupted sim run stops the sim and leaves no temporary run folder", 
   );
   await writeFile(path.join(dir, "Riptide.toml"), '[sim.sweep]\nname = "donation_multiple"\nvalues = [0, 1]\n');
   const pidFile = path.join(dir, "pid");
-  const child = spawn(process.execPath, [cliEntrypoint, "sim", "run", ".riptide/sim", "--json"], { cwd, stdio: "ignore" });
+  const child = spawn(process.execPath, [cliEntrypoint, "sim", "run", ".riptide/sim", "--json"], { cwd, stdio: ["ignore", "pipe", "ignore"] });
+  let printed = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (printed += chunk));
   const exited = new Promise<NodeJS.Signals | null>((resolve) => child.once("exit", (_code, signal) => resolve(signal)));
   try {
     for (let waited = 0; !existsSync(pidFile); waited += 100) {
@@ -369,6 +371,7 @@ test("an interrupted sim run stops the sim and leaves no temporary run folder", 
     }
     child.kill("SIGINT");
     assert.equal(await exited, "SIGINT", "the CLI ends as the signal asks");
+    assert.equal(printed, "", "and reports no failure for the sim it stopped");
     const pid = Number(await readFile(pidFile, "utf8"));
     const alive = () => {
       try {

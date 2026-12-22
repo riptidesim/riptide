@@ -238,7 +238,10 @@ test("command io: sim run and sim debug pipe the sim crate's output into the inj
 
   const debugged = await drive(cwd, (io) => runSimDebug(".riptide/sim", { seed: "ab" }, io));
   assert.equal(debugged.exitCode, 0, debugged.stderr);
-  assert.match(debugged.stdout, /sim stdout: --iterations 1 --seed ab --debug\n/);
+  // A replay gets a temporary folder too, so it never writes a [sim.metrics] file.
+  const debugOut = /sim stdout: --iterations 1 --seed ab --debug --out (\S+)\n/.exec(debugged.stdout)?.[1];
+  assert.ok(debugOut, debugged.stdout);
+  assert.equal(existsSync(debugOut), false);
 });
 
 /** A minimal Workspace holding one guided-sim sweep run and its manifest. */

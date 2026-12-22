@@ -4,6 +4,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { access, mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -147,6 +148,39 @@ test("sim run on a sweep where no iteration completed is a failure naming the fi
   assert.equal(envelope.error?.code, "sim_run_no_iteration_completed");
   assert.match(envelope.error!.message, /all 2 iterations errored.*airdrop exceeds admin balance/);
   assert.match(envelope.error!.next, /riptide sim debug \.riptide\/sim --seed ab0 --at donation_multiple=0 --json/);
+});
+
+/** Writes its run document to --out, or, given none, to the [sim.metrics] file, as the runner does. */
+function documentWritingMain(main: string): string {
+  return main.replace(
+    "fn main() {",
+    'fn main() {\n    let argv: Vec<String> = std::env::args().collect();\n' +
+      '    let file = match argv.iter().position(|a| a == "--out") {\n' +
+      '        Some(i) => std::path::Path::new(&argv[i + 1]).join("guided-sim-run.json"),\n' +
+      '        None => std::path::PathBuf::from("artifacts/run.json"),\n' +
+      "    };\n" +
+      "    std::fs::create_dir_all(file.parent().unwrap()).unwrap();\n" +
+      '    std::fs::write(&file, "{\\"iterations\\":[]}").unwrap();'
+  );
+}
+
+test("a failed run without --out still reports why its document was not kept", async () => {
+  const cwd = await sweepCrate(documentWritingMain(erroringSweepMain([0, 1])));
+  const manifest = path.join(cwd, ".riptide", "sim", "Riptide.toml");
+  await mkdir(path.join(cwd, ".riptide", "sim", "artifacts"), { recursive: true });
+  await writeFile(manifest, `${await readFile(manifest, "utf8")}\n[sim.metrics]\nenabled = true\nfilename = "artifacts"\n`);
+  const { envelope } = await drive(cwd, (io) => runSimRun(".riptide/sim", { json: true }, io));
+  assert.equal(envelope.error?.code, "sim_run_no_iteration_completed");
+  assert.match(((envelope.data as { warnings: string[] }).warnings)[0]!, /could not be kept at .*artifacts/);
+});
+
+test("a sim debug replay never writes the [sim.metrics] file a run keeps", async () => {
+  const cwd = await sweepCrate(documentWritingMain(ECHO_ARGS_MAIN));
+  const manifest = path.join(cwd, ".riptide", "sim", "Riptide.toml");
+  await writeFile(manifest, `${await readFile(manifest, "utf8")}\n[sim.metrics]\nenabled = true\nfilename = "artifacts/run.json"\n`);
+  await drive(cwd, (io) => runSimDebug(".riptide/sim", { seed: "ab", at: ["donation_multiple=1"], json: true }, io));
+  assert.equal(existsSync(path.join(cwd, ".riptide", "sim", "artifacts", "run.json")), false);
+  assert.deepEqual(await readdir(path.join(cwd, ".riptide", "sim", "target")).then((names) => names.filter((name) => name.startsWith("riptide-run-"))), []);
 });
 
 test("a run whose every iteration errored records no provenance, so sim surface will not build on it", async () => {

@@ -756,8 +756,10 @@ async function runCargoSim(
   // the run is reported: the summary, the gates and which iterations broke an
   // invariant are read from it. It sits in the crate's target folder, beside
   // the build, not in a shared /tmp.
+  // sim debug gets one too, so the runner never writes a [sim.metrics] file
+  // from a replay, over a run that file names.
   let summaryOut: string | null = null;
-  if (command === "sim run" && options.firingCheck !== true && !options.out) {
+  if (options.firingCheck !== true && !options.out) {
     const target = path.resolve(io.cwd, simPath, "target");
     await mkdir(target, { recursive: true });
     summaryOut = await mkdtemp(path.join(target, "riptide-run-"));
@@ -774,6 +776,12 @@ async function runCargoSim(
 
 /** The cargo processes running now, so an interrupt can stop them first. */
 const runningCargo = new Set<ChildProcess>();
+/**
+ * Set once an interrupt began: a cargo it stopped then closes without
+ * completing its command, so nothing reports the stop as a build or run
+ * failure before the process ends with the signal.
+ */
+let interrupting = false;
 
 /**
  * Until the returned function is called, SIGINT or SIGTERM stops any running
@@ -788,6 +796,7 @@ function removeOnSignal(dir: string): () => void {
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     const handler = () => {
       remove();
+      interrupting = true;
       void stopCargo(signal).then(() => {
         rmSync(dir, { recursive: true, force: true });
         process.kill(process.pid, signal);
@@ -806,7 +815,8 @@ async function stopCargo(signal: NodeJS.Signals): Promise<void> {
         new Promise<void>((resolve) => {
           if (child.exitCode !== null || child.signalCode !== null) return resolve();
           const force = setTimeout(() => child.kill("SIGKILL"), 5_000);
-          child.once("close", () => {
+          // exit, not close: a process cargo started may hold the pipes open after cargo is gone.
+          child.once("exit", () => {
             clearTimeout(force);
             resolve();
           });
@@ -1021,7 +1031,7 @@ async function runCargoSimIn(
   // The folder an envelope names: a temporary one is gone once the run is reported.
   const reportedOut = options.out ? outDir : null;
   // A run without --out keeps its document where [sim.metrics] says, as the runner would.
-  const kept = !options.out && summaryOut ? await keepMetricsFile(cwd, summaryOut) : { path: null };
+  const kept = command === "sim run" && !options.out && summaryOut ? await keepMetricsFile(cwd, summaryOut) : { path: null };
   const runArtifact = options.out ? outDir && path.join(outDir, "guided-sim-run.json") : kept.path;
   const runWarnings = kept.warning ? [kept.warning] : [];
   if (!json) {
@@ -1102,7 +1112,8 @@ async function runCargoSimIn(
       out: reportedOut,
       failing_seed: failingSeed ?? null,
       failing_coordinate: failingCoordinate.length > 0 ? Object.fromEntries(failingCoordinate) : null,
-      log_tail: tailLines(run.log, LOG_TAIL_LINES)
+      log_tail: tailLines(run.log, LOG_TAIL_LINES),
+      warnings: runWarnings
     };
     if (!failingSeed) return fail(runnerFailure(run, command, simPath), run.code, data);
     const setup = runDir ? await setupFailure(runDir, failingSeed, cwd, simPath, options.flows) : undefined;
@@ -1121,7 +1132,8 @@ async function runCargoSimIn(
 
   if (noneCompleted) {
     const setup = runDir ? await setupFailure(runDir, firstErrored.seed, cwd, simPath, options.flows) : undefined;
-    if (setup) return fail(setup, 1, { crate: cwd, out: reportedOut, errored_iterations: errored });
+    const data = { crate: cwd, out: reportedOut, errored_iterations: errored, warnings: runWarnings };
+    if (setup) return fail(setup, 1, data);
     return fail(
       {
         code: "sim_run_no_iteration_completed",
@@ -1129,7 +1141,7 @@ async function runCargoSimIn(
         next: `replay it with \`${firstErrored.replay}\`, repair the init or flow its log names, then rerun \`riptide sim run ${simPath} --json\``
       },
       1,
-      { crate: cwd, out: reportedOut, errored_iterations: errored }
+      data
     );
   }
   stdout(
@@ -1483,7 +1495,7 @@ function spawnCargo(
     });
     child.once("close", (closeCode) => {
       runningCargo.delete(child);
-      resolve({ code: closeCode ?? 1, log });
+      if (!interrupting) resolve({ code: closeCode ?? 1, log });
     });
   });
 }
