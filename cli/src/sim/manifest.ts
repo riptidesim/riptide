@@ -271,7 +271,7 @@ function validateSweep(value: unknown, findings: SimManifestFinding[]): void {
       });
     }
   } else {
-    stringField(value, "name", "sim.sweep.name", findings);
+    validateAxisName(stringField(value, "name", "sim.sweep.name", findings), "sim.sweep.name", findings);
     validateSweepValues(value["values"], "sim.sweep.values", findings);
     validateAxisControl(value["control"], "sim.sweep.control", findings);
   }
@@ -315,7 +315,7 @@ function validateSweepAxes(value: unknown, findings: SimManifestFinding[]): void
       return;
     }
     rejectUnknownKeys(axis, SWEEP_AXIS_KEYS, axisPath, findings);
-    stringField(axis, "name", `${axisPath}.name`, findings);
+    validateAxisName(stringField(axis, "name", `${axisPath}.name`, findings), `${axisPath}.name`, findings);
     validateSweepValues(axis["values"], `${axisPath}.values`, findings);
     validateAxisControl(axis["control"], `${axisPath}.control`, findings);
   });
@@ -963,6 +963,21 @@ function accountValue(parsed: Record<string, unknown>): unknown {
     if (isRecord(value)) return value;
   }
   return parsed;
+}
+
+/**
+ * An axis name is an identifier: it travels in `--sweep <name>=<v1>,<v2>` and
+ * the runtime trims it, so spaces, `=` or `,` would make the CLI and the sim
+ * name different axes.
+ */
+function validateAxisName(name: string | undefined, diagnosticPath: string, findings: SimManifestFinding[]): void {
+  if (name === undefined || /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return;
+  findings.push({
+    level: "fail",
+    code: "sweep-axis-name",
+    path: diagnosticPath,
+    message: `${diagnosticPath} ${JSON.stringify(name)} must be an identifier: letters, digits and _, not starting with a digit`
+  });
 }
 
 function stringField(

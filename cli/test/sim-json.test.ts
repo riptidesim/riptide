@@ -559,6 +559,23 @@ test("sim surface attributes a run only to the unchanged crate that produced it"
     /strategy\.rs changed after this run's sim was compiled from it/
   );
 
+  // A run that swept other axes than the manifest declares.
+  const otherAxes = await tempRepo("surface-other-axes");
+  await writeGuidedSimWorkspace(otherAxes);
+  const otherAxesCrate = path.join(otherAxes, ".riptide", "sim");
+  const otherAxesRun = JSON.parse(await readFile(path.join(runDir(otherAxes), "guided-sim-run.json"), "utf8")) as Record<string, unknown>;
+  otherAxesRun.sweep_axes = ["rate_shock_bps"];
+  await writeFile(path.join(runDir(otherAxes), "guided-sim-run.json"), JSON.stringify(otherAxesRun));
+  await proveRun(runDir(otherAxes), otherAxesCrate);
+  assertSuccess(await surface(otherAxes), "sim surface");
+  otherAxesRun.sweep_axes = ["rate_shock_bps", "y"];
+  await writeFile(path.join(runDir(otherAxes), "guided-sim-run.json"), JSON.stringify(otherAxesRun));
+  await proveRun(runDir(otherAxes), otherAxesCrate);
+  assert.match(
+    assertFailure(await surface(otherAxes), "sim surface", "sim_surface_axes_mismatch", 2).error!.message,
+    /swept `rate_shock_bps`, `y`, but .*Riptide\.toml declares `rate_shock_bps`/
+  );
+
   // Crate A's run handed to crate B.
   const other = await tempRepo("surface-other-crate");
   await writeGuidedSimWorkspace(other);

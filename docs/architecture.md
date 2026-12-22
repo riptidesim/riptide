@@ -527,7 +527,8 @@ text output without it is a debugging aid for contributors.
   `sim_surface_run_unverified` (no provenance, or the run changed after it
   was written), `sim_surface_crate_mismatch`, `sim_surface_sweep_missing`,
   `sim_sweep_invalid`, `sim_surface_run_stale` (the crate changed since the
-  run), `sim_surface_failed`.
+  run), `sim_surface_axes_mismatch` (the run swept other axes than the
+  manifest declares), `sim_surface_failed`.
 - **`sim fork`**: `data` names the address, cluster, snapshot path and
   whether the cache was reused. Failures: `sim_fork_cache_invalid`,
   `sim_fork_fetch_failed`, `sim_fork_account_not_found`, `sim_fork_failed`.

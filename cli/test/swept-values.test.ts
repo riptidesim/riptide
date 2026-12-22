@@ -60,3 +60,13 @@ test("a sweep value or scale the CLI and the sim could read differently is refus
   assert.throws(() => genesis(1.0000000000000002), /at most 15 significant digits/);
   assert.throws(() => genesis(1e40), /too large for u64/);
 });
+
+test("a sweep axis name is an identifier, so the CLI and the sim name the same axis", async () => {
+  const { sweepFailures } = await import("../src/sim/manifest.js");
+  assert.deepEqual(sweepFailures({ name: " y ", values: [1, 2] }).map((finding) => finding.code), ["sweep-axis-name"]);
+  assert.deepEqual(
+    sweepFailures({ axes: [{ name: "x", values: [1, 2] }, { name: "a=b", values: [1, 2] }] }).map((finding) => finding.path),
+    ["sim.sweep.axes[1].name"]
+  );
+  assert.deepEqual(sweepFailures({ name: "rate_shock_bps", values: [1, 2] }), []);
+});

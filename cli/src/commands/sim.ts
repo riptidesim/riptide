@@ -606,6 +606,17 @@ export async function runSimSurface(
     const cartography =
       (await readCartographyConfig(manifestPath)) ??
       ({ class: "generic", riskObjective: sweep.name } as const);
+    // The axes the run swept, when the runtime recorded them, are the manifest's.
+    const declaredAxes = sweepAxes(sweep).map((axis) => axis.name);
+    const ranAxes = (runDoc as { sweep_axes?: unknown }).sweep_axes;
+    if (Array.isArray(ranAxes) && JSON.stringify(ranAxes) !== JSON.stringify(declaredAxes)) {
+      throw new SimCommandError(
+        `${runFile} swept ${ranAxes.length > 0 ? ranAxes.map((axis) => `\`${String(axis)}\``).join(", ") : "nothing"}, ` +
+          `but ${manifestPath} declares ${declaredAxes.map((axis) => `\`${axis}\``).join(", ")}, so the surface would place its runs on axes they did not vary`,
+        "sim_surface_axes_mismatch",
+        rerunSweep
+      );
+    }
 
     const positiveControl = await readPositiveControlConfig(manifestPath, sweep.name);
     const lifecycle = await readLifecycleConfig(manifestPath);
