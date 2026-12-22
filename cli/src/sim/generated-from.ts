@@ -128,6 +128,16 @@ export async function staleGeneration(
   };
 }
 
+/** The adapter the crate at `crateDir` was generated from, with its path, or null when it has no record or no longer loads. */
+export async function generatedAdapter(crateDir: string): Promise<{ adapter: Adapter; path: string } | null> {
+  const file = path.join(crateDir, GENERATED_FROM_FILE);
+  if (!existsSync(file)) return null;
+  const record = JSON.parse(await readFile(file, "utf8")) as Partial<GeneratedFrom>;
+  if (typeof record.adapter !== "string") return null;
+  const loaded = await loadAdapter(path.resolve(crateDir, record.adapter), { cwd: crateDir });
+  return loaded.ok ? { adapter: loaded.value.adapter, path: loaded.value.resolved.path } : null;
+}
+
 /** The personas of `adapter` that can send an action. */
 export function actingPersonas(adapter: Adapter): string[] {
   return Object.entries(adapter.personas ?? {})

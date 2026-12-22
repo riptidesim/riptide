@@ -39,7 +39,8 @@ import {
   type SimManifestLintReport
 } from "../sim/manifest.js";
 import type { SetupGapsReport } from "../sim/setup-gaps.js";
-import { generatedActingPersonas, staleGeneration } from "../sim/generated-from.js";
+import { generatedActingPersonas, generatedAdapter, staleGeneration } from "../sim/generated-from.js";
+import { constantSweptValues } from "../sim/swept-values.js";
 import { draftRecipe } from "../sim/draft-recipe.js";
 import { renderRunSummary } from "../sim/run-summary.js";
 import {
@@ -823,6 +824,22 @@ async function runCargoSimIn(
     if (!(err instanceof SweepConfigError)) throw err;
     if (json) return fail({ code: err.code, message: oneLineMessage(err.message), next: err.next }, 2);
     stderr(chalk.red(`riptide sim: ${err.message}\n`));
+    return 2;
+  }
+  const recipe = declaredSweep && !options.debug && !firingCheck ? await generatedAdapter(cwd) : null;
+  const constant = recipe?.adapter.genesis ? constantSweptValues(recipe.adapter.genesis, declaredSweep!)[0] : undefined;
+  if (constant) {
+    const adapter = path.relative(io.cwd, recipe!.path) || recipe!.path;
+    const failure = {
+      code: "sim_sweep_value_constant",
+      message:
+        `the recipe's ${constant.where} is ${constant.value} at every ${constant.axis} coordinate ` +
+        `(${constant.coordinates.join(", ")}): times scale ${constant.scale}, each rounds down to it, so the sweep would repeat one setup`,
+      next: `raise that value's \`scale\` in ${adapter} so the coordinates give different values, then run \`riptide sim refresh --adapter ${adapter} --dir ${simPath} --json\` and rerun`
+    };
+    if (json) return fail(failure, 2);
+    stderr(chalk.red(`riptide sim: ${failure.message}\n`));
+    stderr(`  next: ${failure.next}\n`);
     return 2;
   }
   if (options.debug) {
