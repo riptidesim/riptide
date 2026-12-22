@@ -254,8 +254,9 @@ test("an Assessment whose personas never acted is emitted, saying the sweep test
       actingPersonas: ["lp", "trader"]
     });
     await emitCartographyRoot(artifacts, root);
-    const { code, stderr } = await assessRoot(root);
+    const { code, stdout, stderr } = await assessRoot(root);
     assert.equal(code, 0, stderr);
+    assert.match(stdout, /! personas_acted/, "a warning is not shown as a pass");
     const markdown = await readFile(path.join(root, "assessment.md"), "utf8");
     assert.match(markdown, /\| personas_acted \| warn \| the adapter's persona\(s\) `lp`, `trader` never acted: .*tested only the authored flows/);
     const json = JSON.parse(await readFile(path.join(root, "assessment.json"), "utf8")) as {

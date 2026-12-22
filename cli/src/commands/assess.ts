@@ -684,7 +684,7 @@ function executionHonestyLines(
   const head = report.status === "blocked" ? c.yellow("blocked") : c.dim("pass");
   const lines = [`  Execution honesty: ${head}`];
   for (const gate of report.gates) {
-    const mark = gate.status === "fail" ? c.yellow("✗") : c.dim("✓");
+    const mark = gate.status === "fail" ? c.yellow("✗") : gate.status === "warn" ? c.yellow("!") : c.dim("✓");
     lines.push(`    ${mark} ${gate.id}`);
   }
   return lines;

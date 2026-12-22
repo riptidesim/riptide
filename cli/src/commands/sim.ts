@@ -706,7 +706,7 @@ export async function runSimSurface(
         )
       );
       for (const gate of honesty.gates) {
-        const mark = gate.status === "fail" ? chalk.red("✗") : dim("✓");
+        const mark = gate.status === "fail" ? chalk.red("✗") : gate.status === "warn" ? chalk.yellow("!") : dim("✓");
         stderr(`    ${mark} ${gate.id}: ${gate.detail}\n`);
       }
       if (blocked) {
