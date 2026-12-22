@@ -60,7 +60,7 @@ The **Engine** is the deterministic simulation machinery: the `riptide` CLI and
 the sim runtime. The Skill is its only driver. Users never run it, and the
 Assessment never directs them to.
 
-**Version Pin:** `0.12.0`, the one Engine version this Skill release names.
+**Version Pin:** `0.13.0`, the one Engine version this Skill release names.
 The Skill and the Engine are released together, so this is also the Skill's
 own version.
 
@@ -68,7 +68,7 @@ The Skill resolves the Engine only through npm at the Version Pin. Every
 Engine command runs as:
 
 ```bash
-npx --yes @riptidesim/cli@0.12.0 <command>
+npx --yes @riptidesim/cli@0.13.0 <command>
 ```
 
 This bundle writes that invocation as `riptide <command>` for short. Never run
@@ -103,7 +103,7 @@ and install nothing but the pinned Engine.
 | `node >= 20` | `node --version` | it prints `v20` or later |
 | `cargo` | `cargo --version` | it exits 0 |
 | `cargo-build-sbf` | `cargo-build-sbf --version` | it exits 0 |
-| the Engine | `npx --yes @riptidesim/cli@0.12.0 --version` | it prints `0.12.0` |
+| the Engine | `npx --yes @riptidesim/cli@0.13.0 --version` | it prints `0.13.0` |
 | `anchor`, only when an Anchor program has no `target/deploy/*.so` yet | `anchor --version` | it prints the `anchor_version` that `Anchor.toml` `[toolchain]` pins, or any version when none is pinned |
 
 If any check fails, stop and deliver a **Blocker Report** that names the
