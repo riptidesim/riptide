@@ -92,6 +92,9 @@ crate.
   persona_args = { swap_a = true }
   ```
 
+  `sim generate` refuses a persona that can send the action without the value
+  (it would send 0 or false), or with one that does not fit the arg's type.
+
   Write an integer above 9007199254740991 as a decimal string
   (`max_amount_in = "18446744073709551615"`): TOML numbers that large are
   rounded when read, so the adapter refuses them.

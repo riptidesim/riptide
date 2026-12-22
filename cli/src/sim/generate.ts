@@ -119,7 +119,7 @@ export async function generateSim(
     throw new SimGenerateError(
       `${resolved.path}: ${argProblems.join("; ")}`,
       "sim_adapter_invalid",
-      `change each value in ${resolved.path} to one its IDL type holds, then rerun`
+      `change each value in ${resolved.path} to one its IDL type holds, and set each persona value an instruction reads, then rerun`
     );
   }
   const outDir = path.resolve(cwd, options.dir ?? ".riptide/sim");

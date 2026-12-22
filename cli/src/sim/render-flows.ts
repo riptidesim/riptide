@@ -13,6 +13,7 @@ import {
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount, GenericTypeRef } from "./idl.js";
 import { planInstructionResolution, type ResolvePlan } from "./resolve-plan.js";
 import { actorFillsSignerSeat } from "./signer-seats.js";
+import { decodeBase58 } from "./manifest.js";
 import { wellKnownPubkey } from "./well-known.js";
 
 type PersonaDefinition = Adapter["personas"][string];
@@ -1050,7 +1051,7 @@ const DECIMAL = /^-?[0-9]+$/;
  * generated crate, or, below 2^64 after TOML rounding, take a different number.
  */
 export function argLiteralProblems(adapter: Adapter, idl: GenericIdl): string[] {
-  const problems: string[] = [];
+  const problems: string[] = [...personaArgProblems(adapter, idl)];
   for (const [ixName, mapping] of Object.entries(adapter.instructions)) {
     const instruction = findIdlInstruction(idl, ixName);
     if (!instruction) continue;
@@ -1078,6 +1079,65 @@ export function argLiteralProblems(adapter: Adapter, idl: GenericIdl): string[] 
     }
   }
   return problems;
+}
+
+/**
+ * Each `@persona.<key>` an instruction arg reads, checked against every persona
+ * that can send it. The generated reader falls back to 0, false or the default
+ * address for a key that is unset or of the wrong kind, and casts the integer
+ * to the arg's type, so without this an LP that forgot `amount_b` deposits zero.
+ */
+function personaArgProblems(adapter: Adapter, idl: GenericIdl): string[] {
+  const problems: string[] = [];
+  for (const [ixName, mapping] of Object.entries(adapter.instructions)) {
+    const instruction = findIdlInstruction(idl, ixName);
+    if (!instruction) continue;
+    for (const arg of instruction.args) {
+      const value = (mapping.args ?? {})[arg.name];
+      if (typeof value !== "string" || !value.startsWith("@persona.")) continue;
+      const key = value.slice("@persona.".length);
+      const ty = argRustType(arg.type);
+      const reads = `[instructions].${ixName}.args.${arg.name} reads \`${value}\``;
+      for (const [personaName, persona] of Object.entries(adapter.personas)) {
+        const sends =
+          (persona.action_weights[mapping.action] ?? 0) > 0 ||
+          persona.triggers.some((trigger) => trigger.then === mapping.action && trigger.weight_boost > 0);
+        if (!sends) continue;
+        const where = `[personas].${personaName}`;
+        if (!Object.prototype.hasOwnProperty.call(persona.persona_args, key)) {
+          problems.push(
+            `${reads}, but ${where} sends ${mapping.action} without setting persona_args.${key}, so every ${ixName} it sends would carry ${defaultArgExpr(ty).replace(/ as \w+$/, "")}; set it in ${where}.persona_args`
+          );
+          continue;
+        }
+        const problem = personaValueProblem(persona.persona_args[key], ty);
+        if (problem) problems.push(`${reads}: ${where}.persona_args.${key} ${problem}`);
+      }
+    }
+  }
+  return problems;
+}
+
+/** Why `value` would not reach an arg of Rust type `ty` as written, if it would not. */
+function personaValueProblem(value: ArgLiteral | undefined, ty: string): string | undefined {
+  if (ty === "bool") {
+    return typeof value === "boolean" || value === 0 || value === 1 ? undefined : `is ${JSON.stringify(value)}, not true or false`;
+  }
+  if (ty === "Pubkey") {
+    if (typeof value !== "string") return `is ${JSON.stringify(value)}, not a base58 address`;
+    const bytes = decodeBase58(value);
+    return bytes && bytes.length === 32 ? undefined : `is \`${value}\`, not a base58 address of 32 bytes`;
+  }
+  if (isNumericRustType(ty)) {
+    if (typeof value !== "number") {
+      return `is ${JSON.stringify(value)}, not an integer: a persona value is read as a TOML integer (within i64)`;
+    }
+    const exact = BigInt(value);
+    const bits = BigInt(Number(ty.slice(1)));
+    const [min, max] = ty.startsWith("u") ? [0n, (1n << bits) - 1n] : [-(1n << (bits - 1n)), (1n << (bits - 1n)) - 1n];
+    return exact < min || exact > max ? `= ${exact} does not fit the IDL type ${ty} (${min} to ${max})` : undefined;
+  }
+  return undefined;
 }
 
 function argRustType(typeRef: GenericTypeRef): string {

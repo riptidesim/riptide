@@ -1061,7 +1061,7 @@ function decodePubkeyKey(value: string): string | null {
   return Buffer.from(bytes).toString("hex");
 }
 
-function decodeBase58(value: string): Uint8Array | null {
+export function decodeBase58(value: string): Uint8Array | null {
   if (value.length === 0) return null;
   if (/^1+$/.test(value)) return new Uint8Array(value.length);
   const bytes = [0];
