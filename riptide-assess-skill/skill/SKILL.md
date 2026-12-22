@@ -134,6 +134,9 @@ every one of them: each writes one envelope to stdout, and on failure its
   until it is empty.
 - `riptide sim refresh --adapter <adapter.toml> --dir .riptide/sim --json` —
   regenerate builders after IDL changes without touching authored flows.
+- `riptide sim draft-recipe --adapter <adapter.toml> --json` — draft a
+  `[genesis]` setup recipe from the IDL (`data.recipe`) and the decisions it
+  leaves (`data.decisions`); see [setup.md](./setup.md).
 - `riptide sim lint <sim-dir> --json` — validate the sim manifest.
 - `riptide sim run <sim-dir> [--iterations N] [--flows N] [--seed HEX] --out <dir> --json`
   — run the sweep declared in `[sim.sweep]`. A compile error is

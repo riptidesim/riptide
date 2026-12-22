@@ -86,11 +86,12 @@ export class SimGenerateError extends Error {
   }
 }
 
-export async function generateSim(
+/** The adapter `adapterArg` names and the program IDL it points at, or the named failure. */
+export async function loadSimInputs(
   cwd: string,
-  options: SimGenerateOptions
-): Promise<SimGenerateResult> {
-  const resolved = await resolveAdapterForSim(cwd, options.adapter);
+  adapterArg: string | undefined
+): Promise<{ resolved: { path: string; adapter: Adapter }; idl: GenericIdl; idlPath: string }> {
+  const resolved = await resolveAdapterForSim(cwd, adapterArg);
   const runtime = resolveAdapterRuntime(resolved.adapter);
   if (runtime !== "generic") {
     throw new SimGenerateError(
@@ -118,6 +119,14 @@ export async function generateSim(
       `rebuild the program's IDL (anchor build) or point idl_path in ${resolved.path} at a readable Anchor IDL, then rerun`
     );
   }
+  return { resolved, idl, idlPath };
+}
+
+export async function generateSim(
+  cwd: string,
+  options: SimGenerateOptions
+): Promise<SimGenerateResult> {
+  const { resolved, idl, idlPath } = await loadSimInputs(cwd, options.adapter);
   let recipe: string | undefined;
   if (resolved.adapter.genesis) {
     const compiled = recipeIdlProblems(resolved.adapter.genesis, resolved.adapter.instructions, idl);

@@ -200,7 +200,7 @@ and its JSON contract are in [Engine command contract](#engine-command-contract)
 
 | Stage | Engine commands | Output |
 | --- | --- | --- |
-| Setup | `init`, `readiness`, `sim generate`, `sim refresh`, `sim lint` | the Workspace, the adapter and the guided-sim crate |
+| Setup | `init`, `readiness`, `sim draft-recipe`, `sim generate`, `sim refresh`, `sim lint` | the Workspace, the adapter and the guided-sim crate |
 | Run | `sim run` | `guided-sim-run.json` and `rerun.sh` |
 | Firing Check | `sim run --firing-check` | which invariants fired |
 | Repair | `sim debug`, `review` | the replay log of a failing seed |
@@ -448,6 +448,13 @@ text output without it is a debugging aid for contributors.
   `executor.rs` or `semantics.rs` generate would overwrite), `sim_generate_failed`.
 - **`sim refresh`**: `data` names the crate, adapter and IDL. Failures: the
   `sim generate` adapter and IDL codes, and `sim_refresh_failed`.
+- **`sim draft-recipe`**: `data.recipe` is `[[genesis.*]]` TOML drafted from
+  the adapter and IDL (setup instructions in dependency order, mint fixtures,
+  derived references, exports), `data.decisions` what it could not decide,
+  each value as a `<decide: ...>` placeholder `generate` refuses, and
+  `data.has_recipe` whether the adapter already has one. It writes nothing.
+  Failures: the `sim generate` adapter and IDL codes, and
+  `sim_draft_recipe_failed`.
 - **`sim lint`**: `data` is the lint report (`verdict`, exit code, findings).
   PASS and WARN are a success envelope; FAIL is `sim_lint_failed`, whose
   `next` is the first failing finding's hint, or `sim_lint_manifest_missing`

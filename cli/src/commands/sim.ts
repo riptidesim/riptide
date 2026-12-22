@@ -28,7 +28,8 @@ import {
   generateSim,
   SimGenerateError,
   type SimGenerateOptions,
-  type SimGenerateResult
+  type SimGenerateResult,
+  loadSimInputs
 } from "../sim/generate.js";
 import type { Family } from "../sim/floor-invariants.js";
 import {
@@ -39,6 +40,7 @@ import {
 } from "../sim/manifest.js";
 import type { SetupGapsReport } from "../sim/setup-gaps.js";
 import { generatedActingPersonas, staleGeneration } from "../sim/generated-from.js";
+import { draftRecipe } from "../sim/draft-recipe.js";
 import {
   cratePackageName,
   crateInputsSha256,
@@ -116,6 +118,15 @@ export function createSimCommand(deps: SimCommandDeps = {}): Command {
     .option("--json", "Emit the result as a command envelope", false)
     .action(async (options: SimGenerateOptions & JsonOption) => {
       process.exitCode = await runSimRefresh(options, deps);
+    });
+
+  command
+    .command("draft-recipe")
+    .description("Draft a [genesis] setup recipe from the adapter and the program's IDL, for the agent to finish")
+    .requiredOption("--adapter <path-or-name>", "Adapter TOML to draft a recipe for")
+    .option("--json", "Emit the result as a command envelope", false)
+    .action(async (options: { adapter: string } & JsonOption) => {
+      process.exitCode = await runSimDraftRecipe(options, deps);
     });
 
   command
@@ -272,6 +283,40 @@ export async function runSimGenerate(
       json,
       { stdout, stderr }
     );
+  }
+}
+
+export async function runSimDraftRecipe(
+  options: { adapter: string } & JsonOption,
+  deps: SimCommandDeps = {}
+): Promise<number> {
+  const { stdout, stderr, cwd } = resolveCommandIO(deps);
+  try {
+    const { resolved, idl } = await loadSimInputs(cwd, options.adapter);
+    const draft = draftRecipe(resolved.adapter, idl);
+    const adapter = path.relative(cwd, resolved.path) || resolved.path;
+    const next = `fill every \`<decide: ...>\` in the recipe, append it to ${adapter} with \`format = 2\` at the top and [state_mapping] spelled [state], then run \`riptide sim generate --adapter ${adapter} --json\``;
+    if (options.json) {
+      stdout(
+        renderEnvelope(
+          successEnvelope("sim draft-recipe", {
+            adapter,
+            has_recipe: resolved.adapter.genesis !== undefined,
+            recipe: draft.toml,
+            decisions: draft.decisions,
+            next
+          })
+        )
+      );
+      return 0;
+    }
+    stdout(`# Draft [genesis] recipe for ${adapter}. Decide before generating:\n`);
+    for (const decision of draft.decisions) stdout(`#   - ${decision}\n`);
+    stdout(`\n${draft.toml}`);
+    stderr(`next: ${next}\n`);
+    return 0;
+  } catch (err) {
+    return reportCaughtFailure("sim draft-recipe", err, generateFallback("sim_draft_recipe_failed"), options.json, { stdout, stderr });
   }
 }
 

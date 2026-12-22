@@ -156,8 +156,15 @@ creates its config, pools or vaults through instructions), describe the setup
 as a `[genesis]` recipe in the adapter instead of writing Rust. Set
 `format = 2` at the top of the adapter and spell `[state_mapping]` as
 `[state]`. `riptide sim generate` checks the recipe against the IDL and writes
-`src/genesis.rs`, rewritten on every generate like `types.rs`. The worked
-example is the token-swap recipe,
+`src/genesis.rs`, rewritten on every generate like `types.rs`.
+
+Start from a draft: `riptide sim draft-recipe --adapter <adapter.toml> --json`
+returns `data.recipe`, the setup instructions the actions depend on in the
+order their accounts need, with mint fixtures, derived references, signer
+seats and exports filled in from the IDL, and `data.decisions`, what the IDL
+cannot say. Every value it cannot know is a `<decide: ...>` placeholder that
+`generate` refuses. Make each decision, append the tables, then generate and
+fix what it names. The worked example is the token-swap recipe,
 [`fixtures/recipes/token-swap/adapter.toml`](https://github.com/riptidesim/riptide/blob/main/fixtures/recipes/token-swap/adapter.toml):
 
 ```toml
