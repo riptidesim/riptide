@@ -394,7 +394,7 @@ function readFields(expr: string, derived: Record<string, string>, seen = new Se
 
 /** Where `account.field` sits in the account's bytes and how wide a number it is, or why it cannot be read. */
 export type FieldPlacement =
-  | { layout: { offset: number; width: number; signed: boolean }; problem?: undefined }
+  | { layout: { offset: number; width: number; signed: boolean }; stored: string; problem?: undefined }
   | { layout?: undefined; problem: string };
 
 /**
@@ -431,7 +431,7 @@ export function placeAccountField(
       problem: `it reads ${name}, a ${stored} rather than a number; declare a scalar field inside it in the account's decoder block`
     };
   }
-  return { layout: { offset: placed.offset, width: Math.min(size, MAX_READ_WIDTH), signed: /^i\d+$/.test(stored) } };
+  return { layout: { offset: placed.offset, width: Math.min(size, MAX_READ_WIDTH), signed: /^i\d+$/.test(stored) }, stored };
 }
 
 function resolveRoleFields(

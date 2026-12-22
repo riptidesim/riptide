@@ -69,3 +69,11 @@ test("`missing` says how a `from` account that does not exist reads, so it needs
   raw.observations!.lonely = { type: "uint", missing: "zero" };
   assert.throws(() => validateAdapter(raw, ESCROW), /`\[observations\]\.lonely\.missing`: .*so it needs a `from`/);
 });
+
+test("an observation read from an address field is a named problem, not a number", () => {
+  const raw = escrowRaw();
+  raw.observations!.vault_a = { type: "uint", from: "offer.maker" };
+  const { reads, problems } = declaredObservationReads(validateAdapter(raw, ESCROW), ESCROW_IDL);
+  assert.equal(reads.some((read) => read.name === "vault_a"), false);
+  assert.deepEqual(problems, ["[observations].vault_a: it reads offer.maker, a pubkey, not an integer: read a numeric field"]);
+});

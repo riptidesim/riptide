@@ -114,6 +114,22 @@ function observationType(definition: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * Why an observation of `type` cannot hold a field stored as `stored`, or
+ * undefined when it can: a `uint` reads an unsigned integer, an `int` a
+ * signed one or an unsigned one narrower than 64 bits.
+ */
+function observationTypeMismatch(type: string, stored: string): string | undefined {
+  const integer = /^([ui])(8|16|32|64|128)$/.exec(stored);
+  if (!integer) return `a ${stored}, not an integer: read a numeric field`;
+  const [, sign, bits] = integer;
+  if (type === "uint" && sign === "i") return `a signed ${stored}: declare the observation \`type = "int"\``;
+  if (type === "int" && sign === "u" && Number(bits) >= 64) {
+    return `an unsigned ${stored} an int cannot hold: declare the observation \`type = "uint"\``;
+  }
+  return undefined;
+}
+
 /** Every `from` observation and readable `[observations.auto]` field, placed in its account's bytes, and why each one that cannot be is not. */
 export function declaredObservationReads(adapter: Adapter, idl: GenericIdl): { reads: ObservationRead[]; problems: string[] } {
   const layouts = new AccountLayouts(idl);
@@ -124,7 +140,9 @@ export function declaredObservationReads(adapter: Adapter, idl: GenericIdl): { r
     const [account, field] = definition.from.split(".") as [string, string];
     const placed = placeAccountField(adapter, layouts, account, field);
     const missingZero = "missing" in definition && definition.missing === "zero";
-    if (placed.layout) reads.push({ name, account, isAgent: adapter.accounts[account]?.kind === "agent", layout: placed.layout, missingZero });
+    const mismatch = placed.layout && observationTypeMismatch(String(definition.type), placed.stored);
+    if (mismatch) problems.push(`[observations].${name}: it reads ${definition.from}, ${mismatch}`);
+    else if (placed.layout) reads.push({ name, account, isAgent: adapter.accounts[account]?.kind === "agent", layout: placed.layout, missingZero });
     else problems.push(`[observations].${name}: ${placed.problem}`);
   }
   // [observations.auto] fields are named `<account>.<field>` already: read each
@@ -135,7 +153,7 @@ export function declaredObservationReads(adapter: Adapter, idl: GenericIdl): { r
     if (!account || !field || rest.length > 0 || !(account in adapter.accounts) || (type !== "uint" && type !== "int")) continue;
     if (reads.some((read) => read.name === name)) continue;
     const placed = placeAccountField(adapter, layouts, account, field);
-    if (placed.layout) reads.push({ name, account, isAgent: adapter.accounts[account]?.kind === "agent", layout: placed.layout, missingZero: false });
+    if (placed.layout && !observationTypeMismatch(type, placed.stored)) reads.push({ name, account, isAgent: adapter.accounts[account]?.kind === "agent", layout: placed.layout, missingZero: false });
   }
   return { reads, problems };
 }
