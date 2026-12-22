@@ -927,6 +927,8 @@ async function runCargoSim(
       log_tail: tailLines(run.log, LOG_TAIL_LINES)
     };
     if (!failingSeed) return fail(runnerFailure(run, command, simPath), run.code, data);
+    const setup = provenanceDir ? await setupFailure(provenanceDir, failingSeed, cwd, simPath, options.flows) : undefined;
+    if (setup) return fail(setup, run.code, data);
     const atFlags = failingCoordinate.map(([name, value]) => ` --at ${name}=${value}`).join("");
     return fail(
       {
@@ -940,6 +942,10 @@ async function runCargoSim(
   }
 
   if (noneCompleted) {
+    const setup = provenanceDir
+      ? await setupFailure(provenanceDir, firstErrored.seed, cwd, simPath, options.flows)
+      : undefined;
+    if (setup) return fail(setup, 1, { crate: cwd, out: outDir, errored_iterations: errored });
     return fail(
       {
         code: "sim_run_no_iteration_completed",
@@ -1190,6 +1196,37 @@ interface ErroredIteration {
   coordinate: Record<string, number> | null;
   error: string | null;
   replay: string;
+}
+
+/**
+ * The failure of an iteration that stopped in `init`, before any flow ran:
+ * tick 0 was never built, so the run says nothing about the program. The
+ * crate's src/genesis.rs, when it has one, came from the adapter's recipe.
+ */
+async function setupFailure(
+  runDir: string,
+  seed: string,
+  crate: string,
+  simPath: string,
+  flows: string | undefined
+): Promise<{ code: string; message: string; next: string } | undefined> {
+  let doc: { iterations?: Array<{ seed?: unknown; first_failure?: { stage?: unknown; failure_message?: unknown } | null }> };
+  try {
+    doc = JSON.parse(await readFile(path.join(runDir, "guided-sim-run.json"), "utf8")) as typeof doc;
+  } catch {
+    return undefined;
+  }
+  const iteration = (doc.iterations ?? []).find((entry) => entry.seed === seed);
+  if (iteration?.first_failure?.stage !== "init") return undefined;
+  const reason = typeof iteration.first_failure.failure_message === "string" ? iteration.first_failure.failure_message : "init returned an error";
+  const recipe = existsSync(path.join(crate, "src", "genesis.rs"));
+  return {
+    code: "sim_setup_failed",
+    message: `tick-0 setup failed before any flow ran, so the run is no evidence about the program: ${reason.split("\n")[0]}`,
+    next: recipe
+      ? `fix the [genesis] step or expect it names in the adapter (or flows::after_genesis), rerun \`riptide sim generate\`, then \`riptide sim run ${simPath}${flowsFlag(flows)} --json\``
+      : `fix flows::init where it points, then rerun \`riptide sim run ${simPath}${flowsFlag(flows)} --json\``
+  };
 }
 
 /** The iterations of the run artifact in `runDir` that recorded an invariant fire. */

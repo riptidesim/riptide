@@ -481,7 +481,8 @@ text output without it is a debugging aid for contributors.
   Failures: `sim_crate_not_found`, `sim_sweep_invalid` (a `[sim.sweep]`
   block `sim lint` rejects), `sim_build_failed` (compiler output as
   `data.diagnostics`, cargo's exit code), `sim_run_failed` (the seed to
-  replay as `data.failing_seed`), `sim_run_inputs_changed` (the crate's
+  replay as `data.failing_seed`), `sim_setup_failed` (the failing iteration
+  stopped in `init`, before any flow ran), `sim_run_inputs_changed` (the crate's
   inputs changed while it ran), `sim_run_sources_unknown` (cargo wrote no
   dep-info for the crate's single binary, so the sources it was built from
   cannot be recorded), `sim_runner_failed` (the runner stopped

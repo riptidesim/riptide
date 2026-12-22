@@ -138,6 +138,8 @@ every one of them: each writes one envelope to stdout, and on failure its
 - `riptide sim run <sim-dir> [--iterations N] [--flows N] [--seed HEX] --out <dir> --json`
   — run the sweep declared in `[sim.sweep]`. A compile error is
   `sim_build_failed`; a failing iteration is `sim_run_failed` with its seed.
+  An iteration stopped in tick-0 setup (`init`, or a `[genesis]` step or
+  expect) is `sim_setup_failed`: fix the setup it names; it is never a finding.
 - `riptide sim debug <sim-dir> --seed <hex> [--at <axis>=<value> ...] [--flows N] --json`
   — replay one iteration with verbose labelled transaction logging, returned
   as `data.log`, plus the `data.parameters`, `data.metrics` and
