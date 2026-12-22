@@ -308,6 +308,23 @@ test("sweep-read gate: passes when the sim read the swept axis, fails when it ne
   assert.equal(evaluateSweepRead(healthyDoc(), ["nav_markdown_bps"]), null, "a run that recorded no reads cannot be judged");
 });
 
+test("sweep-read gate: a recipe value counts only if it came out different at different coordinates", () => {
+  const recipe = (values: (index: number) => number[], flowRead = false) => {
+    const doc = healthyDoc();
+    doc.iterations.forEach((it, index) => {
+      it.sweep_axes_read = flowRead ? ["nav_markdown_bps"] : [];
+      it.recipe_sweep_values = { nav_markdown_bps: values(index) };
+    });
+    return evaluateSweepRead(doc, ["nav_markdown_bps"]);
+  };
+  assert.equal(recipe((index) => [index * 10, 7])?.status, "pass", "varied by the recipe");
+  const constant = recipe(() => [1, 7]);
+  assert.equal(constant?.status, "fail");
+  assert.match(constant!.detail, /^the recipe reads `nav_markdown_bps`, but its values came out 1, 7 at every coordinate/);
+  assert.match(constant!.detail, /Raise the `scale` in the adapter/);
+  assert.equal(recipe(() => [1], true)?.status, "pass", "a flow that read the axis varies the run itself");
+});
+
 test("assess blocks a guided-sim surface whose swept axis the sim never read", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "honesty-unread-"));
   try {

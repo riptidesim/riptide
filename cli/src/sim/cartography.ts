@@ -228,6 +228,8 @@ interface GuidedSimIteration {
   parameters?: Record<string, number>;
   /** In a swept iteration, every axis the sim read with `sweep_value`; absent from older runtimes. */
   sweep_axes_read?: string[];
+  /** In a swept iteration, the values recipe values on each axis took; absent from older runtimes. */
+  recipe_sweep_values?: Record<string, number[]>;
   /** Trigger keys a persona decided on that never had a value this iteration. */
   unobserved_triggers?: Array<{ persona: string; key: string }>;
   metrics?: Record<string, number>;

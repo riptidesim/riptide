@@ -887,31 +887,16 @@ async function runCargoSimIn(
     return 2;
   }
   const recipe = declaredSweep && !options.debug && !firingCheck ? await generatedAdapter(cwd) : null;
+  // Before the build, a warning; the sweep_read gate judges what the run did.
   const swept = recipe?.adapter.genesis ? checkSweptValues(recipe.adapter.genesis, declaredSweep!) : undefined;
-  // An axis the flows read themselves may still vary the run.
-  const flowsCode = swept && swept.unvaried.length > 0 ? await readRustCode(path.join(cwd, "src", "flows.rs")) : "";
-  const unvaried = swept?.unvaried.find((axis) => !flowsCode.includes(`sweep_value(${JSON.stringify(axis)})`));
-  const constant = unvaried ? swept!.constant.find((value) => value.axis === unvaried) : undefined;
-  if (constant) {
-    const adapter = path.relative(io.cwd, recipe!.path) || recipe!.path;
-    const failure = {
-      code: "sim_sweep_value_constant",
-      message:
-        `the recipe's ${constant.where} is ${constant.value} at every ${constant.axis} coordinate ` +
-        `(${constant.coordinates.join(", ")}): times scale ${constant.scale}, each rounds down to it, and nothing else ` +
-        `the recipe or flows.rs reads varies with ${constant.axis}, so the sweep would repeat one setup`,
-      next: `raise that value's \`scale\` in ${adapter} so the coordinates give different values, then run \`riptide sim refresh --adapter ${adapter} --dir ${simPath} --json\` and rerun`
-    };
-    if (json) return fail(failure, 2);
-    stderr(chalk.red(`riptide sim: ${failure.message}\n`));
-    stderr(`  next: ${failure.next}\n`);
-    return 2;
-  }
   if (!json) {
     for (const value of swept?.constant ?? []) {
+      const alone = swept!.unvaried.includes(value.axis)
+        ? "nothing else the recipe sets varies with it, so unless a flow reads the axis with sweep_value the sweep_read gate fails"
+        : "other recipe values vary with it";
       stderr(
         chalk.yellow(
-          `  warning: the recipe's ${value.where} is ${value.value} at every ${value.axis} coordinate (scale ${value.scale}); other values vary with it\n`
+          `  warning: the recipe's ${value.where} is ${value.value} at every ${value.axis} coordinate (scale ${value.scale}); ${alone}\n`
         )
       );
     }
@@ -1872,15 +1857,6 @@ function clusterUrl(cluster: string): string {
 
 function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-/** A Rust file without its comments, or "" when it cannot be read. */
-async function readRustCode(file: string): Promise<string> {
-  try {
-    return (await readFile(file, "utf8")).replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-  } catch {
-    return "";
-  }
 }
 
 /** Copy a temporary run's document to the `[sim.metrics]` file, returning its path; null when none is named or no document was written. */

@@ -323,7 +323,30 @@ export function evaluateSweepRead(runDoc: GuidedSimRunDocument, sweptAxes: strin
     .filter((axis) => sweptAxes.includes(axis))
     .sort(compareCodePoints);
   if (axes.length === 0) return null;
-  const unread = axes.filter((axis) => !swept.some((iteration) => iteration.sweep_axes_read?.includes(axis)));
+  // A recipe value on the axis varies the run only if it took different values at different coordinates.
+  const recipeValues = (axis: string) => [
+    ...new Set(
+      swept
+        .map((iteration) => iteration.recipe_sweep_values?.[axis])
+        .filter((values): values is number[] => values !== undefined)
+        .map((values) => values.join(", "))
+    )
+  ];
+  const unread = axes.filter(
+    (axis) => !swept.some((iteration) => iteration.sweep_axes_read?.includes(axis)) && recipeValues(axis).length < 2
+  );
+  const constant = unread.find((axis) => recipeValues(axis).length === 1);
+  if (constant) {
+    return {
+      id: "sweep_read",
+      status: "fail",
+      detail:
+        `the recipe reads \`${constant}\`, but its values came out ${recipeValues(constant)[0]} at every coordinate: ` +
+        "each `scale` rounds every coordinate down to the same amount, and no flow read the axis, so every coordinate " +
+        "ran the same sim and the surface is one point repeated. Raise the `scale` in the adapter, then `riptide sim refresh` " +
+        `and rerun, or read the axis in a flow with \`world.sweep_value("${constant}")\`.`
+    };
+  }
   if (unread.length > 0) {
     const names = unread.map((axis) => `\`${axis}\``).join(", ");
     return {

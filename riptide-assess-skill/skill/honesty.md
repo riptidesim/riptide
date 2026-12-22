@@ -16,9 +16,9 @@ framing rules the gates cannot check, so following them is on you.
    pass. Without it a flat surface is unfalsifiable. *Enforced: the
    `positive_control` gate blocks emit when the declaration is missing, the
    coordinate never ran, or it fired an invariant. The `sweep_read` gate
-   blocks emit when the sim never read a swept axis (with
-   `world.sweep_value`, or `{ sweep = .. }` in a recipe value): every
-   coordinate then ran the same sim.*
+   blocks emit when no flow read a swept axis with `world.sweep_value` and
+   no recipe `{ sweep = .. }` value on it came out different at different
+   coordinates: every coordinate then ran the same sim.*
 2. **Real-program execution — never mock.** Flows execute the target program's
    real `.so`. Constructed external-account bytes (oracle prices, attestations)
    are the stress input, not a mock of the target; the target program itself is

@@ -495,10 +495,7 @@ text output without it is a debugging aid for contributors.
   replay as `data.failing_seed`), `sim_setup_failed` (the failing iteration
   stopped in `init`, before any flow ran), `sim_generated_stale` (the
   adapter, the IDL or the Engine changed since `generate` or `refresh` wrote
-  the crate's `generated-from.json`), `sim_sweep_value_constant` (every recipe
-  value the sweep sets on an axis rounds to one value at every coordinate,
-  and flows.rs never reads the axis),
-  `sim_run_inputs_changed` (the crate's
+  the crate's `generated-from.json`), `sim_run_inputs_changed` (the crate's
   inputs changed while it ran), `sim_run_sources_unknown` (cargo wrote no
   dep-info for the crate's single binary, so the sources it was built from
   cannot be recorded), `sim_runner_failed` (the runner stopped

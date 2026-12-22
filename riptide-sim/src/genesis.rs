@@ -309,7 +309,7 @@ fn pubkey_of(bytes: &[u8]) -> Pubkey {
 /// value is read back as the shortest decimal that names it, so the product
 /// is exact: `0.29` times `100` is `29`, not the `28` binary floats give.
 pub fn swept<T: TryFrom<u64>>(world: &World, axis: &str, scale: &str, default: &str) -> Result<T> {
-    let value = match world.sweep_value(axis) {
+    let value = match world.sweep_coordinate(axis) {
         Some(value) => format!("{value}"),
         None if world.iteration_parameters().is_empty() => default.to_owned(),
         None => {
@@ -329,6 +329,9 @@ pub fn swept<T: TryFrom<u64>>(world: &World, axis: &str, scale: &str, default: &
             "sweep axis `{axis}` = {value} times {scale} is not an unsigned integer that fits in u64"
         )
     })?;
+    if world.sweep_coordinate(axis).is_some() {
+        world.record_recipe_sweep_value(axis, whole);
+    }
     T::try_from(whole).map_err(|_| {
         anyhow::anyhow!(
             "sweep axis `{axis}` = {value} times {scale} is {whole}, too large for {}",
@@ -386,6 +389,22 @@ mod tests {
         assert!(swept::<u64>(&world, "pct", "1", "0").is_err());
         world.record_parameter("pct", 3.0);
         assert_eq!(swept::<u64>(&world, "pct", "0.5", "0").unwrap(), 1);
+    }
+
+    #[test]
+    fn a_recipe_value_records_what_it_gave_not_a_read_of_the_axis() {
+        let mut world = World::default();
+        world.record_parameter("funding", 101.0);
+        assert_eq!(swept::<u64>(&world, "funding", "0.01", "0").unwrap(), 1);
+        assert_eq!(swept::<u64>(&world, "funding", "10", "0").unwrap(), 1010);
+        assert!(
+            world.sweep_axes_read().is_empty(),
+            "only sweep_value is a read"
+        );
+        assert_eq!(
+            world.recipe_sweep_values(),
+            BTreeMap::from([("funding".to_owned(), vec![1, 1010])])
+        );
     }
 
     #[test]
