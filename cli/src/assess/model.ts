@@ -616,6 +616,8 @@ export interface GuidedSimRunDocument {
   retained_failing_seed: string | null;
   totals: GuidedSimRunTotals;
   iterations: GuidedSimRunIteration[];
+  /** The axes the run swept; empty outside a sweep, absent from older runtimes. */
+  sweep_axes?: string[];
 }
 
 /** Aggregate totals across all guided-sim iterations. */
@@ -650,8 +652,12 @@ export interface GuidedSimRunIteration {
   parameters?: Record<string, number>;
 }
 
-/** Whether a run document is a sweep: some iteration carries a swept coordinate. */
+/**
+ * Whether a run document is a sweep: the axes the runner swept, or for a
+ * runtime that did not record them, any iteration carrying a coordinate.
+ */
 function isSweepRun(doc: GuidedSimRunDocument): boolean {
+  if (Array.isArray(doc.sweep_axes)) return doc.sweep_axes.length > 0;
   return (doc.iterations ?? []).some((iteration) => Object.keys(iteration.parameters ?? {}).length > 0);
 }
 

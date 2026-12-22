@@ -321,6 +321,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
     ) -> IterationRun {
         let mut simulation = T::default();
         simulation.world().set_rng_seed(seed);
+        let swept = sweep_point.is_some();
         if let Some(coordinate) = sweep_point {
             // Inject every axis value of the active sweep coordinate before
             // init/flows so flows can read each via `world.sweep_value(name)`,
@@ -543,7 +544,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             .flatten()
             .map(PathBuf::from);
         let parameters = world.iteration_parameters().clone();
-        let sweep_axes_read = (!parameters.is_empty()).then(|| world.sweep_axes_read());
+        let sweep_axes_read = swept.then(|| world.sweep_axes_read());
         let metrics = world.iteration_metrics().clone();
         let invariant_fires = world.iteration_invariant_fires().to_vec();
         let invariant_steps = world.iteration_invariant_steps().to_vec();
@@ -879,11 +880,11 @@ struct GuidedSimRunArtifact {
     /// Every account snapshot file loaded, sorted by path.
     snapshots: Vec<GuidedSimSnapshotArtifact>,
     iterations: Vec<GuidedSimIterationArtifact>,
-    /// True when this artifact came from a parameter sweep. Not serialized:
-    /// it only governs the terminal-status rule (a sweep that ran to
-    /// completion is `passed` even though individual cells failed).
-    #[serde(skip)]
-    swept: bool,
+    /// The axes this run swept, in declared order; empty outside a sweep.
+    /// A sweep that ran to completion is `passed` even though cells failed,
+    /// so a reader tells a sweep from one run by this, not by `parameters`
+    /// (which a flow may record in any run).
+    sweep_axes: Vec<String>,
 }
 
 impl GuidedSimRunArtifact {
@@ -907,7 +908,11 @@ impl GuidedSimRunArtifact {
             programs: Vec::new(),
             snapshots: Vec::new(),
             iterations: Vec::new(),
-            swept: config.sweep.is_some(),
+            sweep_axes: config
+                .sweep
+                .as_ref()
+                .map(|sweep| sweep.axes.iter().map(|axis| axis.name.clone()).collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -941,7 +946,7 @@ impl GuidedSimRunArtifact {
         // A sweep that ran to completion is `passed`: failing cells are the
         // recorded signal, not a run abort. Outside a sweep, a retained failing
         // seed means the run stopped on first failure.
-        self.status = if self.retained_failing_seed.is_some() && !self.swept {
+        self.status = if self.retained_failing_seed.is_some() && self.sweep_axes.is_empty() {
             "failed".to_owned()
         } else {
             "passed".to_owned()
@@ -1718,6 +1723,11 @@ mod tests {
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["trace_schema_version"], 1);
         assert_eq!(value["status"], "passed");
+        assert_eq!(
+            value["sweep_axes"],
+            serde_json::json!([]),
+            "a run that sweeps nothing says so"
+        );
         assert_eq!(value["totals"]["iterations"], 2);
         assert_eq!(value["totals"]["flows"], 6);
         assert_eq!(value["iterations"][0]["flow_counts"]["only_flow"], 3);
@@ -1795,6 +1805,7 @@ mod tests {
         let value: Value = serde_json::from_str(&raw).unwrap();
         // 4 values x 3 seeds = 12 iterations, all retained (no break on fail).
         assert_eq!(value["totals"]["iterations"], 12);
+        assert_eq!(value["sweep_axes"], serde_json::json!(["rate_shock_bps"]));
         assert_eq!(value["status"], "passed");
         let iterations = value["iterations"].as_array().unwrap();
         assert_eq!(iterations.len(), 12);

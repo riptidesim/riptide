@@ -72,3 +72,14 @@ test("a single-run Assessment from a run that named nothing leaves the evidence 
   assert.equal(scope.actors_exercised, undefined);
   assert.equal(scope.skips, undefined);
 });
+
+test("a run that sweeps nothing is one run even when a flow recorded a parameter", async () => {
+  const recorded = runDoc([{ label: "deposit", ok: true }]) as { iterations: Array<Record<string, unknown>>; sweep_axes?: string[] };
+  recorded.iterations[0]!.parameters = { fee: 3 };
+  recorded.sweep_axes = [];
+  assert.ok(await scopeOf(recorded), "assessed as a run, not refused as a sweep");
+
+  // The same document from a sweep is refused: a sweep is read from its surface.
+  recorded.sweep_axes = ["fee"];
+  await assert.rejects(scopeOf(recorded), /assessed from its surface, not as one run/);
+});
