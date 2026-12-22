@@ -20,6 +20,8 @@ interface GeneratedFrom {
   /** The adapter, relative to the crate, so a cloned repo still finds it. */
   adapter: string;
   fingerprint: string;
+  /** The adapter's personas that can send an action: a weight or trigger boost above 0. */
+  acting_personas: string[];
 }
 
 /** sha256 over the parsed adapter, the IDL's bytes and the generator's version. */
@@ -32,11 +34,17 @@ export async function generationFingerprint(adapter: Adapter, adapterPath: strin
     .digest("hex");
 }
 
-export async function writeGeneratedFrom(crateDir: string, adapterPath: string, fingerprint: string): Promise<void> {
+export async function writeGeneratedFrom(
+  crateDir: string,
+  adapterPath: string,
+  adapter: Adapter,
+  fingerprint: string
+): Promise<void> {
   const record: GeneratedFrom = {
     schema_version: SCHEMA,
     adapter: path.relative(crateDir, adapterPath).split(path.sep).join("/"),
-    fingerprint
+    fingerprint,
+    acting_personas: actingPersonas(adapter)
   };
   await writeFile(path.join(crateDir, GENERATED_FROM_FILE), `${JSON.stringify(record, null, 2)}\n`, "utf8");
 }
@@ -79,6 +87,25 @@ export async function staleGeneration(
     message: `the adapter ${record.adapter}, the program's IDL or the Engine changed since this crate was generated, so its actions, checks and setup may no longer be the adapter's`,
     next: `run \`${refresh}\`, then rerun`
   };
+}
+
+/** The personas of `adapter` that can send an action. */
+export function actingPersonas(adapter: Adapter): string[] {
+  return Object.entries(adapter.personas ?? {})
+    .filter(
+      ([, persona]) =>
+        Object.values(persona.action_weights).some((weight) => weight > 0) ||
+        persona.triggers.some((trigger) => trigger.weight_boost > 0)
+    )
+    .map(([id]) => id);
+}
+
+/** The acting personas the crate at `crateDir` was generated with, or null when it has no record. */
+export async function generatedActingPersonas(crateDir: string): Promise<string[] | null> {
+  const file = path.join(crateDir, GENERATED_FROM_FILE);
+  if (!existsSync(file)) return null;
+  const record = JSON.parse(await readFile(file, "utf8")) as Partial<GeneratedFrom>;
+  return Array.isArray(record.acting_personas) ? record.acting_personas : null;
 }
 
 function canonicalJson(value: unknown): string {

@@ -13,6 +13,7 @@ import {
 import {
   evaluateDeterminism,
   evaluateLifecycle,
+  evaluatePersonasActed,
   evaluatePositiveControl
 } from "../src/sim/honesty-gates.js";
 
@@ -238,4 +239,37 @@ test("assess blocks when existing assessment artifacts drift from freshly render
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("an Assessment whose personas never acted is emitted, saying the sweep tested only the authored flows", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "honesty-personas-"));
+  try {
+    const artifacts = buildCartographyArtifacts({
+      runDoc: healthyDoc(),
+      sweep: SWEEP,
+      cartography: CARTO,
+      positiveControl: { parameter: "nav_markdown_bps", value: 0 },
+      lifecycle: { required_flows: CORE_FLOWS },
+      actingPersonas: ["lp", "trader"]
+    });
+    await emitCartographyRoot(artifacts, root);
+    const { code, stderr } = await assessRoot(root);
+    assert.equal(code, 0, stderr);
+    const markdown = await readFile(path.join(root, "assessment.md"), "utf8");
+    assert.match(markdown, /\| personas_acted \| warn \| the adapter's persona\(s\) `lp`, `trader` never acted: .*tested only the authored flows/);
+    const json = JSON.parse(await readFile(path.join(root, "assessment.json"), "utf8")) as {
+      execution_honesty?: { status?: string };
+    };
+    assert.equal(json.execution_honesty?.status, "pass", "a warning does not block");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("personas gate: passes once a flow stepped them, and is absent when no persona can act", () => {
+  const stepped = healthyDoc();
+  stepped.iterations[3]!.metrics = { ...stepped.iterations[3]!.metrics, persona_steps: 2 };
+  assert.equal(evaluatePersonasActed(stepped, ["lp"])?.status, "pass");
+  assert.equal(evaluatePersonasActed(healthyDoc(), []), null);
+  assert.equal(evaluatePersonasActed(healthyDoc(), null), null);
 });

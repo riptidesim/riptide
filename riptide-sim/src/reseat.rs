@@ -88,6 +88,10 @@ pub const PERSONA_ACTIONS_SKIPPED: &str = "persona_actions_skipped";
 /// The iteration metric counting persona actions sent and refused by the program.
 pub const PERSONA_ACTIONS_REFUSED: &str = "persona_actions_refused";
 
+/// The iteration metric counting the times a flow stepped the personas: none
+/// in any iteration means the adapter's personas never had a turn to act.
+pub const PERSONA_STEPS: &str = "persona_steps";
+
 pub trait ActionExecutor {
     /// The actions personas may choose among this step. The brain always also
     /// considers `NoOp`, so this need not include it.
@@ -370,6 +374,7 @@ pub fn step_personas(
             agents.len()
         );
     }
+    world.count_metric(PERSONA_STEPS);
     // Fresh blockhash per step so a persona repeating the same fixed-size action
     // across flows does not dedup to `AlreadyProcessed` in LiteSVM.
     world.expire_blockhash();
@@ -520,6 +525,11 @@ mod tests {
         );
         assert_eq!(executor.executed, vec![("open_swap".to_string(), 10.0)]);
         assert_eq!(agents[0].total_actions, 1);
+        assert_eq!(
+            world.iteration_metrics().get(PERSONA_STEPS),
+            Some(&1.0),
+            "the step is counted, so a run can tell that personas had a turn"
+        );
     }
 
     /// Sends one real transfer per action, as the generated executor sends instructions.

@@ -25,7 +25,10 @@ framing rules the gates cannot check, so following them is on you.
    successfully — "no-op, not robustness". The `step_checks_judged` gate blocks
    emit when an invariant declared `check = "every_step"` could not be judged at
    any step of any run: an account it reads never existed between flows, so it
-   was only ever checked at the end.*
+   was only ever checked at the end. The `personas_acted` gate warns, without
+   blocking, when the adapter declares personas that can act but no flow ever
+   stepped them: the sweep tested only the authored flows, and the Assessment
+   must frame its population as those flows, not as users acting.*
 3. **Determinism.** Fixed seeds, fixed amounts, no wall clock, no network. The
    same command must reproduce the same bytes. *Enforced: the `determinism` gate
    re-hashes `risk-surface.json` at emit against the hash recorded at surface

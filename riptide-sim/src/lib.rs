@@ -31,7 +31,7 @@ pub use oracle::{
 pub use reseat::{
     check_semantics, check_semantics_step, eval_expr, require_account, run_expression_invariants,
     step_personas, AccountGone, ActionExecutor, ContextBuilder, ObservationBuilder,
-    PERSONA_ACTIONS_REFUSED, PERSONA_ACTIONS_SKIPPED,
+    PERSONA_ACTIONS_REFUSED, PERSONA_ACTIONS_SKIPPED, PERSONA_STEPS,
 };
 pub use rng::RiptideRng;
 pub use runner::{run, FlowSpec, IntoSimResult, RiptideSimulation, RunnerConfig, SimulationRunner};

@@ -35,7 +35,7 @@ import type { GuidedSimRunDocument } from "./cartography.js";
 
 export const EXECUTION_HONESTY_SCHEMA = "execution-honesty.v1" as const;
 
-export type GateId = "positive_control" | "lifecycle_executed" | "determinism" | "step_checks_judged";
+export type GateId = "positive_control" | "lifecycle_executed" | "determinism" | "step_checks_judged" | "personas_acted";
 export type GateStatus = "pass" | "fail" | "warn";
 
 export interface GateResult {
@@ -264,6 +264,33 @@ export function evaluateStepChecks(stepChecks: GuidedSimStepCheck[]): GateResult
 }
 
 /**
+ * Whether the adapter's personas ever had a turn. A sim whose flows never step
+ * them tests only its authored flows: a fair scenario, so the gate warns
+ * rather than blocks, but an Assessment must not read as a population of
+ * users having acted. Null when the adapter declares no persona that can act,
+ * or the crate has no record of which can.
+ */
+export function evaluatePersonasActed(runDoc: GuidedSimRunDocument, acting: string[] | null): GateResult | null {
+  if (!acting || acting.length === 0) return null;
+  const stepped = runDoc.iterations.some((iteration) => (iteration.metrics?.persona_steps ?? 0) > 0);
+  const names = acting.map((id) => `\`${id}\``).join(", ");
+  if (!stepped) {
+    return {
+      id: "personas_acted",
+      status: "warn",
+      detail:
+        `the adapter's persona(s) ${names} never acted: no flow stepped them in any run, so the sweep tested ` +
+        "only the authored flows. Call `crate::executor::drive_personas(sim, observe)` from guided_flow if they should take part."
+    };
+  }
+  return {
+    id: "personas_acted",
+    status: "pass",
+    detail: `the adapter's persona(s) ${names} had turns to act during the runs.`
+  };
+}
+
+/**
  * R3.3 — determinism. The producer records the surface hash; the emit step
  * passes the freshly hashed on-disk bytes. A mismatch means the surface drifted
  * or was tampered with between `sim surface` and `assess`. The assess command
@@ -304,12 +331,15 @@ export function buildExecutionHonestyReport(input: {
   lifecycle: LifecycleConfig | null;
   surfaceSha256: string;
   stepChecks?: GuidedSimStepCheck[];
+  actingPersonas?: string[] | null;
 }): ExecutionHonestyReport {
   const stepGate = evaluateStepChecks(input.stepChecks ?? []);
+  const personaGate = evaluatePersonasActed(input.runDoc, input.actingPersonas ?? null);
   const gates: GateResult[] = [
     evaluatePositiveControl(input.runDoc, input.positiveControl),
     evaluateLifecycle(input.runDoc, input.lifecycle),
     ...(stepGate ? [stepGate] : []),
+    ...(personaGate ? [personaGate] : []),
     {
       id: "determinism",
       status: "pass",

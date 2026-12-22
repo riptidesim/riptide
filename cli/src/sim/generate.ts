@@ -195,7 +195,7 @@ export async function generateSim(
     "utf8"
   );
   await copyRuntimeLockfile(outDir, runtimeSource);
-  await writeGeneratedFrom(outDir, resolved.path, await generationFingerprint(resolved.adapter, resolved.path));
+  await writeGeneratedFrom(outDir, resolved.path, resolved.adapter, await generationFingerprint(resolved.adapter, resolved.path));
 
   if (recipe !== undefined) {
     await writeFile(path.join(srcDir, "genesis.rs"), recipe, "utf8");

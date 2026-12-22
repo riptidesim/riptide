@@ -370,6 +370,8 @@ export interface EmitCartographyInput {
   lifecycle?: LifecycleConfig | null;
   /** The sim crate the sweep ran, relative to the output directory, so readiness ties the surface to it. */
   simCrate?: string;
+  /** The adapter personas that can act, from the crate's generated-from.json; drives the personas-acted gate. */
+  actingPersonas?: string[] | null;
   /** What the run was verified to come from, so readiness can tell whether the crate still matches it. */
   provenance?: SummaryProvenance;
 }
@@ -459,7 +461,8 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     positiveControl: input.positiveControl ?? null,
     lifecycle: input.lifecycle ?? null,
     surfaceSha256: sha256Hex(riskSurfaceJson),
-    stepChecks: stepChecks(runDoc)
+    stepChecks: stepChecks(runDoc),
+    actingPersonas: input.actingPersonas ?? null
   });
 
   const campaignSummary = synthesizeCampaignSummary({

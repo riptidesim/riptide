@@ -230,6 +230,8 @@ test("sim run --json: a crate generated from an adapter that has since changed i
   assertSuccess(await drive(cwd, (io) => runSimGenerate({ adapter, json: true }, io)), "sim generate");
   const sim = path.join(cwd, ".riptide", "sim");
   assert.equal(await staleGeneration(sim, ".riptide/sim", cwd), undefined, "a fresh crate is current");
+  const record = JSON.parse(await readFile(path.join(sim, "generated-from.json"), "utf8")) as { acting_personas: string[] };
+  assert.deepEqual(record.acting_personas, ["steady", "churner"], "the personas that can act are recorded for the personas-acted gate");
 
   const source = await readFile(adapter, "utf8");
   await writeFile(adapter, source.replace("action_weights = { contribute = 1.0, withdraw = 0.2 }", "action_weights = { contribute = 1.0, withdraw = 0.9 }"), "utf8");

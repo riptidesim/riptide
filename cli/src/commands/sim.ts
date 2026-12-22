@@ -38,7 +38,7 @@ import {
   type SimManifestLintReport
 } from "../sim/manifest.js";
 import type { SetupGapsReport } from "../sim/setup-gaps.js";
-import { staleGeneration } from "../sim/generated-from.js";
+import { generatedActingPersonas, staleGeneration } from "../sim/generated-from.js";
 import {
   cratePackageName,
   crateInputsSha256,
@@ -69,6 +69,7 @@ import {
 } from "../sim/cartography.js";
 import {
   evaluateLifecycle,
+  evaluatePersonasActed,
   evaluatePositiveControl,
   readLifecycleConfig,
   readPositiveControlConfig,
@@ -600,6 +601,7 @@ export async function runSimSurface(
       cartography,
       positiveControl,
       lifecycle,
+      actingPersonas: await generatedActingPersonas(simDir),
       simCrate: path.relative(outDir, simDir).split(path.sep).join("/") || ".",
       provenance: {
         schema_version: RUN_PROVENANCE_SCHEMA,
@@ -885,13 +887,12 @@ async function runCargoSim(
       if (noneCompleted) return 1;
     }
     if (gateWarnings.length > 0) {
-      stderr(
-        chalk.yellow(
-          `  warning: ${gateWarnings.length} execution-honesty gate(s) would block at \`riptide assess\`:\n`
-        )
-      );
+      const blocking = gateWarnings.filter((gate) => gate.status === "fail");
+      if (blocking.length > 0) {
+        stderr(chalk.yellow(`  warning: ${blocking.length} execution-honesty gate(s) would block at \`riptide assess\`:\n`));
+      }
       for (const gate of gateWarnings) {
-        stderr(chalk.yellow(`    ✗ ${gate.id}: ${gate.detail}\n`));
+        stderr(chalk.yellow(`    ${gate.status === "fail" ? "✗" : "!"} ${gate.id}: ${gate.detail}\n`));
       }
     }
     return run.code;
@@ -975,7 +976,7 @@ async function runCargoSim(
           ? { axes: sweepAxes(sweep), seeds_per_value: sweep.seedsPerValue }
           : null,
         run: outDir ? await readRunSummary(outDir) : null,
-        execution_honesty_warnings: gateWarnings.map(({ id, detail }) => ({ id, detail }))
+        execution_honesty_warnings: gateWarnings.map(({ id, status, detail }) => ({ id, status, detail }))
       })
     )
   );
@@ -1420,9 +1421,10 @@ async function failedRunGates(
     const lifecycle = await readLifecycleConfig(manifestPath);
     const gates = [
       evaluatePositiveControl(runDoc, positiveControl),
-      evaluateLifecycle(runDoc, lifecycle)
+      evaluateLifecycle(runDoc, lifecycle),
+      evaluatePersonasActed(runDoc, await generatedActingPersonas(cwd))
     ];
-    return gates.filter((gate) => gate.status === "fail");
+    return gates.filter((gate): gate is GateResult => gate !== null && gate.status !== "pass");
   } catch {
     // Best-effort warning; never fail the run on gate-evaluation trouble.
     return [];
