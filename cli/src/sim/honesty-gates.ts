@@ -284,6 +284,23 @@ export function evaluatePersonasActed(runDoc: GuidedSimRunDocument, acting: stri
         "only the authored flows. Call `crate::executor::drive_personas(sim, observe)` from guided_flow if they should take part."
     };
   }
+  // A trigger whose key had no value in every run the personas stepped in could never fire.
+  const steppedRuns = runDoc.iterations.filter((iteration) => (iteration.metrics?.persona_steps ?? 0) > 0);
+  const label = (entry: { persona: string; key: string }) => `${entry.persona}.${entry.key}`;
+  const dead = [...new Set((steppedRuns[0]?.unobserved_triggers ?? []).map(label))]
+    .filter((entry) => steppedRuns.every((iteration) => (iteration.unobserved_triggers ?? []).some((item) => label(item) === entry)))
+    .sort(compareCodePoints);
+  if (dead.length > 0) {
+    const [persona, key] = dead[0]!.split(".");
+    return {
+      id: "personas_acted",
+      status: "warn",
+      detail:
+        `the trigger(s) on ${dead.map((entry) => `\`${entry}\``).join(", ")} never had a value in any run: the account the ` +
+        `observation reads never existed, so the trigger never fired and persona \`${persona}\` never responded to \`${key}\`. ` +
+        "Create that account in the recipe, or declare `missing = \"zero\"` on the observation when a missing account means 0."
+    };
+  }
   return {
     id: "personas_acted",
     status: "pass",

@@ -275,6 +275,22 @@ test("personas gate: passes once a flow stepped them, and is absent when no pers
   assert.equal(evaluatePersonasActed(healthyDoc(), null), null);
 });
 
+test("personas gate: warns about a trigger whose key had no value in any run the personas stepped in", () => {
+  const doc = healthyDoc();
+  for (const it of doc.iterations) {
+    it.metrics = { ...it.metrics, persona_steps: 2 };
+    it.unobserved_triggers = [{ persona: "trader", key: "price" }];
+  }
+  const gate = evaluatePersonasActed(doc, ["trader"]);
+  assert.equal(gate?.status, "warn");
+  assert.match(gate!.detail, /trigger\(s\) on `trader\.price` never had a value in any run: .* persona `trader` never responded to `price`/);
+  assert.match(gate!.detail, /missing = "zero"/);
+
+  // Observed in one run: the trigger could fire there.
+  doc.iterations[0]!.unobserved_triggers = [];
+  assert.equal(evaluatePersonasActed(doc, ["trader"])?.status, "pass");
+});
+
 test("sweep-read gate: passes when the sim read the swept axis, fails when it never did, says nothing for an older runtime", () => {
   const read = healthyDoc();
   for (const it of read.iterations) it.sweep_axes_read = ["nav_markdown_bps"];

@@ -228,6 +228,8 @@ interface GuidedSimIteration {
   parameters?: Record<string, number>;
   /** In a swept iteration, every axis the sim read with `sweep_value`; absent from older runtimes. */
   sweep_axes_read?: string[];
+  /** Trigger keys a persona decided on that never had a value this iteration. */
+  unobserved_triggers?: Array<{ persona: string; key: string }>;
   metrics?: Record<string, number>;
   invariant_fires?: string[];
   /** Each change in what the checks after every flow step found. */

@@ -31,7 +31,10 @@ framing rules the gates cannot check, so following them is on you.
    was only ever checked at the end. The `personas_acted` gate warns, without
    blocking, when the adapter declares personas that can act but no flow ever
    stepped them: the sweep tested only the authored flows, and the Assessment
-   must frame its population as those flows, not as users acting.*
+   must frame its population as those flows, not as users acting. It warns
+   too when a persona trigger's key had no value in any run the personas
+   stepped in (the account its observation reads never existed): that trigger
+   never fired, so the Assessment must not claim the persona responded to it.*
 3. **Determinism.** Fixed seeds, fixed amounts, no wall clock, no network. The
    same command must reproduce the same bytes. *Enforced: the `determinism` gate
    re-hashes `risk-surface.json` at emit against the hash recorded at surface

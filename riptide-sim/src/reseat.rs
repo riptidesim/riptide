@@ -435,6 +435,12 @@ pub fn step_personas(
                 agent.policy.persona_id
             );
         }
+        for trigger in &agent.policy.triggers {
+            if let TriggerCondition::ObservationCompare { key, .. } = &trigger.condition {
+                let available = observation.custom_observations.contains_key(key);
+                world.record_trigger_observation(&agent.policy.persona_id, key, available);
+            }
+        }
         let decision = runtime.decide(agent, &observation, &action_space);
         if !matches!(decision.chosen, RuntimeAction::NoOp) {
             let ambient = world.act_as(Some(agent.policy.persona_id.clone()));
@@ -678,8 +684,7 @@ mod tests {
         let mut idle = policy("open_swap");
         idle.action_weights.insert("no_op".into(), 1_000.0);
         idle.triggers = vec![compare_trigger("vault_a")];
-        let step = |provide: Option<bool>| {
-            let mut world = World::new(Pubkey::new_unique());
+        let step_in = |mut world: World, provide: Option<bool>| {
             let mut agents = vec![Agent::new("a", idle.clone(), 1_000.0)];
             let decisions = step_personas(
                 &mut world,
@@ -700,7 +705,15 @@ mod tests {
                     executed: Vec::new(),
                 },
             );
-            decisions.map(|decisions| decisions[0].chosen.clone())
+            decisions.map(|decisions| {
+                (
+                    decisions[0].chosen.clone(),
+                    world.iteration_unobserved_triggers(),
+                )
+            })
+        };
+        let step = |provide: Option<bool>| {
+            step_in(World::new(Pubkey::new_unique()), provide).map(|(chosen, _)| chosen)
         };
 
         let err = step(None).unwrap_err().to_string();
@@ -715,6 +728,17 @@ mod tests {
             RuntimeAction::NoOp,
             "an unavailable observation (its account does not exist) fires no trigger and is no error"
         );
+        let (_, unobserved) = step_in(World::new(Pubkey::new_unique()), Some(false)).unwrap();
+        assert_eq!(
+            unobserved,
+            vec![crate::world::UnobservedTrigger {
+                persona: "test".into(),
+                key: "vault_a".into()
+            }],
+            "a trigger key that never had a value is recorded"
+        );
+        let (_, unobserved) = step_in(World::new(Pubkey::new_unique()), Some(true)).unwrap();
+        assert!(unobserved.is_empty(), "an observed one is not");
     }
 
     #[test]

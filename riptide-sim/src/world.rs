@@ -105,6 +105,9 @@ pub struct World {
     /// instruction they would have sent: an account they read was gone.
     iteration_skips: BTreeMap<String, u64>,
     iteration_skip_reasons: BTreeMap<SkipReason, u64>,
+    /// Each (persona, key) a trigger compared at a decision this iteration,
+    /// and whether the key had a value at any of them.
+    iteration_trigger_observations: BTreeMap<(String, String), bool>,
     /// Every program loaded from a `.so`, by program id: what the run executed.
     loaded_programs: BTreeMap<String, LoadedProgram>,
     /// Every account snapshot file read or fetched, by path: the state it started from.
@@ -133,6 +136,13 @@ pub struct SkipReason {
     /// rather than the account having been closed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unassigned: bool,
+}
+
+/// A trigger key a persona compared that had no value at any of its decisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnobservedTrigger {
+    pub persona: String,
+    pub key: String,
 }
 
 /// A [`SkipReason`] and how many times this iteration it happened.
@@ -226,6 +236,7 @@ impl World {
             iteration_step_checked: Vec::new(),
             iteration_skips: BTreeMap::new(),
             iteration_skip_reasons: BTreeMap::new(),
+            iteration_trigger_observations: BTreeMap::new(),
             loaded_programs: BTreeMap::new(),
             loaded_snapshots: BTreeMap::new(),
         }
@@ -340,6 +351,30 @@ impl World {
 
     pub fn record_skip_reason(&mut self, reason: SkipReason) {
         *self.iteration_skip_reasons.entry(reason).or_insert(0) += 1;
+    }
+
+    /// Note that `persona` decided on a trigger comparing `key`, and whether
+    /// `key` had a value then (an unavailable one, whose account does not
+    /// exist, has none).
+    pub fn record_trigger_observation(&mut self, persona: &str, key: &str, available: bool) {
+        let seen = self
+            .iteration_trigger_observations
+            .entry((persona.to_owned(), key.to_owned()))
+            .or_insert(false);
+        *seen |= available;
+    }
+
+    /// Each trigger key a persona decided on this iteration that never had a
+    /// value: a trigger on it could not fire, whatever the run did.
+    pub fn iteration_unobserved_triggers(&self) -> Vec<UnobservedTrigger> {
+        self.iteration_trigger_observations
+            .iter()
+            .filter(|(_, seen)| !**seen)
+            .map(|((persona, key), _)| UnobservedTrigger {
+                persona: persona.clone(),
+                key: key.clone(),
+            })
+            .collect()
     }
 
     /// Each distinct skip reason this iteration, with its count, in a stable order.
