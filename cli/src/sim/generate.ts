@@ -20,6 +20,7 @@ import {
 import { renderBootstrapManifest } from "./render-manifest.js";
 import { renderInvariants, renderSemantics, renderViolations, uncheckedInvariants } from "./render-invariants.js";
 import { argLiteralProblems, renderExecutor, renderFlows, renderFlowsStub } from "./render-flows.js";
+import { recipeIdlProblems } from "./recipe-idl.js";
 import {
   renderMain,
   renderOracleService,
@@ -115,6 +116,14 @@ export async function generateSim(
     );
   }
   if (resolved.adapter.genesis) {
+    const recipeProblems = recipeIdlProblems(resolved.adapter.genesis, resolved.adapter.instructions, idl);
+    if (recipeProblems.length > 0) {
+      throw new SimGenerateError(
+        `${resolved.path}: ${recipeProblems.join("; ")}`,
+        "sim_adapter_invalid",
+        `change each named [genesis] entry to match the program's IDL, then rerun`
+      );
+    }
     throw new SimGenerateError(
       `${resolved.path}: [genesis] recipes load and are checked, but sim generate cannot build one into a sim yet`,
       "sim_adapter_invalid",

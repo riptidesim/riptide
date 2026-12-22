@@ -1005,7 +1005,7 @@ function renderSeedExpr(seed: GenesisSeed): string {
   }
 }
 
-function findIdlInstruction(idl: GenericIdl, name: string): GenericInstruction | undefined {
+export function findIdlInstruction(idl: GenericIdl, name: string): GenericInstruction | undefined {
   const target = normalizeIdlName(name);
   return idl.instructions.find((ix) => normalizeIdlName(ix.name) === target);
 }
@@ -1039,7 +1039,7 @@ const NUMERIC_RUST_TYPES = new Set([
   "i128"
 ]);
 
-function isNumericRustType(ty: string): boolean {
+export function isNumericRustType(ty: string): boolean {
   return NUMERIC_RUST_TYPES.has(ty);
 }
 
@@ -1140,7 +1140,7 @@ function personaValueProblem(value: ArgLiteral | undefined, ty: string): string 
   return undefined;
 }
 
-function argRustType(typeRef: GenericTypeRef): string {
+export function argRustType(typeRef: GenericTypeRef): string {
   if (typeof typeRef === "string") {
     if (NUMERIC_RUST_TYPES.has(typeRef)) return typeRef;
     switch (typeRef) {
