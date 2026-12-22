@@ -222,6 +222,7 @@ test("a sweep run without --out still counts an invariant breach as evidence", a
   assert.equal(envelope.ok, true, JSON.stringify(envelope.error));
   assert.deepEqual(envelope.data!.errored_iterations, []);
   assert.equal(envelope.data!.out, null, "the temporary folder is not reported");
+  assert.equal((envelope.data!.run as { artifact: unknown } | null)?.artifact ?? null, null, "nor the run document in it");
   assert.deepEqual(await readdir(path.join(cwd, ".riptide", "sim", "target")).then((names) => names.filter((name) => name.startsWith("riptide-run-"))), []);
 });
 

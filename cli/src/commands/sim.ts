@@ -1075,7 +1075,7 @@ async function runCargoSimIn(
         sweep: sweep
           ? { axes: sweepAxes(sweep), seeds_per_value: sweep.seedsPerValue }
           : null,
-        run: outDir ? await readRunSummary(outDir) : null,
+        run: outDir ? await readRunSummary(outDir, reportedOut !== null) : null,
         execution_honesty_warnings: gateWarnings.map(({ id, status, detail }) => ({ id, status, detail }))
       })
     )
@@ -1429,19 +1429,21 @@ function runnerFailure(run: CargoOutcome, command: string, simPath: string): Com
 }
 
 export interface SimRunSummaryJson {
-  artifact: string;
+  /** The run document, or null when it went to a temporary folder. */
+  artifact: string | null;
   status: unknown;
   base_seed: unknown;
   retained_failing_seed: unknown;
   totals: unknown;
 }
 
-async function readRunSummary(outDir: string): Promise<SimRunSummaryJson | null> {
+/** The run's summary; `artifact` is null when the run went to a temporary folder, removed once reported. */
+async function readRunSummary(outDir: string, kept: boolean): Promise<SimRunSummaryJson | null> {
   const runFile = path.join(outDir, "guided-sim-run.json");
   if (!existsSync(runFile)) return null;
   const doc = JSON.parse(await readFile(runFile, "utf8")) as Record<string, unknown>;
   return {
-    artifact: runFile,
+    artifact: kept ? runFile : null,
     status: doc.status ?? null,
     base_seed: doc.base_seed ?? null,
     retained_failing_seed: doc.retained_failing_seed ?? null,
