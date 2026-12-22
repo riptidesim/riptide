@@ -648,7 +648,19 @@ impl World {
             .first()
             .copied()
             .unwrap_or_else(|| self.admin.pubkey());
-        let tx = Transaction::new_signed_with_payer(ixs, Some(&payer), &signers, blockhash);
+        let mut tx = Transaction::new_signed_with_payer(ixs, Some(&payer), &signers, blockhash);
+        // A transaction identical to one already sent (a flow depositing the
+        // same amount twice) would be refused as `AlreadyProcessed`; on a chain
+        // the later send carries a later blockhash, so it does here too.
+        while self.svm.get_transaction(&tx.signatures[0]).is_some() {
+            self.svm.expire_blockhash();
+            tx = Transaction::new_signed_with_payer(
+                ixs,
+                Some(&payer),
+                &signers,
+                self.svm.latest_blockhash(),
+            );
+        }
         let outcome = match self.svm.send_transaction(tx) {
             Ok(meta) => TxOutcome {
                 label: label.map(str::to_owned),
@@ -1822,6 +1834,27 @@ mod tests {
                 .unwrap()
                 .ok
         );
+    }
+
+    #[test]
+    fn the_same_transaction_sent_twice_lands_twice() {
+        let mut world = World::default();
+        let ana = world.register_keypair(Keypair::new_from_array([9; 32]));
+        let recipient = Pubkey::new_unique();
+        world.airdrop(&ana, 1_000_000_000).unwrap();
+        world.airdrop(&recipient, 1_000_000_000).unwrap();
+        let before = world.get_account(&recipient).unwrap().lamports;
+
+        for _ in 0..2 {
+            let outcome = world
+                .transaction()
+                .instruction(transfer(&ana, &recipient, 7))
+                .signer(ana)
+                .send()
+                .unwrap();
+            assert!(outcome.ok, "{:?}", outcome.error);
+        }
+        assert_eq!(world.get_account(&recipient).unwrap().lamports, before + 14);
     }
 
     #[test]
