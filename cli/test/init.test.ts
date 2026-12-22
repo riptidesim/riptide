@@ -670,3 +670,70 @@ test("init: a slot no IDL account type is named after is reported, with the type
   assert.match(stderr, /declares no instructions Riptide can map by itself/);
   assert.match(stderr, /instruction `deposit` — account slot\(s\) `user_vault` could not be resolved from the IDL \(a slot is matched to the IDL account type of the same name; this IDL's types are `Vault`\)/);
 });
+
+function keypairPoolIdl(poolSeat: Record<string, unknown>, swapArgs = ["amount_in"]): unknown {
+  const u64 = (name: string) => ({ name, type: "u64" });
+  return {
+    address: "11111111111111111111111111111111",
+    metadata: { name: "keypair_pool", version: "0.1.0", spec: "0.1.0" },
+    instructions: [
+      {
+        name: "create",
+        discriminator: [0],
+        // OpenBook's order: the new account comes before its payer.
+        accounts: [{ name: "pool", writable: true, signer: true, ...poolSeat }, { name: "payer", writable: true, signer: true }],
+        args: [u64("reserve")]
+      },
+      {
+        name: "swap",
+        discriminator: [1],
+        accounts: [{ name: "user", signer: true }, { name: "pool", writable: true }],
+        args: swapArgs.map(u64)
+      }
+    ],
+    accounts: [{ name: "Pool", discriminator: [1, 2, 3, 4, 5, 6, 7, 8] }],
+    types: [{ name: "Pool", type: { kind: "struct", fields: [u64("reserve_x"), u64("reserve_y")] } }]
+  };
+}
+
+test("init: a data account that signs only its own creation is declared, and the creating instruction is left to setup", async () => {
+  const cwd = await mkTempRepo();
+  await writeArtifacts(cwd, [{ soName: "keypair_pool", idl: keypairPoolIdl({}) }]);
+  assert.equal(await runInit({ force: false, dir: cwd }), 0);
+
+  const adapter = validateAdapterAt(cwd, "keypair-pool", await readAdapter(cwd, "keypair-pool"));
+  assert.deepEqual(Object.keys(adapter.accounts), ["pool"]);
+  assert.equal(adapter.accounts.pool?.space, 24);
+  // `create` as an action would sign as the actor for both the pool and its payer.
+  assert.deepEqual(Object.keys(adapter.instructions), ["swap"]);
+  assert.match(
+    adapter.lineage!.unsupported_fields.join("\n"),
+    /instruction `create` — creates `pool`, which signs with its own new key: call it in tick-0 setup/
+  );
+});
+
+test("init: a signer the program never writes stays a wallet, even when a type shares its name", async () => {
+  const cwd = await mkTempRepo();
+  await writeArtifacts(cwd, [{ soName: "keypair_pool", idl: keypairPoolIdl({ writable: false }) }]);
+  const stderr = await captureStderr(async () => {
+    assert.equal(await runInit({ force: false, dir: cwd }), 0);
+  });
+  assert.doesNotMatch(stderr, /creates `pool`/);
+  const body = await readAdapter(cwd, "keypair-pool");
+  assert.doesNotMatch(body, /^\[accounts\.pool\]/m);
+});
+
+test("init: a created account whose other instructions need more args names those args, not the account", async () => {
+  const cwd = await mkTempRepo();
+  await writeArtifacts(cwd, [{ soName: "keypair_pool", idl: keypairPoolIdl({}, ["amount_in", "min_out"]) }]);
+  assert.equal(await runInit({ force: false, dir: cwd }), 0);
+  const adapter = TOML.parse(await readAdapter(cwd, "keypair-pool")) as {
+    accounts: { pool: { space: number } };
+    lineage: { unsupported_fields: string[] };
+  };
+  // Mapping `swap` by hand still needs the size init worked out.
+  assert.equal(adapter.accounts.pool.space, 24);
+  const unsupported = adapter.lineage.unsupported_fields.join("\n");
+  assert.match(unsupported, /instruction `swap` — takes 2 args \(`amount_in`, `min_out`\)/);
+  assert.doesNotMatch(unsupported, /`pool` could not be resolved/);
+});

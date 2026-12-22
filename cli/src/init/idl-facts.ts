@@ -16,6 +16,7 @@ import { derivedAccountsFromRawIdl, type DerivedAccounts } from "../sim/account-
 export interface IdlAccountSlot {
   name: string;
   signer: boolean;
+  writable: boolean;
   optional: boolean;
   address?: string;
 }
@@ -141,6 +142,7 @@ function accountSlots(entries: unknown[]): IdlAccountSlot[] {
       slots.push({
         name,
         signer: entry.signer === true || entry.isSigner === true,
+        writable: entry.writable === true || entry.isMut === true,
         optional: entry.optional === true,
         address: nonEmptyString(entry.address) ?? undefined
       });

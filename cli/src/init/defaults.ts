@@ -17,6 +17,7 @@ import {
   normalizeIdlName,
   observationTypeFor,
   type IdlAccountFacts,
+  type IdlAccountSlot,
   type IdlFacts,
   type IdlInstructionFacts
 } from "./idl-facts.js";
@@ -96,7 +97,10 @@ export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | { unma
       .filter((instruction) => instructions.some((mapped) => mapped.name === instruction.name))
       .flatMap((instruction) => instruction.accounts.map((slot) => slot.name))
   );
-  const liveAccounts = accounts.filter((account) => touched.has(account.name));
+  // With nothing mapped yet, every account stays: whoever maps the first
+  // instruction needs its size.
+  const liveAccounts =
+    instructions.length === 0 ? accounts : accounts.filter((account) => touched.has(account.name));
 
   if (liveAccounts.length > 0) {
     inferredAssumptions.push(
@@ -146,16 +150,16 @@ function planAccounts(facts: IdlFacts, unsupported: string[]): DefaultedAccount[
   );
   // A signer slot is a wallet, not a program-owned data account, even when its
   // name matches an IDL account type (a `contributor` signer beside a
-  // `Contributor` record).
+  // `Contributor` record), unless it signs only to be created.
   const slotNames = new Set<string>();
-  const signerSlots = new Set<string>();
+  const wallets = new Set<string>();
   for (const instruction of facts.instructions) {
     for (const slot of instruction.accounts) {
-      slotNames.add(slot.name);
-      if (slot.signer) signerSlots.add(slot.name);
+      if (!slot.signer) slotNames.add(slot.name);
+      else if (!signsAsNewAccount(slot, instruction)) wallets.add(slot.name);
     }
   }
-  for (const name of signerSlots) slotNames.delete(name);
+  for (const name of wallets) slotNames.delete(name);
 
   const planned: DefaultedAccount[] = [];
   const rejected = new Set<string>();
@@ -188,6 +192,17 @@ function planAccounts(facts: IdlFacts, unsupported: string[]): DefaultedAccount[
   return planned;
 }
 
+/**
+ * A data account created at a fresh keypair signs once, for its own creation:
+ * written, and beside the signer that pays for it. A wallet signs alone or
+ * read-only.
+ */
+function signsAsNewAccount(slot: IdlAccountSlot, instruction: IdlInstructionFacts): boolean {
+  return (
+    slot.signer && slot.writable && instruction.accounts.some((other) => other.signer && other.name !== slot.name)
+  );
+}
+
 function accountSpace(account: IdlAccountFacts, facts: IdlFacts): number | undefined {
   if (account.declaredSize !== undefined) return account.declaredSize;
   if (account.fields.length === 0) return undefined;
@@ -213,6 +228,16 @@ function planInstructions(
   const mapped: DefaultedInstruction[] = [];
 
   for (const instruction of facts.instructions) {
+    const created = instruction.accounts.filter((slot) => slot.signer && declared.has(slot.name));
+    if (created.length > 0) {
+      unsupported.push(
+        `instruction \`${instruction.name}\` — creates ${created
+          .map((slot) => `\`${slot.name}\``)
+          .join(", ")}, which signs with its own new key: call it in tick-0 setup, signed by that keypair, not as a persona action`
+      );
+      continue;
+    }
+
     const derived = facts.derivedAccounts.get(instruction.name) ?? new Set<string>();
     const unresolved = instruction.accounts
       .filter((slot) => !declared.has(slot.name) && !accountCoveredWithoutBinding(slot, derived))
