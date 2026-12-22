@@ -1021,9 +1021,13 @@ async function runCargoSimIn(
   // The folder an envelope names: a temporary one is gone once the run is reported.
   const reportedOut = options.out ? outDir : null;
   // A run without --out keeps its document where [sim.metrics] says, as the runner would.
-  const runArtifact = options.out
-    ? outDir && path.join(outDir, "guided-sim-run.json")
-    : summaryOut && (await keepMetricsFile(cwd, summaryOut));
+  const kept = !options.out && summaryOut ? await keepMetricsFile(cwd, summaryOut) : { path: null };
+  const runArtifact = options.out ? outDir && path.join(outDir, "guided-sim-run.json") : kept.path;
+  const runWarnings = kept.warning ? [kept.warning] : [];
+  if (!json) {
+    if (kept.path) stderr(`  run document kept at ${path.relative(io.cwd, kept.path) || kept.path} ([sim.metrics] filename)\n`);
+    for (const warning of runWarnings) stderr(chalk.yellow(`  warning: ${warning}\n`));
+  }
   // Warn (never block) at `sim run`: evaluate the run-only honesty gates
   // (positive control + lifecycle) so authoring iterations get early feedback
   // without being stopped. Emit-time enforcement happens at `riptide assess`.
@@ -1138,6 +1142,7 @@ async function runCargoSimIn(
           ? { axes: sweepAxes(sweep), seeds_per_value: sweep.seedsPerValue }
           : null,
         run: outDir ? await readRunSummary(outDir, runArtifact ?? null) : null,
+        warnings: runWarnings,
         execution_honesty_warnings: gateWarnings.map(({ id, status, detail }) => ({ id, status, detail }))
       })
     )
@@ -1859,12 +1864,29 @@ function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Copy a temporary run's document to the `[sim.metrics]` file, returning its path; null when none is named or no document was written. */
-async function keepMetricsFile(crateDir: string, runDir: string): Promise<string | null> {
+/**
+ * Copy a temporary run's document to the `[sim.metrics]` file. `path` is where
+ * it went, null when no file is named, no document was written, or the copy
+ * could not be made; `warning` says why it was not.
+ */
+async function keepMetricsFile(crateDir: string, runDir: string): Promise<{ path: string | null; warning?: string }> {
   const target = await readMetricsFile(crateDir);
   const runFile = path.join(runDir, "guided-sim-run.json");
-  if (!target || !existsSync(runFile)) return null;
-  await mkdir(path.dirname(target), { recursive: true });
-  await copyFile(runFile, target);
-  return target;
+  if (!target || !existsSync(runFile)) return { path: null };
+  if (existsSync(path.join(path.dirname(target), RUN_PROVENANCE_FILE))) {
+    return {
+      path: null,
+      warning: `the run document was not kept at ${target}: that folder holds another run's evidence (${RUN_PROVENANCE_FILE}); name a [sim.metrics] filename outside it, or pass --out`
+    };
+  }
+  try {
+    await mkdir(path.dirname(target), { recursive: true });
+    await copyFile(runFile, target);
+    return { path: target };
+  } catch (error) {
+    return {
+      path: null,
+      warning: `the run document could not be kept at ${target} ([sim.metrics] filename): ${error instanceof Error ? error.message : String(error)}`
+    };
+  }
 }

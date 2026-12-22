@@ -232,6 +232,24 @@ test("a sweep run without --out still counts an invariant breach as evidence", a
   const metricsFile = path.join(cwd, ".riptide", "sim", "artifacts", "run.json");
   assert.equal((kept.envelope.data!.run as { artifact: unknown }).artifact, metricsFile);
   assert.deepEqual(JSON.parse(await readFile(metricsFile, "utf8")), JSON.parse(fires));
+  assert.deepEqual(kept.envelope.data!.warnings, []);
+
+  // A file name that is a folder: the run is still reported, with a warning, and nothing is kept.
+  await writeFile(manifest, (await readFile(manifest, "utf8")).replace('filename = "artifacts/run.json"', 'filename = "artifacts"'));
+  const folder = await drive(cwd, (io) => runSimRun(".riptide/sim", { json: true }, io));
+  assert.equal(folder.envelope.ok, true, JSON.stringify(folder.envelope.error));
+  assert.equal((folder.envelope.data!.run as { artifact: unknown }).artifact, null);
+  assert.match((folder.envelope.data!.warnings as string[])[0]!, /could not be kept at .*artifacts \(\[sim\.metrics\] filename\)/);
+
+  // Another run's evidence folder is not written into.
+  const evidence = path.join(cwd, ".riptide", "sim", "artifacts", "smoke");
+  await mkdir(evidence, { recursive: true });
+  await writeFile(path.join(evidence, "run-provenance.json"), "{}");
+  await writeFile(path.join(evidence, "guided-sim-run.json"), "{\"theirs\":true}");
+  await writeFile(manifest, (await readFile(manifest, "utf8")).replace('filename = "artifacts"', 'filename = "artifacts/smoke/guided-sim-run.json"'));
+  const theirs = await drive(cwd, (io) => runSimRun(".riptide/sim", { json: true }, io));
+  assert.match((theirs.envelope.data!.warnings as string[])[0]!, /holds another run's evidence \(run-provenance\.json\)/);
+  assert.equal(await readFile(path.join(evidence, "guided-sim-run.json"), "utf8"), "{\"theirs\":true}");
 });
 
 test("sim run on a sweep lists the iterations that errored", async () => {
