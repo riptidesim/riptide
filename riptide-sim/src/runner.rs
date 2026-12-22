@@ -552,7 +552,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let step_checked_invariants = world.iteration_step_checked().to_vec();
         let skipped = world.iteration_skips().clone();
         let skip_reasons = world.iteration_skip_reasons();
-        let unobserved_triggers = world.iteration_unobserved_triggers();
+        let trigger_observations = world.iteration_trigger_observations();
         let programs = world.loaded_programs().clone();
         let snapshots = world.loaded_snapshots().clone();
         let tx_log = world.tx_log().to_vec();
@@ -595,7 +595,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 step_checked_invariants,
                 skipped,
                 skip_reasons,
-                unobserved_triggers,
+                trigger_observations,
             },
         }
     }
@@ -1024,11 +1024,10 @@ struct GuidedSimIterationArtifact {
     /// slot that could not be derived without it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     skip_reasons: Vec<crate::world::SkipCount>,
-    /// Trigger keys a persona decided on that never had a value this
-    /// iteration (the account its observation reads never existed): those
-    /// triggers could not fire.
+    /// Each trigger key an actor decided on this iteration, and whether it
+    /// ever had a value: a trigger on one that never did could not fire.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    unobserved_triggers: Vec<crate::world::UnobservedTrigger>,
+    trigger_observations: Vec<crate::world::TriggerObservation>,
 }
 
 #[derive(Debug, Clone, Serialize)]

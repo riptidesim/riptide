@@ -284,21 +284,28 @@ export function evaluatePersonasActed(runDoc: GuidedSimRunDocument, acting: stri
         "only the authored flows. Call `crate::executor::drive_personas(sim, observe)` from guided_flow if they should take part."
     };
   }
-  // A trigger whose key had no value in every run the personas stepped in could never fire.
-  const steppedRuns = runDoc.iterations.filter((iteration) => (iteration.metrics?.persona_steps ?? 0) > 0);
-  const label = (entry: { persona: string; key: string }) => `${entry.persona}.${entry.key}`;
-  const dead = [...new Set((steppedRuns[0]?.unobserved_triggers ?? []).map(label))]
-    .filter((entry) => steppedRuns.every((iteration) => (iteration.unobserved_triggers ?? []).some((item) => label(item) === entry)))
-    .sort(compareCodePoints);
+  // A trigger key an actor decided on in some run but that never had a value in any could never fire for it.
+  const seen = new Map<string, { actor: string; persona: string; key: string; observed: boolean }>();
+  for (const entry of runDoc.iterations.flatMap((iteration) => iteration.trigger_observations ?? [])) {
+    const id = JSON.stringify([entry.actor, entry.persona, entry.key]);
+    const known = seen.get(id);
+    seen.set(id, { ...entry, observed: entry.observed || (known?.observed ?? false) });
+  }
+  const dead = [...seen.entries()]
+    .filter(([, entry]) => !entry.observed)
+    .sort(([a], [b]) => compareCodePoints(a, b))
+    .map(([, entry]) => entry);
   if (dead.length > 0) {
-    const [persona, key] = dead[0]!.split(".");
+    const first = dead[0]!;
+    const named = dead.map((entry) => `\`${entry.key}\` for \`${entry.actor}\` (persona \`${entry.persona}\`)`).join(", ");
     return {
       id: "personas_acted",
       status: "warn",
       detail:
-        `the trigger(s) on ${dead.map((entry) => `\`${entry}\``).join(", ")} never had a value in any run: the account the ` +
-        `observation reads never existed, so the trigger never fired and persona \`${persona}\` never responded to \`${key}\`. ` +
-        "Create that account in the recipe, or declare `missing = \"zero\"` on the observation when a missing account means 0."
+        `trigger observation(s) ${named} never had a value in any run: the account read never existed, or the actor's ` +
+        `bindings name more than one account for it, so \`${first.actor}\`'s trigger on \`${first.key}\` never fired. ` +
+        "Create that account in the recipe or bind the actor to one, or declare `missing = \"zero\"` on the observation " +
+        "when a missing account means 0."
     };
   }
   return {

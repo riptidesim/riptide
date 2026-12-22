@@ -108,9 +108,9 @@ pub struct World {
     /// instruction they would have sent: an account they read was gone.
     iteration_skips: BTreeMap<String, u64>,
     iteration_skip_reasons: BTreeMap<SkipReason, u64>,
-    /// Each (persona, key) a trigger compared at a decision this iteration,
-    /// and whether the key had a value at any of them.
-    iteration_trigger_observations: BTreeMap<(String, String), bool>,
+    /// Each (actor, persona, key) a trigger compared at a decision this
+    /// iteration, and whether the key had a value at any of them.
+    iteration_trigger_observations: BTreeMap<(String, String, String), bool>,
     /// Every program loaded from a `.so`, by program id: what the run executed.
     loaded_programs: BTreeMap<String, LoadedProgram>,
     /// Every account snapshot file read or fetched, by path: the state it started from.
@@ -141,11 +141,14 @@ pub struct SkipReason {
     pub unassigned: bool,
 }
 
-/// A trigger key a persona compared that had no value at any of its decisions.
+/// A trigger key an actor's persona compared this iteration, and whether it
+/// had a value at any of those decisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct UnobservedTrigger {
+pub struct TriggerObservation {
+    pub actor: String,
     pub persona: String,
     pub key: String,
+    pub observed: bool,
 }
 
 /// A [`SkipReason`] and how many times this iteration it happened.
@@ -380,26 +383,33 @@ impl World {
         *self.iteration_skip_reasons.entry(reason).or_insert(0) += 1;
     }
 
-    /// Note that `persona` decided on a trigger comparing `key`, and whether
-    /// `key` had a value then (an unavailable one, whose account does not
-    /// exist, has none).
-    pub fn record_trigger_observation(&mut self, persona: &str, key: &str, available: bool) {
+    /// Note that `actor`, acting as `persona`, decided on a trigger comparing
+    /// `key`, and whether `key` had a value then (an unavailable one, whose
+    /// account does not exist, has none).
+    pub fn record_trigger_observation(
+        &mut self,
+        actor: &str,
+        persona: &str,
+        key: &str,
+        available: bool,
+    ) {
         let seen = self
             .iteration_trigger_observations
-            .entry((persona.to_owned(), key.to_owned()))
+            .entry((actor.to_owned(), persona.to_owned(), key.to_owned()))
             .or_insert(false);
         *seen |= available;
     }
 
-    /// Each trigger key a persona decided on this iteration that never had a
-    /// value: a trigger on it could not fire, whatever the run did.
-    pub fn iteration_unobserved_triggers(&self) -> Vec<UnobservedTrigger> {
+    /// Each trigger key an actor decided on this iteration, and whether it
+    /// ever had a value: a trigger on one that never did could not fire.
+    pub fn iteration_trigger_observations(&self) -> Vec<TriggerObservation> {
         self.iteration_trigger_observations
             .iter()
-            .filter(|(_, seen)| !**seen)
-            .map(|((persona, key), _)| UnobservedTrigger {
+            .map(|((actor, persona, key), observed)| TriggerObservation {
+                actor: actor.clone(),
                 persona: persona.clone(),
                 key: key.clone(),
+                observed: *observed,
             })
             .collect()
     }

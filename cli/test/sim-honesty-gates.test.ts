@@ -275,20 +275,28 @@ test("personas gate: passes once a flow stepped them, and is absent when no pers
   assert.equal(evaluatePersonasActed(healthyDoc(), null), null);
 });
 
-test("personas gate: warns about a trigger whose key had no value in any run the personas stepped in", () => {
+test("personas gate: warns about each actor's trigger key that had no value in any run", () => {
   const doc = healthyDoc();
-  for (const it of doc.iterations) {
-    it.metrics = { ...it.metrics, persona_steps: 2 };
-    it.unobserved_triggers = [{ persona: "trader", key: "price" }];
-  }
-  const gate = evaluatePersonasActed(doc, ["trader"]);
+  const entry = (actor: string, persona: string, key: string, observed: boolean) => ({ actor, persona, key, observed });
+  for (const it of doc.iterations) it.metrics = { ...it.metrics, persona_steps: 2 };
+  // Ana's vault is seen; Carla, the same persona, never sees hers.
+  doc.iterations[0]!.trigger_observations = [entry("ana", "maker", "vault_a", true), entry("carla", "maker", "vault_a", false)];
+  // In a later run only Ben steps: Carla's warning stands.
+  doc.iterations[1]!.trigger_observations = [entry("ben", "taker", "price", true)];
+  const gate = evaluatePersonasActed(doc, ["maker", "taker"]);
   assert.equal(gate?.status, "warn");
-  assert.match(gate!.detail, /trigger\(s\) on `trader\.price` never had a value in any run: .* persona `trader` never responded to `price`/);
-  assert.match(gate!.detail, /missing = "zero"/);
+  assert.match(gate!.detail, /^trigger observation\(s\) `vault_a` for `carla` \(persona `maker`\) never had a value in any run/);
+  assert.match(gate!.detail, /bindings name more than one account/);
+  assert.doesNotMatch(gate!.detail, /`ana`|`ben`/);
 
-  // Observed in one run: the trigger could fire there.
-  doc.iterations[0]!.unobserved_triggers = [];
-  assert.equal(evaluatePersonasActed(doc, ["trader"])?.status, "pass");
+  // Ids with dots stay apart: ("a.b", "c") is not ("a", "b.c").
+  doc.iterations[0]!.trigger_observations = [entry("x", "a.b", "c", false), entry("x", "a", "b.c", true)];
+  doc.iterations[1]!.trigger_observations = [];
+  assert.match(evaluatePersonasActed(doc, ["a"])!.detail, /^trigger observation\(s\) `c` for `x` \(persona `a\.b`\) never/);
+
+  // Seen in any run, the trigger could fire there.
+  doc.iterations[1]!.trigger_observations = [entry("x", "a.b", "c", true)];
+  assert.equal(evaluatePersonasActed(doc, ["a"])?.status, "pass");
 });
 
 test("sweep-read gate: passes when the sim read the swept axis, fails when it never did, says nothing for an older runtime", () => {

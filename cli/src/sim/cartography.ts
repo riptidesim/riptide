@@ -230,8 +230,8 @@ interface GuidedSimIteration {
   sweep_axes_read?: string[];
   /** In a swept iteration, the values recipe values on each axis took; absent from older runtimes. */
   recipe_sweep_values?: Record<string, number[]>;
-  /** Trigger keys a persona decided on that never had a value this iteration. */
-  unobserved_triggers?: Array<{ persona: string; key: string }>;
+  /** Each trigger key an actor decided on this iteration, and whether it ever had a value. */
+  trigger_observations?: Array<{ actor: string; persona: string; key: string; observed: boolean }>;
   metrics?: Record<string, number>;
   invariant_fires?: string[];
   /** Each change in what the checks after every flow step found. */

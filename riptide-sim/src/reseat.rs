@@ -438,7 +438,12 @@ pub fn step_personas(
         for trigger in &agent.policy.triggers {
             if let TriggerCondition::ObservationCompare { key, .. } = &trigger.condition {
                 let available = observation.custom_observations.contains_key(key);
-                world.record_trigger_observation(&agent.policy.persona_id, key, available);
+                world.record_trigger_observation(
+                    &agent.agent_id,
+                    &agent.policy.persona_id,
+                    key,
+                    available,
+                );
             }
         }
         let decision = runtime.decide(agent, &observation, &action_space);
@@ -708,7 +713,7 @@ mod tests {
             decisions.map(|decisions| {
                 (
                     decisions[0].chosen.clone(),
-                    world.iteration_unobserved_triggers(),
+                    world.iteration_trigger_observations(),
                 )
             })
         };
@@ -728,17 +733,22 @@ mod tests {
             RuntimeAction::NoOp,
             "an unavailable observation (its account does not exist) fires no trigger and is no error"
         );
-        let (_, unobserved) = step_in(World::new(Pubkey::new_unique()), Some(false)).unwrap();
+        let seen = |provide| {
+            step_in(World::new(Pubkey::new_unique()), provide)
+                .unwrap()
+                .1
+        };
         assert_eq!(
-            unobserved,
-            vec![crate::world::UnobservedTrigger {
+            seen(Some(false)),
+            vec![crate::world::TriggerObservation {
+                actor: "a".into(),
                 persona: "test".into(),
-                key: "vault_a".into()
+                key: "vault_a".into(),
+                observed: false,
             }],
-            "a trigger key that never had a value is recorded"
+            "a trigger key that never had a value is recorded as unobserved"
         );
-        let (_, unobserved) = step_in(World::new(Pubkey::new_unique()), Some(true)).unwrap();
-        assert!(unobserved.is_empty(), "an observed one is not");
+        assert!(seen(Some(true))[0].observed, "an observed one as observed");
     }
 
     #[test]
