@@ -216,8 +216,10 @@ from = "@pool.pool"
   with an offer wanting 2 000 000, `100` funds a taker exactly. `default` is
   used only in a run that sweeps nothing; a run that sweeps a different axis
   fails setup naming both, so a misspelt axis cannot leave every coordinate
-  the same, and `sim run` refuses a `scale` so small that every coordinate
-  rounds to one value (`sim_sweep_value_constant`). Declare the axis in
+  the same. `sim run` refuses a sweep in which every recipe value on the axis
+  rounds to one value at every coordinate and flows.rs never reads the axis
+  (`sim_sweep_value_constant`), and warns about one constant value beside
+  others that vary. Declare the axis in
   `[sim.sweep]` in the crate's `Riptide.toml`.
 - **Checks.** Each `expect` entry checks an account after its step
   (`exists`, `closed`, `owner = "program" | "token" | "system"`, `mint`,

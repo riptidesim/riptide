@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { GenesisSchema } from "../src/schemas/genesis.js";
-import { constantSweptValues } from "../src/sim/swept-values.js";
+import { checkSweptValues } from "../src/sim/swept-values.js";
 
 
 const sweep = { name: "funding", values: [100, 101, 102], seedsPerValue: 1 };
@@ -16,17 +16,38 @@ const genesis = (scale: number) =>
     ]
   });
 
-test("a swept recipe value that rounds to one value at every coordinate is named", () => {
-  assert.deepEqual(constantSweptValues(genesis(0.01), sweep), [
-    { where: "fixture b_ata amount", axis: "funding", scale: 0.01, value: 1n, coordinates: [100, 101, 102] }
-  ]);
+test("a swept recipe value that rounds to one value at every coordinate is named; the axis still varies through another", () => {
+  assert.deepEqual(checkSweptValues(genesis(0.01), sweep), {
+    constant: [{ where: "fixture b_ata amount", axis: "funding", scale: 0.01, value: 1n, coordinates: [100, 101, 102] }],
+    unvaried: []
+  });
+  // With the actor's lamports fixed, nothing the recipe sets varies with the axis.
+  const alone = genesis(0.01);
+  alone.actors[0]!.lamports = 1_000_000_000;
+  assert.deepEqual(checkSweptValues(alone, sweep).unvaried, ["funding"]);
+});
+
+test("a common arg every actor overrides is never sent, so it is not checked", () => {
+  const steps = GenesisSchema.parse({
+    actors: [{ id: "ana", persona: "maker" }],
+    steps: [
+      {
+        id: "offer",
+        instruction: "make_offer",
+        for_each: ["ana"],
+        args: { amount: { sweep: "funding", scale: 0.01, default: 1 } },
+        args_for: { ana: { amount: { sweep: "funding", scale: 10, default: 1 } } }
+      }
+    ]
+  });
+  assert.deepEqual(checkSweptValues(steps, sweep), { constant: [], unvaried: [] });
 });
 
 test("a swept recipe value the coordinates tell apart, or one on an axis the run does not sweep, is not", () => {
-  assert.deepEqual(constantSweptValues(genesis(1), sweep), []);
-  assert.deepEqual(constantSweptValues(genesis(0.01), { name: "other", values: [1, 2], seedsPerValue: 1 }), []);
+  assert.deepEqual(checkSweptValues(genesis(1), sweep).constant, []);
+  assert.deepEqual(checkSweptValues(genesis(0.01), { name: "other", values: [1, 2], seedsPerValue: 1 }).constant, []);
   // 0.29 times 100 is exactly 29, as the runtime computes it, so 0.29 and 0.3 differ.
-  assert.deepEqual(constantSweptValues(genesis(100), { name: "funding", values: [0.29, 0.3], seedsPerValue: 1 }), []);
+  assert.deepEqual(checkSweptValues(genesis(100), { name: "funding", values: [0.29, 0.3], seedsPerValue: 1 }).constant, []);
 });
 
 test("a sweep value or scale the CLI and the sim could read differently is refused", async () => {

@@ -1,7 +1,9 @@
 // A recipe value `{ sweep = "<axis>", scale }` is the axis coordinate times
 // `scale`, rounded down. A scale too small for the coordinates the manifest
-// sweeps gives every coordinate the same value, so the sweep repeats one
-// setup while `sweep_read` still sees the axis read: `sim run` refuses that.
+// sweeps gives every coordinate the same value. When every recipe value on an
+// axis does, and nothing else reads it, the sweep repeats one setup while
+// `sweep_read` still sees the axis read: `sim run` refuses that, and warns
+// about one constant value beside others that vary.
 import type { Genesis, GenesisSwept } from "../schemas/genesis.js";
 import type { SweepConfig } from "./cartography.js";
 import { plainDecimal } from "./render-genesis.js";
@@ -16,16 +18,25 @@ export interface ConstantSweptValue {
   coordinates: number[];
 }
 
-export function constantSweptValues(genesis: Genesis, sweep: SweepConfig): ConstantSweptValue[] {
+export interface SweptValueCheck {
+  /** Every swept recipe value that is the same at every coordinate of its axis. */
+  constant: ConstantSweptValue[];
+  /** Axes on which the recipe sweeps at least one value, and every one of them is constant. */
+  unvaried: string[];
+}
+
+export function checkSweptValues(genesis: Genesis, sweep: SweepConfig): SweptValueCheck {
   const axes = new Map((sweep.axes ?? [{ name: sweep.name, values: sweep.values }]).map((axis) => [axis.name, axis.values]));
-  const found: ConstantSweptValue[] = [];
+  const constant: ConstantSweptValue[] = [];
+  const varies = new Map<string, boolean>();
   const check = (where: string, value: unknown) => {
     if (!isSwept(value)) return;
     const coordinates = [...new Set(axes.get(value.sweep) ?? [])];
     if (coordinates.length < 2) return;
     const results = new Set(coordinates.map((coordinate) => scaledDown(coordinate, value.scale)));
+    varies.set(value.sweep, (varies.get(value.sweep) ?? false) || results.size > 1);
     if (results.size === 1) {
-      found.push({ where, axis: value.sweep, scale: value.scale, value: [...results][0]!, coordinates });
+      constant.push({ where, axis: value.sweep, scale: value.scale, value: [...results][0]!, coordinates });
     }
   };
   for (const actor of genesis.actors) check(`actor ${actor.id} lamports`, actor.lamports);
@@ -33,12 +44,21 @@ export function constantSweptValues(genesis: Genesis, sweep: SweepConfig): Const
     if (fixture.kind === "token_account") check(`fixture ${fixture.id} amount`, fixture.amount);
   }
   for (const step of genesis.steps) {
-    for (const [arg, value] of Object.entries(step.args)) check(`step ${step.id} arg ${arg}`, value);
+    // A common arg every actor of the step overrides is never sent.
+    const actors = step.for_each ?? [];
+    const overriddenByAll = (arg: string) =>
+      actors.length > 0 && actors.every((actor) => step.args_for[actor]?.[arg] !== undefined);
+    for (const [arg, value] of Object.entries(step.args)) {
+      if (!overriddenByAll(arg)) check(`step ${step.id} arg ${arg}`, value);
+    }
     for (const [actor, args] of Object.entries(step.args_for)) {
       for (const [arg, value] of Object.entries(args)) check(`step ${step.id} arg ${arg} for ${actor}`, value);
     }
   }
-  return found;
+  return {
+    constant,
+    unvaried: [...varies.entries()].filter(([, any]) => !any).map(([axis]) => axis)
+  };
 }
 
 function isSwept(value: unknown): value is GenesisSwept {
