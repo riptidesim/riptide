@@ -68,8 +68,10 @@ execute, or restore determinism, then rerun `sim run`, `sim surface` and
 `assess`.
 
 `assess_evidence_stale` means the sim crate, a program or a snapshot changed
-after the run behind the surface: rerun `sim run --out`, `sim surface` and
-`assess`, never assess the old surface. `assess_run_not_surfaced` means the
+after the run behind the surface, or the adapter or IDL the crate was
+generated from did: run the `sim refresh` the error names when it names one,
+then rerun `sim run --out`, `sim surface` and `assess`, never assess the old
+surface. `assess_run_not_surfaced` means the
 folder holds a run without its surface: run `sim surface` on it first.
 `assess_sweep_needs_surface` means the workspace holds a sweep: assess the
 sweep's folder after `sim surface`, as the error names, not the workspace.

@@ -30,6 +30,7 @@ import {
 } from "./protocol-settings.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 import { compareCodePoints } from "../compare.js";
+import { changedGenerationInputs } from "../sim/generated-from.js";
 import { changedRunFile, crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
 
 /**
@@ -953,6 +954,16 @@ async function refuseStaleGuidedSim(root: string, summary: CampaignSummaryJson, 
     }
     else if ((await crateInputsSha256(crateDir)) !== provenance.inputs_sha256) {
       what = `an input of the sim crate ${crate} changed after the run`;
+    } else {
+      const inputs = await changedGenerationInputs(crateDir);
+      if (inputs) {
+        const adapter = path.normalize(path.join(crate, inputs.adapter)).split(path.sep).join("/");
+        throw new AssessmentIngestError(
+          `${label} was surfaced from a run of the sim crate ${crate}, which no longer matches its adapter ${adapter}: ${inputs.reason}, so an Assessment would describe a sim the adapter no longer specifies.`,
+          `regenerate the crate with \`riptide sim refresh --adapter ${adapter} --dir ${crate} --json\`, rerun the sweep with \`riptide sim run ${crate} --out <run> --json\` and \`riptide sim surface <run> --out ${label} --json\`, then rerun \`riptide assess ${label} --json\``,
+          "assess_evidence_stale"
+        );
+      }
     }
   }
   if (!what) return;

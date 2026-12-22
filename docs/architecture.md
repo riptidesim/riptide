@@ -342,7 +342,8 @@ text output without it is a debugging aid for contributors.
   `assess_no_evidence`, `assess_run_not_surfaced` (a single run folder without
   its surface), `assess_sweep_needs_surface` (a workspace whose run is a sweep:
   a sweep is assessed from its surface, never as one run), `assess_evidence_stale` (the sim crate, a program or a
-  snapshot the run used changed after it), `assess_input_not_found`, `assess_input_unreadable`,
+  snapshot the run used changed after it, or the adapter or IDL the crate was
+  generated from did), `assess_input_not_found`, `assess_input_unreadable`,
   `assess_input_invalid`, `assess_artifact_unreadable`, `assess_artifact_malformed`,
   `assess_artifact_schema_mismatch`, `assess_artifacts_inconsistent`,
   `assess_surface_digest_mismatch`, `assess_honesty_gates_blocked` (with

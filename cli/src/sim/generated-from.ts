@@ -20,6 +20,11 @@ interface GeneratedFrom {
   /** The adapter, relative to the crate, so a cloned repo still finds it. */
   adapter: string;
   fingerprint: string;
+  /**
+   * sha256 over the parsed adapter and the IDL's bytes alone: what an
+   * Assessment of a run checks, so upgrading the Engine does not void it.
+   */
+  inputs_fingerprint?: string;
   /** The adapter's personas that can send an action: a weight or trigger boost above 0. */
   acting_personas: string[];
 }
@@ -34,6 +39,39 @@ export async function generationFingerprint(adapter: Adapter, adapterPath: strin
     .digest("hex");
 }
 
+/** sha256 over the parsed adapter and the IDL's bytes, without the generator's version. */
+async function inputsFingerprint(adapter: Adapter, adapterPath: string): Promise<string> {
+  const idl = adapter.idl_path ? await readFile(resolveRuntimePath(adapter.idl_path, adapterPath)) : Buffer.alloc(0);
+  return createHash("sha256").update(canonicalJson({ adapter })).update("\0").update(idl).digest("hex");
+}
+
+/**
+ * Why the adapter or IDL the crate at `crateDir` was generated from no longer
+ * matches it, if it does not: a run of the crate then tested something other
+ * than what the adapter now says. A crate whose record predates
+ * `inputs_fingerprint` is not checked.
+ */
+export async function changedGenerationInputs(
+  crateDir: string
+): Promise<{ reason: string; adapter: string } | undefined> {
+  const file = path.join(crateDir, GENERATED_FROM_FILE);
+  if (!existsSync(file)) return undefined;
+  const record = JSON.parse(await readFile(file, "utf8")) as Partial<GeneratedFrom>;
+  if (typeof record.inputs_fingerprint !== "string" || typeof record.adapter !== "string") return undefined;
+  const loaded = await loadAdapter(path.resolve(crateDir, record.adapter), { cwd: crateDir });
+  const adapter = record.adapter;
+  if (!loaded.ok) return { reason: "it no longer loads", adapter };
+  let current: string;
+  try {
+    current = await inputsFingerprint(loaded.value.adapter, loaded.value.resolved.path);
+  } catch {
+    return { reason: "the IDL it names cannot be read", adapter };
+  }
+  return current === record.inputs_fingerprint
+    ? undefined
+    : { reason: "it or the program's IDL changed after the crate was generated", adapter };
+}
+
 export async function writeGeneratedFrom(
   crateDir: string,
   adapterPath: string,
@@ -44,6 +82,7 @@ export async function writeGeneratedFrom(
     schema_version: SCHEMA,
     adapter: path.relative(crateDir, adapterPath).split(path.sep).join("/"),
     fingerprint,
+    inputs_fingerprint: await inputsFingerprint(adapter, adapterPath),
     acting_personas: actingPersonas(adapter)
   };
   await writeFile(path.join(crateDir, GENERATED_FROM_FILE), `${JSON.stringify(record, null, 2)}\n`, "utf8");

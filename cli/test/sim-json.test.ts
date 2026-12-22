@@ -24,7 +24,7 @@ import {
   runSimSurface,
 } from "../src/commands/sim.js";
 import { proveRun } from "./proven-run.js";
-import { staleGeneration } from "../src/sim/generated-from.js";
+import { changedGenerationInputs, staleGeneration } from "../src/sim/generated-from.js";
 import { createHash } from "node:crypto";
 
 const execFileAsync = promisify(execFile);
@@ -230,6 +230,7 @@ test("sim run --json: a crate generated from an adapter that has since changed i
   assertSuccess(await drive(cwd, (io) => runSimGenerate({ adapter, json: true }, io)), "sim generate");
   const sim = path.join(cwd, ".riptide", "sim");
   assert.equal(await staleGeneration(sim, ".riptide/sim", cwd), undefined, "a fresh crate is current");
+  assert.equal(await changedGenerationInputs(sim), undefined, "an Assessment of its runs finds the adapter unchanged");
   const record = JSON.parse(await readFile(path.join(sim, "generated-from.json"), "utf8")) as { acting_personas: string[] };
   assert.deepEqual(record.acting_personas, ["steady", "churner"], "the personas that can act are recorded for the personas-acted gate");
 
@@ -242,10 +243,16 @@ test("sim run --json: a crate generated from an adapter that has since changed i
     2
   );
   assert.match(failure.error!.message, /changed since this crate was generated/);
+  // An Assessment of a run made before the edit is refused too, naming the adapter to regenerate from.
+  assert.deepEqual(await changedGenerationInputs(sim), {
+    reason: "it or the program's IDL changed after the crate was generated",
+    adapter: "../../derivable/adapter.toml"
+  });
   assert.equal(failure.error!.next, "run `riptide sim refresh --adapter derivable/adapter.toml --dir .riptide/sim --json`, then rerun");
 
   assertSuccess(await drive(cwd, (io) => runSimRefresh({ adapter, json: true }, io)), "sim refresh");
   assert.equal(await staleGeneration(sim, ".riptide/sim", cwd), undefined, "refresh records the new adapter");
+  assert.equal(await changedGenerationInputs(sim), undefined);
 });
 
 test("sim refresh --json: a refresh is a success envelope", async () => {
