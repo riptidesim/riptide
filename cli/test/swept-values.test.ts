@@ -69,4 +69,7 @@ test("a sweep axis name is an identifier, so the CLI and the sim name the same a
     ["sim.sweep.axes[1].name"]
   );
   assert.deepEqual(sweepFailures({ name: "rate_shock_bps", values: [1, 2] }), []);
+  for (const name of ["__proto__", "constructor", "toString"]) {
+    assert.match(sweepFailures({ name, values: [1, 2] })[0]!.message, /is a name every JavaScript object has/, name);
+  }
 });

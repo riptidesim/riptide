@@ -971,12 +971,17 @@ function accountValue(parsed: Record<string, unknown>): unknown {
  * name different axes.
  */
 function validateAxisName(name: string | undefined, diagnosticPath: string, findings: SimManifestFinding[]): void {
-  if (name === undefined || /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return;
+  if (name === undefined) return;
+  // A name every JavaScript object already has would read as an axis value that was never recorded.
+  const inherited = name === "__proto__" || name in Object.prototype;
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !inherited) return;
   findings.push({
     level: "fail",
     code: "sweep-axis-name",
     path: diagnosticPath,
-    message: `${diagnosticPath} ${JSON.stringify(name)} must be an identifier: letters, digits and _, not starting with a digit`
+    message: inherited
+      ? `${diagnosticPath} ${JSON.stringify(name)} is a name every JavaScript object has; name the axis something else`
+      : `${diagnosticPath} ${JSON.stringify(name)} must be an identifier: letters, digits and _, not starting with a digit`
   });
 }
 
