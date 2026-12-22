@@ -20,7 +20,7 @@ import {
 } from "./setup-gaps.js";
 import { renderBootstrapManifest } from "./render-manifest.js";
 import { renderInvariants, renderSemantics, renderViolations, uncheckedInvariants } from "./render-invariants.js";
-import { argLiteralProblems, declaredObservationReads, renderExecutor, renderFlows, renderFlowsStub, renderRecipeFlows } from "./render-flows.js";
+import { argLiteralProblems, declaredObservationReads, renderExecutor, unobservedTriggers, renderFlows, renderFlowsStub, renderRecipeFlows } from "./render-flows.js";
 import { compileRecipe } from "./render-genesis.js";
 import { generationFingerprint, writeGeneratedFrom } from "./generated-from.js";
 import { recipeIdlProblems } from "./recipe-idl.js";
@@ -293,6 +293,20 @@ export async function generateSim(
     await writeIfFirst(bootstrapManifestPath, renderBootstrapManifest(), forceUserOwned);
   }
 
+  const flowsFile = path.join(srcDir, "flows.rs");
+  const flowsSource = existsSync(flowsFile) ? await readFile(flowsFile, "utf8") : "";
+  const unobserved = unobservedTriggers(resolved.adapter, idl, flowsSource);
+  for (const { persona, condition, key } of unobserved.filter((entry) => entry.reason === "unread")) {
+    warnings.push(
+      `persona \`${persona}\`'s trigger \`${condition}\` compares \`${key}\`, which nothing observes, so the first flow it decides in fails: declare \`[observations.${key}] type = "uint", from = "<account>.<field>"\` in the adapter, or add \`.observe("${key}", ..)\` in flows.rs \`observe\``
+    );
+  }
+  const notPassedOn = [...new Set(unobserved.filter((entry) => entry.reason === "flows_predates").map((entry) => `\`${entry.key}\``))];
+  if (notPassedOn.length > 0) {
+    warnings.push(
+      `src/flows.rs predates declared_observations, so ${notPassedOn.join(", ")}, read from accounts for persona triggers, never reach the personas and the first flow fails: in guided_flow, write \`let declared = crate::executor::declared_observations(sim);\` and pass \`move |world, agent| { let builder = declared(world, agent); observe(world, agent, builder) }\` to drive_personas, with observe taking \`declared: riptide_sim::ObservationBuilder\` and returning \`declared.build()\``
+    );
+  }
   return {
     dir: outDir,
     manifestPath,

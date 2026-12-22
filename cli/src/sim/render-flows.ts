@@ -137,6 +137,31 @@ export function declaredObservationReads(adapter: Adapter, idl: GenericIdl): { r
   return { reads, problems };
 }
 
+/**
+ * Persona triggers whose observation nothing provides: flows.rs never names
+ * it, and the generated sim does not read it (`unread`) or reads it but a
+ * flows.rs from before `declared_observations` never passes it on
+ * (`flows_predates`). Each fails the first flow its persona decides in, so
+ * generate says so before any build.
+ */
+export function unobservedTriggers(
+  adapter: Adapter,
+  idl: GenericIdl,
+  flowsSource: string
+): Array<{ persona: string; condition: string; key: string; reason: "unread" | "flows_predates" }> {
+  const read = new Set(declaredObservationReads(adapter, idl).reads.map((entry) => entry.name));
+  const passedOn = flowsSource.includes("declared_observations");
+  const found: Array<{ persona: string; condition: string; key: string; reason: "unread" | "flows_predates" }> = [];
+  for (const [persona, definition] of Object.entries(adapter.personas).sort(([a], [b]) => compareCodePoints(a, b))) {
+    for (const trigger of definition.triggers ?? []) {
+      const key = trigger.if.trim().split(/\s+/)[0]!;
+      if (flowsSource.includes(JSON.stringify(key)) || (read.has(key) && passedOn)) continue;
+      found.push({ persona, condition: trigger.if, key, reason: read.has(key) ? "flows_predates" : "unread" });
+    }
+  }
+  return found;
+}
+
 function renderDeclaredObservations(reads: ObservationRead[]): string {
   const accounts = [...new Map(reads.map((read) => [read.account, read.isAgent])).entries()];
   const captures = accounts

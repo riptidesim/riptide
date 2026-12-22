@@ -961,3 +961,50 @@ test("an adapter trigger reaches its persona as an ObservationCompare trigger", 
   assert.match(executor, /use riptide_sim::kernel::types::\{ComparisonOp, ObservationValue, Policy, PositionSizing, PositionSizingStrategy, Trigger, TriggerCondition, TriggerValue\};/);
   assert.doesNotMatch(executor, /TODO\(triggers\)/);
 });
+
+test("generate warns about a trigger whose observation nothing provides, before any build", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-unobserved-"));
+  const fixture = path.join(root, "fixture");
+  await cp(path.dirname(derivableAdapter), fixture, { recursive: true });
+  const adapter = path.join(fixture, path.basename(derivableAdapter));
+  const source = await readFile(adapter, "utf8");
+  const withTrigger = (key: string) =>
+    source.replace(
+      "action_weights = { contribute = 1.0, withdraw = 0.2 }",
+      `action_weights = { contribute = 1.0, withdraw = 0.2 }\ntriggers = [{ if = "${key} < 500", then = "withdraw", weight_boost = 5.0 }]`
+    );
+
+  // A typo: no account field is called that, and flows.rs never names it.
+  await writeFile(adapter, withTrigger("treasury.totl"));
+  const typo = await generateQuiet(root, adapter);
+  const unobserved = typo.warnings.filter((warning) => warning.includes("which nothing observes"));
+  assert.equal(unobserved.length, 1, typo.warnings.join("\n"));
+  assert.match(unobserved[0]!, /trigger `treasury\.totl < 500` compares `treasury\.totl`, which nothing observes/);
+  assert.match(unobserved[0]!, /declare `\[observations\.treasury\.totl\] type = "uint", from = "<account>\.<field>"`/);
+
+  // The real field is read by the generated sim.
+  await writeFile(adapter, withTrigger("treasury.total"));
+  const real = await generateQuiet(root, adapter);
+  assert.deepEqual(real.warnings.filter((warning) => warning.includes("which nothing observes")), []);
+
+  // A flows.rs from before declared_observations never passes the read value on.
+  const flows = path.join(real.dir, "src", "flows.rs");
+  const current = await readFile(flows, "utf8");
+  await writeFile(flows, current.replace(/let declared = declared_observations\(sim\);[\s\S]*?\}\)\n\}/, "drive_personas(sim, |world, _agent| ObservationBuilder::new(1).build())\n}").replace("declared_observations, ", ""));
+  assert.doesNotMatch(await readFile(flows, "utf8"), /declared_observations/);
+  const predates = await generateQuiet(root, adapter);
+  assert.equal(predates.warnings.filter((warning) => warning.includes("which nothing observes")).length, 0);
+  assert.ok(
+    predates.warnings.some((warning) =>
+      warning.startsWith("src/flows.rs predates declared_observations, so `treasury.total`, read from accounts for persona triggers, never reach the personas")
+    ),
+    predates.warnings.join("\n")
+  );
+  await writeFile(flows, current);
+
+  // A key the author's flows.rs observes by hand is provided.
+  await writeFile(flows, `${await readFile(flows, "utf8")}\n// .observe("price", ObservationValue::UInt(1))\n`);
+  await writeFile(adapter, withTrigger("price"));
+  const byHand = await generateQuiet(root, adapter);
+  assert.deepEqual(byHand.warnings.filter((warning) => warning.includes("which nothing observes")), []);
+});
