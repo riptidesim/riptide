@@ -1,0 +1,170 @@
+{
+  "address": "DxrDVm7riW5X6qfzTjf7fbTPiRZDobbFoFit7SYSsp7",
+  "metadata": { "name": "lending_pool", "version": "0.1.0", "spec": "0.1.0" },
+  "instructions": [
+    {
+      "name": "initialize_oracle",
+      "discriminator": [0],
+      "accounts": [
+        { "name": "admin", "signer": true },
+        { "name": "oracle", "writable": true }
+      ],
+      "args": [
+        { "name": "price", "type": "u64" },
+        { "name": "exponent", "type": "i8" }
+      ]
+    },
+    {
+      "name": "set_oracle_price",
+      "discriminator": [1],
+      "accounts": [
+        { "name": "admin", "signer": true },
+        { "name": "oracle", "writable": true }
+      ],
+      "args": [
+        { "name": "price", "type": "u64" },
+        { "name": "exponent", "type": "i8" }
+      ]
+    },
+    {
+      "name": "initialize_pool",
+      "discriminator": [2],
+      "accounts": [
+        { "name": "admin", "signer": true },
+        { "name": "pool", "writable": true },
+        { "name": "oracle" }
+      ],
+      "args": [{ "name": "config", "type": { "defined": { "name": "LendingPoolConfig" } } }]
+    },
+    {
+      "name": "deposit",
+      "discriminator": [3],
+      "accounts": [
+        { "name": "owner", "signer": true },
+        { "name": "pool", "writable": true },
+        { "name": "position", "writable": true }
+      ],
+      "args": [{ "name": "amount", "type": "u64" }]
+    },
+    {
+      "name": "withdraw",
+      "discriminator": [4],
+      "accounts": [
+        { "name": "owner", "signer": true },
+        { "name": "pool", "writable": true },
+        { "name": "position", "writable": true },
+        { "name": "oracle", "optional": true }
+      ],
+      "args": [{ "name": "amount", "type": "u64" }]
+    },
+    {
+      "name": "borrow",
+      "discriminator": [5],
+      "accounts": [
+        { "name": "owner", "signer": true },
+        { "name": "pool", "writable": true },
+        { "name": "position", "writable": true },
+        { "name": "oracle" }
+      ],
+      "args": [{ "name": "amount", "type": "u64" }]
+    },
+    {
+      "name": "repay",
+      "discriminator": [6],
+      "accounts": [
+        { "name": "owner", "signer": true },
+        { "name": "pool", "writable": true },
+        { "name": "position", "writable": true }
+      ],
+      "args": [{ "name": "amount", "type": "u64" }]
+    },
+    {
+      "name": "liquidate",
+      "discriminator": [7],
+      "accounts": [
+        { "name": "liquidator", "signer": true },
+        { "name": "pool", "writable": true },
+        { "name": "borrower_position", "writable": true },
+        { "name": "liquidator_position", "writable": true },
+        { "name": "oracle" }
+      ],
+      "args": [{ "name": "repay_amount", "type": "u64" }]
+    },
+    {
+      "name": "donate",
+      "discriminator": [8],
+      "accounts": [
+        { "name": "owner", "signer": true },
+        { "name": "pool", "writable": true },
+        { "name": "position", "writable": true }
+      ],
+      "args": [{ "name": "amount", "type": "u64" }]
+    }
+  ],
+  "accounts": [
+    { "name": "Pool", "discriminator": [] },
+    { "name": "Position", "discriminator": [] },
+    { "name": "Oracle", "discriminator": [] }
+  ],
+  "types": [
+    {
+      "name": "LendingPoolConfig",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          { "name": "ltv_bps", "type": "u16" },
+          { "name": "liquidation_threshold_bps", "type": "u16" },
+          { "name": "liquidation_bonus_bps", "type": "u16" },
+          { "name": "interest_bps", "type": "u16" },
+          { "name": "deposit_limit", "type": "u64" },
+          { "name": "borrow_limit", "type": "u64" }
+        ]
+      }
+    },
+    {
+      "name": "Pool",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          { "name": "is_initialized", "type": "bool" },
+          { "name": "admin", "type": "pubkey" },
+          { "name": "oracle", "type": "pubkey" },
+          { "name": "total_deposits", "type": "u64" },
+          { "name": "total_borrows", "type": "u64" },
+          { "name": "bad_debt", "type": "u64" },
+          { "name": "ltv_bps", "type": "u16" },
+          { "name": "liquidation_threshold_bps", "type": "u16" },
+          { "name": "liquidation_bonus_bps", "type": "u16" },
+          { "name": "interest_bps", "type": "u16" },
+          { "name": "deposit_limit", "type": "u64" },
+          { "name": "borrow_limit", "type": "u64" }
+        ]
+      }
+    },
+    {
+      "name": "Position",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          { "name": "owner", "type": "pubkey" },
+          { "name": "collateral", "type": "u64" },
+          { "name": "debt", "type": "u64" },
+          { "name": "liquidated", "type": "bool" }
+        ]
+      }
+    },
+    {
+      "name": "Oracle",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          { "name": "is_initialized", "type": "bool" },
+          { "name": "admin", "type": "pubkey" },
+          { "name": "price", "type": "u64" },
+          { "name": "exponent", "type": "i8" },
+          { "name": "reserved", "type": { "array": ["u8", 8] } }
+        ]
+      }
+    }
+  ]
+}

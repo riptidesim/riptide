@@ -15,9 +15,18 @@ export interface FieldLayout {
   type: string;
 }
 
+/** An IDL account type's whole size, or why there is none. */
+export type AccountSize =
+  | { size: number }
+  | { problem: "unknown"; types: string[] }
+  | { problem: "ambiguous"; types: string[] }
+  | { problem: "variable"; type: string };
+
 export class AccountLayouts {
   private readonly accounts = new Map<string, { name: string; discriminator: number; fields: GenericArg[] }>();
   private readonly definedFields = new Map<string, GenericArg[]>();
+  /** Account type names that read alike (`pool_state`, `PoolState`), so a name cannot pick one. */
+  private readonly ambiguous = new Map<string, string[]>();
 
   constructor(idl: GenericIdl) {
     for (const typeDef of idl.types) {
@@ -28,12 +37,36 @@ export class AccountLayouts {
         account.fields.length > 0
           ? account.fields
           : (account.type?.fields ?? this.definedFields.get(account.name) ?? []);
-      this.accounts.set(normalizeName(account.name), {
+      const key = normalizeName(account.name);
+      const earlier = this.accounts.get(key);
+      if (earlier) this.ambiguous.set(key, [...(this.ambiguous.get(key) ?? [earlier.name]), account.name]);
+      this.accounts.set(key, {
         name: account.name,
         discriminator: account.discriminator?.length ?? DEFAULT_DISCRIMINATOR_BYTES,
         fields
       });
     }
+  }
+
+  /**
+   * The bytes an account of type `name` takes: its discriminator and every
+   * field. None when a field's size varies (a vec, a string, an option) or the
+   * name does not pick one type.
+   */
+  accountSize(name: string): AccountSize {
+    const key = normalizeName(name);
+    const types = [...this.accounts.values()].map((account) => account.name);
+    const alike = this.ambiguous.get(key);
+    if (alike) return { problem: "ambiguous", types: alike };
+    const type = this.accounts.get(key);
+    if (!type || type.fields.length === 0) return { problem: "unknown", types };
+    let size = type.discriminator;
+    for (const field of type.fields) {
+      const width = this.size(field.type, 0);
+      if (width === undefined) return { problem: "variable", type: type.name };
+      size += width;
+    }
+    return { size };
   }
 
   /** The IDL account type `name` refers to (`pool_state`, `PoolState`), if any. */

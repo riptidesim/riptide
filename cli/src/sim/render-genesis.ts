@@ -4,14 +4,17 @@
 // the executor reads. Regenerated on every `sim generate`.
 import type { Adapter } from "../schemas/adapter.js";
 import {
+  fixtureForEach,
   genesisLeaves,
   parseGenesisReference,
   type Genesis,
   type GenesisAddress,
+  type GenesisFixture,
   type GenesisArg,
   type GenesisSwept,
   type GenesisStep
 } from "../schemas/genesis.js";
+import { AccountLayouts } from "./account-layout.js";
 import { definedTypeOf, type GenericIdl, type GenericInstruction, type GenericTypeRef } from "./idl.js";
 import { argRustType, executorAccountRoles, findIdlInstruction } from "./render-flows.js";
 import { wellKnownPubkey } from "./well-known.js";
@@ -27,6 +30,39 @@ export interface CompiledRecipe {
 /** An actor the current statement runs as, or none outside a `for_each`. */
 type Actor = string | undefined;
 
+/** The bytes a program_account fixture allocates: its `space`, else its IDL type's size. */
+function programAccountSpace(fixture: Extract<GenesisFixture, { kind: "program_account" }>, layouts: AccountLayouts): number {
+  if (fixture.space !== undefined) return fixture.space;
+  const sized = layouts.accountSize(fixture.account!);
+  if (!("size" in sized)) throw new Error(`program_account ${fixture.id} has no size; compileProblems refuses it`);
+  return sized.size;
+}
+
+/** Why a program_account fixture has no size, or a capacity below its type's. */
+function programAccountProblems(genesis: Genesis, idl: GenericIdl): string[] {
+  const layouts = new AccountLayouts(idl);
+  const problems: string[] = [];
+  genesis.fixtures.forEach((fixture, index) => {
+    if (fixture.kind !== "program_account" || fixture.account === undefined) return;
+    const where = `genesis.fixtures[${index}] (\`${fixture.id}\`).account`;
+    const sized = layouts.accountSize(fixture.account);
+    if ("size" in sized) {
+      if (fixture.space !== undefined && fixture.space < sized.size) {
+        problems.push(`${where}: \`${fixture.account}\` takes ${sized.size} bytes, more than space = ${fixture.space}`);
+      }
+    } else if (sized.problem === "unknown") {
+      problems.push(
+        `${where}: the IDL has no account type \`${fixture.account}\` with fields (it has ${sized.types.map((type) => `\`${type}\``).join(", ") || "none"}); name one, or give space`
+      );
+    } else if (sized.problem === "ambiguous") {
+      problems.push(`${where}: \`${fixture.account}\` reads as each of ${sized.types.map((type) => `\`${type}\``).join(", ")}; give space`);
+    } else if (fixture.space === undefined) {
+      problems.push(`${where}: \`${sized.type}\` has a field whose size varies (a vec, string or option), so give space: the capacity to allocate`);
+    }
+  });
+  return problems;
+}
+
 export function compileRecipe(adapter: Adapter, idl: GenericIdl): CompiledRecipe {
   const genesis = adapter.genesis!;
   const problems = compileProblems(adapter, genesis, idl);
@@ -36,7 +72,7 @@ export function compileRecipe(adapter: Adapter, idl: GenericIdl): CompiledRecipe
 
 /** What this compiler cannot build yet, and what the executor needs the recipe to export. */
 function compileProblems(adapter: Adapter, genesis: Genesis, idl: GenericIdl): string[] {
-  const problems: string[] = [];
+  const problems: string[] = programAccountProblems(genesis, idl);
   if (genesis.actors.length === 0) {
     problems.push("genesis.actors: a recipe declares its population; add a [[genesis.actors]] entry per actor");
   }
@@ -48,6 +84,15 @@ function compileProblems(adapter: Adapter, genesis: Genesis, idl: GenericIdl): s
     if (!plan) {
       problems.push(`${where}: \`${instruction.name}\` cannot be resolved from its IDL, so a recipe cannot send it yet`);
       return;
+    }
+    for (const [slot, address] of Object.entries(step.accounts)) {
+      const reference = typeof address === "string" ? parseGenesisReference(address) : undefined;
+      const fixture = reference && genesis.fixtures.find((candidate) => candidate.id === reference.name);
+      if (fixture?.kind === "program_account" && !plan.free.includes(slot)) {
+        problems.push(
+          `${where}.accounts.${slot}: \`${instruction.name}\` derives \`${slot}\` (a PDA), but program_account \`${fixture.id}\` is a keypair address; leave the slot to the IDL and let the program create it`
+        );
+      }
     }
     for (const free of plan.free) {
       // A free program slot (`token_program`) takes the well-known program, as actions do.
@@ -122,7 +167,7 @@ function semanticAccountRoles(adapter: Adapter, idl: GenericIdl): { shared: stri
 
 function repeatedOver(genesis: Genesis, name: string): string[] | undefined {
   const fixture = genesis.fixtures.find((candidate) => candidate.id === name);
-  if (fixture) return fixture.kind === "token_account" ? fixture.for_each : undefined;
+  if (fixture) return fixtureForEach(fixture);
   return genesis.steps.find((candidate) => candidate.id === name)?.for_each;
 }
 
@@ -155,9 +200,21 @@ function emit(genesis: Genesis, idl: GenericIdl): string {
 
   if (genesis.fixtures.length > 0) {
     out();
-    out("// Fixtures: SPL Token mints and funded token accounts.");
+    out("// Fixtures: SPL Token mints, funded token accounts and zeroed accounts of the program.");
   }
+  const layouts = new AccountLayouts(idl);
   for (const fixture of genesis.fixtures) {
+    if (fixture.kind === "program_account") {
+      const space = programAccountSpace(fixture, layouts);
+      for (const actor of fixture.for_each ?? [undefined]) {
+        const local = fixtureLocal(fixture.id, actor);
+        const address = fixture.address
+          ? identity(fixture.address, actor)
+          : `named_pubkey(&seed, ${str(`fixture:program_account:${generatedLabel(fixture.id, actor)}`)})`;
+        out(`let ${local} = sim.world.program_account(${address}, program_id, ${space}usize)?;`);
+      }
+      continue;
+    }
     if (fixture.kind === "mint") {
       const local = fixtureLocal(fixture.id, undefined);
       out(`let ${local} = named_pubkey(&seed, ${str(`fixture:${fixture.id}`)});`);
@@ -359,7 +416,7 @@ function freshIdentities(genesis: Genesis): string[] {
       for (const inner of Object.values(value)) visit(inner, forEach);
     }
   };
-  for (const fixture of genesis.fixtures) visit(fixture, fixture.kind === "token_account" ? fixture.for_each : undefined);
+  for (const fixture of genesis.fixtures) visit(fixture, fixtureForEach(fixture));
   for (const step of genesis.steps) visit(step, step.for_each);
   return [...labels].sort();
 }

@@ -152,7 +152,8 @@ writes once and then preserves.
 ## d. Prefer a setup recipe
 
 When the program's own instructions can build tick 0 (an Anchor program that
-creates its config, pools or vaults through instructions), describe the setup
+creates its config, pools or vaults through instructions, or a native program
+whose initializers fill accounts the client allocates), describe the setup
 as a `[genesis]` recipe in the adapter instead of writing Rust. Set
 `format = 2` at the top of the adapter and spell `[state_mapping]` as
 `[state]`. `riptide sim generate` checks the recipe against the IDL and writes
@@ -199,6 +200,26 @@ role = "pool"
 from = "@pool.pool"
 ```
 
+- **Program accounts.** A native program reads its state from accounts the
+  client creates before calling it, owned by the program and zeroed. Declare
+  each as a fixture and its initializer fills it, as in
+  [`fixtures/recipes/lending-pool/adapter.toml`](https://github.com/riptidesim/riptide/blob/main/fixtures/recipes/lending-pool/adapter.toml):
+
+  ```toml
+  [[genesis.fixtures]]
+  id = "position"
+  kind = "program_account"
+  account = "Position"        # the IDL account type: its size (49 bytes)
+  for_each = ["ben", "carla"]
+  ```
+
+  `space = <bytes>` sizes an account the IDL does not describe, or one whose
+  type has a vec or string (the capacity); with `account` it must be at least
+  the type's size. `address = "fresh:<name>"` makes it a keypair that can
+  sign. An account the IDL derives (a PDA) is the program's to create, so a
+  fixture cannot fill that slot. When every action a run sends is refused
+  with the same error (`UninitializedPool`), the state accounts were never
+  initialized: add these fixtures and the initializer steps.
 - **References.** `@<fixture>` is a fixture's address, `@<step>.<account>`
   an account a step used (`@seed[$actor].<account>` for a per-actor step),
   `admin` the sim's admin and `$actor` the actor a `for_each` entry runs for.

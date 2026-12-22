@@ -223,3 +223,97 @@ test("a for_each that is empty or names an actor twice is refused", () => {
   assert.match(problems(["ana", "ben", "ana"]), /genesis\.fixtures\[2\] \(`usdc_ata`\)\.for_each: `ana` is listed twice/);
   assert.match(problems([]), /genesis\.fixtures\[2\] \(`usdc_ata`\)\.for_each: name at least one actor, or leave for_each out/);
 });
+
+
+/** The adapter problem validateAdapter throws for a changed token-swap recipe, or "" when it loads. */
+function adapterProblem(change: (raw: Record<string, any>) => void): string {
+  const raw = parseToml(readFileSync(ADAPTER, "utf8"), ADAPTER) as Record<string, any>;
+  change(raw);
+  try {
+    validateAdapter(raw, ADAPTER);
+    return "";
+  } catch (error) {
+    return String(error);
+  }
+}
+
+test("a program_account fixture allocates a zeroed account of the program, sized from the IDL type", () => {
+  const compiled = recipe((raw) => {
+    raw.genesis.fixtures!.push(
+      { id: "scratch", kind: "program_account", account: "Pool" },
+      { id: "slot", kind: "program_account", account: "amm", space: 200, for_each: ["ana", "ben"] },
+      { id: "signed", kind: "program_account", space: 16, address: "fresh:signed" }
+    );
+  });
+  assert.deepEqual(compiled.problems, []);
+  const rs = compiled.genesisRs!;
+  // Pool: an 8-byte discriminator and three pubkeys.
+  assert.match(rs, /let fixture_scratch = sim\.world\.program_account\(named_pubkey\(&seed, "fixture:program_account:scratch"\), program_id, 104usize\)\?;/);
+  assert.match(rs, /let fixture_slot_ana = sim\.world\.program_account\(named_pubkey\(&seed, "fixture:program_account:slot\[ana\]"\), program_id, 200usize\)\?;/);
+  assert.match(rs, /let fixture_slot_ben = sim\.world\.program_account\(named_pubkey\(&seed, "fixture:program_account:slot\[ben\]"\), program_id, 200usize\)\?;/);
+  assert.match(rs, /let fixture_signed = sim\.world\.program_account\(fresh_signed, program_id, 16usize\)\?;/);
+});
+
+test("a program_account fixture with no size, an unknown type, too little space or a PDA slot is refused", () => {
+  assert.match(
+    adapterProblem((raw) => raw.genesis.fixtures.push({ id: "scratch", kind: "program_account" })),
+    /genesis\.fixtures\[4\] \(`scratch`\): give `account = "<IDL account type>"` \(its size comes from the IDL\), `space = <bytes>`, or both/
+  );
+  assert.match(
+    adapterProblem((raw) => raw.genesis.fixtures.push({ id: "scratch", kind: "program_account", space: 8, address: "scratch" })),
+    /genesis\.fixtures\[4\] \(`scratch`\)\.address: `scratch` is not `fresh:<name>`/
+  );
+  const problems = (fixture: Record<string, unknown>, change?: (raw: Record<string, any>) => void) =>
+    recipe((raw) => {
+      raw.genesis.fixtures!.push({ id: "scratch", kind: "program_account", ...fixture });
+      change?.(raw);
+    }).problems;
+  assert.deepEqual(problems({ account: "Vault" }), [
+    "genesis.fixtures[4] (`scratch`).account: the IDL has no account type `Vault` with fields (it has `Amm`, `Pool`); name one, or give space"
+  ]);
+  assert.deepEqual(problems({ account: "Pool", space: 100 }), [
+    "genesis.fixtures[4] (`scratch`).account: `Pool` takes 104 bytes, more than space = 100"
+  ]);
+  // create_amm derives `amm` from its seeds.
+  const pda = problems({ account: "Amm" }, (raw) => {
+    raw.genesis.steps[0].accounts = { ...raw.genesis.steps[0].accounts, amm: "@scratch" };
+  });
+  assert.ok(
+    pda.includes(
+      "genesis.steps[0] (`amm`).accounts.amm: `create_amm` derives `amm` (a PDA), but program_account `scratch` is a keypair address; leave the slot to the IDL and let the program create it"
+    ),
+    pda.join("\n")
+  );
+});
+
+test("a program_account fixture exported to an [accounts] role with another owner is refused", () => {
+  const problem = adapterProblem((raw) => {
+    raw.genesis.fixtures.push({ id: "scratch", kind: "program_account", account: "Pool" });
+    raw.accounts.spare = { kind: "shared", space: 104, owner: { pubkey: "11111111111111111111111111111111" } };
+    raw.genesis.exports.push({ role: "spare", from: "@scratch" });
+  });
+  assert.match(
+    problem,
+    /genesis\.exports\[\d+\]\.from: `@scratch` is owned by the program under test, but \[accounts\]\.spare names another owner; drop that owner or export another account/
+  );
+});
+
+test("the native lending-pool recipe allocates its state accounts and builds tick 0 from them", () => {
+  const adapterPath = path.join(FIXTURES, "recipes", "lending-pool", "adapter.toml");
+  const idl = GenericIdlSchema.parse(JSON.parse(readFileSync(path.join(FIXTURES, "idls", "lending_pool.json"), "utf8")));
+  const compiled = compileRecipe(validateAdapter(parseToml(readFileSync(adapterPath, "utf8"), adapterPath), adapterPath), idl);
+  assert.deepEqual(compiled.problems, []);
+  const rs = compiled.genesisRs!;
+  // Raw structs with no discriminator: 50, 113 and 49 bytes.
+  for (const [local, label, size] of [
+    ["fixture_oracle", "oracle", 50],
+    ["fixture_pool", "pool", 113],
+    ["fixture_position_ben", "position[ben]", 49]
+  ] as const) {
+    assert.ok(
+      rs.includes(`let ${local} = sim.world.program_account(named_pubkey(&seed, "fixture:program_account:${label}"), program_id, ${size}usize)?;`),
+      `${local} is allocated with ${size} bytes`
+    );
+  }
+  assert.ok(rs.indexOf("fixture_position_dan =") < rs.indexOf("// step `price`"), "accounts exist before the first step");
+});

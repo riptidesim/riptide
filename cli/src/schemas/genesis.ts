@@ -103,8 +103,29 @@ const TokenAccountFixtureSchema = z.object({
   amount: AmountSchema.default(0)
 }).strict();
 
-const FixtureSchema = z.discriminatedUnion("kind", [MintFixtureSchema, TokenAccountFixtureSchema]);
+/**
+ * An account the program under test owns, allocated zeroed and rent-exempt at
+ * tick 0 for the program's own initializer to fill (a native program's state
+ * account, which the client creates before calling it). Its size is the IDL
+ * account type's (`account`), an explicit `space`, or both: `space` then is the
+ * capacity, at least the type's size.
+ */
+const ProgramAccountFixtureSchema = z.object({
+  id: Ident,
+  kind: z.literal("program_account"),
+  account: z.string().min(1).optional(),
+  space: z.number().int().min(0).max(10 * 1024 * 1024).optional(),
+  address: z.string().min(1).optional(),
+  for_each: z.array(z.string().min(1)).optional()
+}).strict();
+
+const FixtureSchema = z.discriminatedUnion("kind", [MintFixtureSchema, TokenAccountFixtureSchema, ProgramAccountFixtureSchema]);
 export type GenesisFixture = z.infer<typeof FixtureSchema>;
+
+/** The actors a fixture repeats over; undefined when it is one shared account. */
+export function fixtureForEach(fixture: GenesisFixture): string[] | undefined {
+  return fixture.kind === "mint" ? undefined : fixture.for_each;
+}
 
 const ExpectSchema = z.object({
   account: z.string().min(1),
@@ -177,7 +198,7 @@ export function parseGenesisReference(value: string): GenesisReference | undefin
 interface Scope {
   actors: Set<string>;
   /** Fixtures and earlier steps, with the actors each repeats over (undefined: not repeated). */
-  outputs: Map<string, { kind: "mint" | "token_account" | "step"; forEach?: string[] }>;
+  outputs: Map<string, { kind: GenesisFixture["kind"] | "step"; forEach?: string[] }>;
   generated: Map<string, { forEach?: string[] }>;
 }
 
@@ -189,7 +210,11 @@ interface Scope {
  */
 export function genesisProblems(
   genesis: Genesis,
-  adapter: { personas: Record<string, unknown>; accounts: Record<string, { address?: string }>; instructions: Record<string, unknown> }
+  adapter: {
+    personas: Record<string, unknown>;
+    accounts: Record<string, { address?: string; owner?: unknown }>;
+    instructions: Record<string, unknown>;
+  }
 ): string[] {
   const problems: string[] = [];
   const scope: Scope = { actors: new Set(), outputs: new Map(), generated: new Map() };
@@ -204,7 +229,7 @@ export function genesisProblems(
     scope.actors.add(actor.id);
   });
 
-  const defineOutput = (id: string, where: string, kind: "mint" | "token_account" | "step", forEach?: string[]) => {
+  const defineOutput = (id: string, where: string, kind: GenesisFixture["kind"] | "step", forEach?: string[]) => {
     if (scope.outputs.has(id)) problems.push(`${where}: \`${id}\` is already a fixture or step id`);
     scope.outputs.set(id, { kind, ...(forEach ? { forEach } : {}) });
   };
@@ -226,6 +251,16 @@ export function genesisProblems(
       return;
     }
     checkForEach(fixture.for_each, where);
+    if (fixture.kind === "program_account") {
+      if (fixture.account === undefined && fixture.space === undefined) {
+        problems.push(`${where}: give \`account = "<IDL account type>"\` (its size comes from the IDL), \`space = <bytes>\`, or both`);
+      }
+      if (fixture.address !== undefined && !fixture.address.startsWith("fresh:")) {
+        problems.push(`${where}.address: \`${fixture.address}\` is not \`fresh:<name>\``);
+      }
+      defineOutput(fixture.id, where, "program_account", fixture.for_each);
+      return;
+    }
     if ((fixture.ata === true) === (fixture.address !== undefined)) {
       problems.push(`${where}: give exactly one of \`ata = true\` or \`address = "fresh:<name>"\``);
     }
@@ -299,6 +334,12 @@ export function genesisProblems(
       problems.push(`${where}.role: \`${entry.role}\` is not under [accounts] (it has ${names(adapter.accounts)})`);
     } else if (account.address !== undefined) {
       problems.push(`${where}.role: [accounts].${entry.role} pins an address, so the recipe cannot supply it`);
+    }
+    const source = parseGenesisReference(entry.from);
+    if (account?.owner !== undefined && source && scope.outputs.get(source.name)?.kind === "program_account") {
+      problems.push(
+        `${where}.from: \`@${source.name}\` is owned by the program under test, but [accounts].${entry.role} names another owner; drop that owner or export another account`
+      );
     }
     if (roles.has(entry.role)) problems.push(`${where}.role: \`${entry.role}\` is exported twice`);
     roles.add(entry.role);

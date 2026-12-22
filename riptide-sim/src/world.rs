@@ -1078,6 +1078,37 @@ impl World {
         Ok(pubkey)
     }
 
+    /// Allocates `space` zeroed, rent-exempt bytes at `pubkey`, owned by
+    /// `owner`, for that program's initializer to fill: the account a client
+    /// creates before calling a native program. An existing account is refused,
+    /// since allocating over it would drop what it holds.
+    pub fn program_account(
+        &mut self,
+        pubkey: Pubkey,
+        owner: Pubkey,
+        space: usize,
+    ) -> Result<Pubkey> {
+        if let Some(account) = self.get_account(&pubkey) {
+            if account.lamports > 0 || !account.data.is_empty() {
+                bail!(
+                    "{pubkey} already holds {} bytes owned by {}: allocating it for {owner} would drop them. Use an unused address",
+                    account.data.len(),
+                    account.owner
+                );
+            }
+        }
+        self.set_account(
+            pubkey,
+            Account {
+                lamports: self.svm.minimum_balance_for_rent_exemption(space),
+                data: vec![0; space],
+                owner,
+                ..Default::default()
+            },
+        )?;
+        Ok(pubkey)
+    }
+
     pub fn spl_token_2022_mint(
         &mut self,
         pubkey: Pubkey,
@@ -1506,6 +1537,24 @@ mod tests {
             err.to_string(),
             "transaction `deposit` failed: InstructionError(0, Custom(9))"
         );
+    }
+
+    #[test]
+    fn a_program_account_is_zeroed_rent_exempt_and_never_allocated_twice() {
+        use super::*;
+        let mut world = World::default();
+        let key = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        world.program_account(key, program, 49).unwrap();
+        let account = world.get_account(&key).unwrap();
+        assert_eq!(account.owner, program);
+        assert_eq!(account.data, vec![0u8; 49]);
+        assert_eq!(
+            account.lamports,
+            world.svm.minimum_balance_for_rent_exemption(49)
+        );
+        let err = world.program_account(key, program, 49).unwrap_err();
+        assert!(err.to_string().contains("already holds 49 bytes"), "{err}");
     }
 
     #[test]
