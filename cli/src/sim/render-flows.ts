@@ -185,6 +185,35 @@ export function partlyBoundObservations(adapter: Adapter, idl: GenericIdl): Arra
 }
 
 /**
+ * Shared roles an observation reads that one actor's bindings give different
+ * accounts (Ben takes Ana's offer through `vault` and refunds his own): no one
+ * account is the actor's, so the observation is unavailable at every one of
+ * its decisions.
+ */
+export function ambiguouslyBoundObservations(
+  adapter: Adapter,
+  idl: GenericIdl
+): Array<{ role: string; actor: string; accounts: Array<{ instruction: string; account: string }> }> {
+  const genesis = adapter.genesis;
+  if (!genesis || genesis.bindings.length === 0) return [];
+  const roles = new Set(
+    declaredObservationReads(adapter, idl)
+      .reads.filter((read) => !read.isAgent)
+      .map((read) => read.account)
+  );
+  const found: Array<{ role: string; actor: string; accounts: Array<{ instruction: string; account: string }> }> = [];
+  for (const role of [...roles].sort(compareCodePoints)) {
+    for (const actor of genesis.actors.map((entry) => entry.id)) {
+      const accounts = genesis.bindings
+        .filter((binding) => binding.actor === actor && role in binding.accounts)
+        .map((binding) => ({ instruction: binding.instruction, account: String(binding.accounts[role]) }));
+      if (new Set(accounts.map((entry) => entry.account)).size > 1) found.push({ role, actor, accounts });
+    }
+  }
+  return found;
+}
+
+/**
  * Persona triggers whose observation nothing provides: flows.rs never names
  * it, and the generated sim does not read it (`unread`) or reads it but a
  * flows.rs from before `declared_observations` never passes it on

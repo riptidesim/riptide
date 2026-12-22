@@ -20,7 +20,7 @@ import {
 } from "./setup-gaps.js";
 import { renderBootstrapManifest } from "./render-manifest.js";
 import { renderInvariants, renderSemantics, renderViolations, uncheckedInvariants } from "./render-invariants.js";
-import { argLiteralProblems, declaredObservationReads, partlyBoundObservations, renderExecutor, unobservedTriggers, renderFlows, renderFlowsStub, renderRecipeFlows } from "./render-flows.js";
+import { ambiguouslyBoundObservations, argLiteralProblems, declaredObservationReads, partlyBoundObservations, renderExecutor, unobservedTriggers, renderFlows, renderFlowsStub, renderRecipeFlows } from "./render-flows.js";
 import { compileRecipe } from "./render-genesis.js";
 import { generationFingerprint, writeGeneratedFrom } from "./generated-from.js";
 import { recipeIdlProblems } from "./recipe-idl.js";
@@ -304,6 +304,11 @@ export async function generateSim(
   for (const { role, unbound } of partlyBoundObservations(resolved.adapter, idl)) {
     warnings.push(
       `an observation reads [accounts].${role}, which [[genesis.bindings]] give some actors but not ${unbound.map((id) => `\`${id}\``).join(", ")}: they read its export, which may be another actor's account; bind \`${role}\` for them too`
+    );
+  }
+  for (const { role, actor, accounts } of ambiguouslyBoundObservations(resolved.adapter, idl)) {
+    warnings.push(
+      `\`${actor}\`'s [[genesis.bindings]] give \`${role}\` different accounts (${accounts.map((entry) => `${entry.instruction}: ${entry.account}`).join(", ")}), so an observation that reads [accounts].${role} has no one account for \`${actor}\` and is unavailable at every decision: read the account \`${actor}\` should watch through a per-actor role instead`
     );
   }
   const notPassedOn = [...new Set(unobserved.filter((entry) => entry.reason === "flows_predates").map((entry) => `\`${entry.key}\``))];

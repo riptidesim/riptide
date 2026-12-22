@@ -8,6 +8,7 @@ import path from "node:path";
 import { validateAdapter } from "../src/schemas/adapter.js";
 import { GenericIdlSchema } from "../src/sim/idl.js";
 import {
+  ambiguouslyBoundObservations,
   declaredObservationReads,
   observationTypeMismatch,
   partlyBoundObservations,
@@ -100,6 +101,38 @@ test("a shared role the recipe binds is read, for each actor, from the account i
   assert.match(executor, /if obs_vault_bound\.get\(&agent\.agent_id\) == Some\(&None\) \{\s+builder = builder\.unavailable\("vault_a"\);/);
   // Every actor of the fixture is bound to its own vault, so none reads the export by default.
   assert.deepEqual(partlyBoundObservations(validateAdapter(escrowRaw(), ESCROW), ESCROW_IDL), []);
+});
+
+test("an actor whose bindings give an observed shared role two accounts is named, with each", () => {
+  const raw = escrowRaw();
+  const bindings = raw.genesis!.bindings as Array<{ actor: string; instruction: string; accounts: Record<string, unknown> }>;
+  bindings.push({ actor: "carla", instruction: "take_offer", accounts: { offer: "@offer[ana].offer", vault: "@offer[ana].vault" } });
+  assert.deepEqual(ambiguouslyBoundObservations(validateAdapter(raw, ESCROW), ESCROW_IDL), [
+    {
+      role: "offer",
+      actor: "carla",
+      accounts: [
+        { instruction: "refund_offer", account: "@offer[carla].offer" },
+        { instruction: "take_offer", account: "@offer[ana].offer" }
+      ]
+    },
+    {
+      role: "vault",
+      actor: "carla",
+      accounts: [
+        { instruction: "refund_offer", account: "@offer[carla].vault" },
+        { instruction: "take_offer", account: "@offer[ana].vault" }
+      ]
+    }
+  ]);
+  // None of the shipped recipes leaves an observation ambiguous or partly bound.
+  for (const [recipe, idl] of [["escrow", "escrow"], ["fundraiser", "fundraiser"], ["token-swap", "swap_example"]]) {
+    const file = path.join(FIXTURES, "recipes", recipe!, "adapter.toml");
+    const adapter = validateAdapter(parseToml(readFileSync(file, "utf8"), file) as Record<string, unknown>, file);
+    const parsedIdl = GenericIdlSchema.parse(JSON.parse(readFileSync(path.join(FIXTURES, "idls", `${idl}.json`), "utf8")));
+    assert.deepEqual(ambiguouslyBoundObservations(adapter, parsedIdl), [], recipe);
+    assert.deepEqual(partlyBoundObservations(adapter, parsedIdl), [], recipe);
+  }
 });
 
 test("a shared role bound for some actors but not others is named, with the actors reading its export", () => {
