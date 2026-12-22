@@ -319,7 +319,18 @@ impl World {
         &self.iteration_step_checked
     }
 
+    /// Every parameter of this iteration. A sim that reads the sweep this way
+    /// is taken to have read each axis in it; `sweep_value` records only the
+    /// axis it names.
     pub fn iteration_parameters(&self) -> &BTreeMap<String, f64> {
+        self.sweep_reads
+            .borrow_mut()
+            .extend(self.iteration_parameters.keys().cloned());
+        &self.iteration_parameters
+    }
+
+    /// The parameters without recording a read: for the runtime itself.
+    pub(crate) fn parameters(&self) -> &BTreeMap<String, f64> {
         &self.iteration_parameters
     }
 
@@ -1401,6 +1412,13 @@ mod tests {
         assert_eq!(world.sweep_value("taker_funding_pct"), Some(150.0));
         assert_eq!(world.sweep_value("misspelt"), None);
         assert_eq!(world.sweep_axes_read(), ["misspelt", "taker_funding_pct"]);
+
+        let mut world = World::default();
+        world.record_parameter("shock", 1.0);
+        assert!(world.parameters().contains_key("shock"));
+        assert!(world.sweep_axes_read().is_empty(), "the runtime's own read is not the sim's");
+        assert_eq!(world.iteration_parameters()["shock"], 1.0);
+        assert_eq!(world.sweep_axes_read(), ["shock"], "reading the whole map reads every axis");
     }
 
     #[test]

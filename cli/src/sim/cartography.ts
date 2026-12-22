@@ -464,7 +464,8 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     lifecycle: input.lifecycle ?? null,
     surfaceSha256: sha256Hex(riskSurfaceJson),
     stepChecks: stepChecks(runDoc),
-    actingPersonas: input.actingPersonas ?? null
+    actingPersonas: input.actingPersonas ?? null,
+    sweptAxes: sweepAxes(input.sweep).map((axis) => axis.name)
   });
 
   const campaignSummary = synthesizeCampaignSummary({

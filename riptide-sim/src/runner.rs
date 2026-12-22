@@ -542,7 +542,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             .then(|| world.metrics_config().filename.as_deref())
             .flatten()
             .map(PathBuf::from);
-        let parameters = world.iteration_parameters().clone();
+        let parameters = world.parameters().clone();
         let sweep_axes_read = (!parameters.is_empty()).then(|| world.sweep_axes_read());
         let metrics = world.iteration_metrics().clone();
         let invariant_fires = world.iteration_invariant_fires().to_vec();
@@ -1316,7 +1316,7 @@ fn flow_metric_lines(flow_trace: &[GuidedSimFlowTraceStep]) -> Vec<String> {
 /// fired.
 fn replay_signal_lines(world: &World) -> Vec<String> {
     let parameters = world
-        .iteration_parameters()
+        .parameters()
         .iter()
         .map(|(name, value)| format!("riptide sim parameter {name}={value}"));
     let metrics = world

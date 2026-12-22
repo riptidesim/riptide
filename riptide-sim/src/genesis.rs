@@ -310,10 +310,10 @@ fn pubkey_of(bytes: &[u8]) -> Pubkey {
 pub fn swept<T: TryFrom<u64>>(world: &World, axis: &str, scale: &str, default: &str) -> Result<T> {
     let value = match world.sweep_value(axis) {
         Some(value) => format!("{value}"),
-        None if world.iteration_parameters().is_empty() => default.to_owned(),
+        None if world.parameters().is_empty() => default.to_owned(),
         None => {
             let swept: Vec<&str> = world
-                .iteration_parameters()
+                .parameters()
                 .keys()
                 .map(String::as_str)
                 .collect();

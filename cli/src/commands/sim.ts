@@ -966,7 +966,7 @@ async function runCargoSimIn(
   // (positive control + lifecycle) so authoring iterations get early feedback
   // without being stopped. Emit-time enforcement happens at `riptide assess`.
   const gateWarnings =
-    run.code === 0 && sweep && outDir ? await failedRunGates(cwd, outDir, sweep.name) : [];
+    run.code === 0 && sweep && outDir ? await failedRunGates(cwd, outDir, sweep) : [];
 
 
   if (!json) {
@@ -1510,8 +1510,9 @@ async function writeRunProvenance(
 async function failedRunGates(
   cwd: string,
   outDir: string,
-  sweepName: string
+  sweep: SweepConfig
 ): Promise<GateResult[]> {
+  const sweepName = sweep.name;
   try {
     const runFile = path.join(outDir, "guided-sim-run.json");
     if (!existsSync(runFile)) return [];
@@ -1522,7 +1523,7 @@ async function failedRunGates(
     const gates = [
       evaluatePositiveControl(runDoc, positiveControl),
       evaluateLifecycle(runDoc, lifecycle),
-      evaluateSweepRead(runDoc),
+      evaluateSweepRead(runDoc, sweepAxes(sweep).map((axis) => axis.name)),
       evaluatePersonasActed(runDoc, await generatedActingPersonas(cwd))
     ];
     return gates.filter((gate): gate is GateResult => gate !== null && gate.status !== "pass");

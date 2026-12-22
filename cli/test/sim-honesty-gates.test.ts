@@ -278,15 +278,18 @@ test("personas gate: passes once a flow stepped them, and is absent when no pers
 test("sweep-read gate: passes when the sim read the swept axis, fails when it never did, says nothing for an older runtime", () => {
   const read = healthyDoc();
   for (const it of read.iterations) it.sweep_axes_read = ["nav_markdown_bps"];
-  assert.equal(evaluateSweepRead(read)?.status, "pass");
+  assert.equal(evaluateSweepRead(read, ["nav_markdown_bps"])?.status, "pass");
+  // A parameter a flow records beside the swept axis is never demanded.
+  for (const it of read.iterations) it.parameters = { ...it.parameters, recorded_by_a_flow: 1 };
+  assert.equal(evaluateSweepRead(read, ["nav_markdown_bps"])?.status, "pass");
 
   const unread = healthyDoc();
   for (const it of unread.iterations) it.sweep_axes_read = ["nav_markdwn_bps"];
-  const gate = evaluateSweepRead(unread);
+  const gate = evaluateSweepRead(unread, ["nav_markdown_bps"]);
   assert.equal(gate?.status, "fail");
   assert.match(gate!.detail, /^the sweep varies `nav_markdown_bps`, but the sim never read it in any run, so every coordinate ran the same sim/);
 
-  assert.equal(evaluateSweepRead(healthyDoc()), null, "a run that recorded no reads cannot be judged");
+  assert.equal(evaluateSweepRead(healthyDoc(), ["nav_markdown_bps"]), null, "a run that recorded no reads cannot be judged");
 });
 
 test("assess blocks a guided-sim surface whose swept axis the sim never read", async () => {

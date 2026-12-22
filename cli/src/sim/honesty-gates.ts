@@ -298,10 +298,14 @@ export function evaluatePersonasActed(runDoc: GuidedSimRunDocument, acting: stri
  * gate fails. Null outside a sweep, or for a run from a runtime that did not
  * record what it read.
  */
-export function evaluateSweepRead(runDoc: GuidedSimRunDocument): GateResult | null {
+export function evaluateSweepRead(runDoc: GuidedSimRunDocument, sweptAxes: string[]): GateResult | null {
   const swept = runDoc.iterations.filter((iteration) => Object.keys(iteration.parameters ?? {}).length > 0);
   if (swept.length === 0 || !swept.some((iteration) => iteration.sweep_axes_read !== undefined)) return null;
-  const axes = [...new Set(swept.flatMap((iteration) => Object.keys(iteration.parameters ?? {})))].sort(compareCodePoints);
+  // The manifest's axes only: a parameter a flow records beside them was never swept.
+  const axes = [...new Set(swept.flatMap((iteration) => Object.keys(iteration.parameters ?? {})))]
+    .filter((axis) => sweptAxes.includes(axis))
+    .sort(compareCodePoints);
+  if (axes.length === 0) return null;
   const unread = axes.filter((axis) => !swept.some((iteration) => iteration.sweep_axes_read?.includes(axis)));
   if (unread.length > 0) {
     const names = unread.map((axis) => `\`${axis}\``).join(", ");
@@ -363,10 +367,12 @@ export function buildExecutionHonestyReport(input: {
   surfaceSha256: string;
   stepChecks?: GuidedSimStepCheck[];
   actingPersonas?: string[] | null;
+  /** The axes the manifest sweeps. */
+  sweptAxes?: string[];
 }): ExecutionHonestyReport {
   const stepGate = evaluateStepChecks(input.stepChecks ?? []);
   const personaGate = evaluatePersonasActed(input.runDoc, input.actingPersonas ?? null);
-  const sweepGate = evaluateSweepRead(input.runDoc);
+  const sweepGate = evaluateSweepRead(input.runDoc, input.sweptAxes ?? []);
   const gates: GateResult[] = [
     evaluatePositiveControl(input.runDoc, input.positiveControl),
     evaluateLifecycle(input.runDoc, input.lifecycle),
