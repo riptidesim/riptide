@@ -25,6 +25,11 @@ test("the token-swap walk-through loads, with [state] read as the state table", 
   assert.equal(adapter.genesis?.fixtures[0]?.kind, "mint");
 });
 
+test("a format-2 adapter that maps no state can leave [state] out", () => {
+  const { state: _state, ...noState } = tokenSwap();
+  assert.deepEqual(validateAdapter(noState, "swap.toml").state_mapping, {});
+});
+
 test("each format's spelling is refused in the other, so neither Engine misreads an adapter", () => {
   const both = { ...tokenSwap(), state_mapping: { "pool.amm": "pool_amm" } };
   assert.throws(() => validateAdapter(both, "swap.toml"), /`state_mapping`: a format-2 adapter spells this table `\[state\]`/);

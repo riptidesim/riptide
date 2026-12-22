@@ -771,7 +771,8 @@ export function normalizeAdapterFormat(raw: unknown, path: string): unknown {
     if (has("state_mapping")) {
       throw new Error(`${path}: \`state_mapping\`: a format-2 adapter spells this table \`[state]\``);
     }
-    if (!has("state")) return raw;
+    // A recipe that maps no state needs no `[state]` table.
+    if (!has("state")) return { ...table, state_mapping: {} };
     const { state, ...rest } = table;
     return { ...rest, state_mapping: state };
   }
