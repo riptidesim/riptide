@@ -737,6 +737,13 @@ interface CargoOutcome {
   code: number;
   /** The child's stdout and stderr, captured only in `--json` mode. */
   log: string;
+  /** The signal that stopped it, when an interrupt did: nothing is reported for it. */
+  interrupted?: NodeJS.Signals;
+}
+
+/** The exit status a process stopped by `signal` has. */
+function signalExit(signal: NodeJS.Signals): number {
+  return 128 + (signal === "SIGINT" ? 2 : 15);
 }
 
 /**
@@ -770,6 +777,7 @@ async function runCargoSim(
     return await runCargoSimIn(command, simPath, options, io, summaryOut);
   } finally {
     interrupted?.();
+    interruptedBy = null;
     if (summaryOut) await rm(summaryOut, { recursive: true, force: true });
   }
 }
@@ -777,11 +785,12 @@ async function runCargoSim(
 /** The cargo processes running now, so an interrupt can stop them first. */
 const runningCargo = new Set<ChildProcess>();
 /**
- * Set once an interrupt began: a cargo it stopped then closes without
- * completing its command, so nothing reports the stop as a build or run
- * failure before the process ends with the signal.
+ * The signal an interrupt in progress began with: a cargo it stopped closes
+ * as `interrupted`, so its command reports nothing and returns the signal's
+ * exit status. Cleared when that command ends, so a host that survives the
+ * signal can run another.
  */
-let interrupting = false;
+let interruptedBy: NodeJS.Signals | null = null;
 
 /**
  * Until the returned function is called, SIGINT or SIGTERM stops any running
@@ -796,7 +805,7 @@ function removeOnSignal(dir: string): () => void {
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     const handler = () => {
       remove();
-      interrupting = true;
+      interruptedBy = signal;
       void stopCargo(signal).then(() => {
         rmSync(dir, { recursive: true, force: true });
         process.kill(process.pid, signal);
@@ -946,6 +955,7 @@ async function runCargoSimIn(
   let run: CargoOutcome;
   try {
     build = await cargo(["build", "--release", "--quiet"]);
+    if (build.interrupted) return signalExit(build.interrupted);
     if (build.code !== 0) {
       if (!json) return build.code;
       return fail(
@@ -964,6 +974,7 @@ async function runCargoSimIn(
       compiledAfterBuild = await compiledSources(cwd);
     }
     run = await cargo(args, "show-and-record");
+    if (run.interrupted) return signalExit(run.interrupted);
   } catch (err) {
     const message = `failed to start cargo: ${errMessage(err)}`;
     if (json) {
@@ -1495,7 +1506,7 @@ function spawnCargo(
     });
     child.once("close", (closeCode) => {
       runningCargo.delete(child);
-      if (!interrupting) resolve({ code: closeCode ?? 1, log });
+      resolve({ code: closeCode ?? 1, log, ...(interruptedBy ? { interrupted: interruptedBy } : {}) });
     });
   });
 }
