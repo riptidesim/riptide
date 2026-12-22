@@ -95,6 +95,8 @@ export function renderExecutor(adapter: Adapter, idl: GenericIdl): string {
 interface ExecutorModel {
   /** One agent each: a persona, or in a recipe an actor (`agentId`) running one. */
   personas: Array<{ name: string; def: PersonaDefinition; agentId?: string }>;
+  /** Built over a [genesis] recipe: its bindings apply, and a missing export is a skip. */
+  recipe: boolean;
   sharedFields: Map<string, string>;
   agentFields: Map<string, string>;
   usesPersonaArgs: boolean;
@@ -118,6 +120,13 @@ function analyzeExecutor(adapter: Adapter, idl: GenericIdl): ExecutorModel | und
   if (mapped.length === 0) return undefined;
 
   const idlProgramId = adapter.program_id ?? idl.address;
+  const recipe = (adapter.genesis?.actors.length ?? 0) > 0;
+  const boundSlots = new Map<string, Set<string>>();
+  for (const binding of adapter.genesis?.bindings ?? []) {
+    const slots = boundSlots.get(binding.instruction) ?? new Set<string>();
+    for (const slot of Object.keys(binding.accounts)) slots.add(slot);
+    boundSlots.set(binding.instruction, slots);
+  }
 
   // Collect the captured executor fields across every instruction.
   const sharedFields = new Map<string, string>(); // rust ident -> adapter account name
@@ -132,13 +141,15 @@ function analyzeExecutor(adapter: Adapter, idl: GenericIdl): ExecutorModel | und
     // The IDL derives PDAs, `has_one` relations and fixed addresses through the
     // generated `resolve`; the executor supplies only the accounts it cannot derive.
     const resolvePlan = planInstructionResolution(entry.idl, idl);
-    const resolution = resolveAccounts(entry, adapter, sharedFields, agentFields, resolvePlan);
+    const bound = boundSlots.get(entry.ixName) ?? new Set<string>();
+    const resolution = resolveAccounts(entry, adapter, sharedFields, agentFields, resolvePlan, { recipe, bound });
     if (resolution.usesPersonaArgs) usesPersonaArgs = true;
     const argResult = resolveArgs(entry, idlProgramId);
     if (argResult.usesPersonaArgs) usesPersonaArgs = true;
 
     const fnName = `exec_${rustIdent(entry.ixName)}`;
-    execFns.push(renderExecFn(fnName, entry, resolution.fields, argResult.fields, resolvePlan !== undefined));
+    const derivedBound = resolvePlan ? [...bound].filter((slot) => !resolvePlan.free.includes(slot)).sort() : [];
+    execFns.push(renderExecFn(fnName, entry, resolution.fields, argResult.fields, resolvePlan !== undefined, derivedBound));
     if (!actionArms.has(entry.mapping.action)) {
       actionArms.set(entry.mapping.action, fnName);
       actionOrder.push(entry.mapping.action);
@@ -150,7 +161,7 @@ function analyzeExecutor(adapter: Adapter, idl: GenericIdl): ExecutorModel | und
   const personas = adapter.genesis?.actors.length
     ? adapter.genesis.actors.map((actor) => ({ name: actor.persona, def: adapter.personas[actor.persona]!, agentId: actor.id }))
     : personaNames.sort().map((name) => ({ name, def: adapter.personas[name]! }));
-  return { personas, sharedFields, agentFields, usesPersonaArgs, execFns, actionArms, actionOrder };
+  return { personas, recipe, sharedFields, agentFields, usesPersonaArgs, execFns, actionArms, actionOrder };
 }
 
 export function renderFlowsStub(): string {
@@ -201,7 +212,8 @@ function resolveAccounts(
   adapter: Adapter,
   sharedFields: Map<string, string>,
   agentFields: Map<string, string>,
-  resolvePlan: ResolvePlan | undefined
+  resolvePlan: ResolvePlan | undefined,
+  options: { recipe: boolean; bound: Set<string> } = { recipe: false, bound: new Set() }
 ): { fields: AccountField[]; usesPersonaArgs: boolean } {
   const fields: AccountField[] = [];
   let signerSeen = false;
@@ -217,13 +229,22 @@ function resolveAccounts(
       adapter,
       signerSeen,
       sharedFields,
-      agentFields
+      agentFields,
+      options.recipe ? entry.ixName : undefined
     );
     if (resolved.consumedSigner) signerSeen = true;
+    // A recipe binding for this actor wins over the export.
+    const pubkey =
+      options.bound.has(account.name) && !resolved.consumedSigner
+        ? `match self.bindings.get(actor, ${rustStr(entry.ixName)}, ${rustStr(account.name)}) {
+                    Some(bound) => bound,
+                    None => ${resolved.pubkey},
+                }`
+        : resolved.pubkey;
     fields.push({
       field,
-      expr: `meta(${resolved.pubkey}, ${rustBool(account.signer === true && resolved.consumedSigner)}, ${rustBool(writable)})`,
-      pubkey: resolved.pubkey,
+      expr: `meta(${pubkey}, ${rustBool(account.signer === true && resolved.consumedSigner)}, ${rustBool(writable)})`,
+      pubkey,
       todo: resolved.todo
     });
   }
@@ -235,7 +256,9 @@ function resolveOneAccount(
   adapter: Adapter,
   signerSeen: boolean,
   sharedFields: Map<string, string>,
-  agentFields: Map<string, string>
+  agentFields: Map<string, string>,
+  /** Set in a recipe crate: an account the recipe gave this actor no way to is a skip naming it. */
+  recipeInstruction?: string
 ): { pubkey: string; consumedSigner: boolean; todo?: string } {
   // (1) a signer seat the actor fills -> the on-chain actor (the persona's signer).
   if (actorFillsSignerSeat(account, { firstSignerSeen: signerSeen, declaredByAdapter: account.name in adapter.accounts })) {
@@ -254,16 +277,22 @@ function resolveOneAccount(
       };
     }
     // (3) per-agent account -> the actor's keyed entry.
+    const unassigned =
+      recipeInstruction !== undefined
+        ? `riptide_sim::AccountUnassigned::error(${rustStr(recipeInstruction)}, ${rustStr(account.name)})`
+        : undefined;
     if (definition.kind === "agent") {
       agentFields.set(ident, account.name);
       return {
-        pubkey: `*self.${ident}.get(actor).ok_or_else(|| anyhow!("GeneratedExecutor: agent account \`${account.name}\` missing for actor {actor}"))?`,
+        pubkey: unassigned
+          ? `*self.${ident}.get(actor).ok_or_else(|| ${unassigned})?`
+          : `*self.${ident}.get(actor).ok_or_else(|| anyhow!("GeneratedExecutor: agent account \`${account.name}\` missing for actor {actor}"))?`,
         consumedSigner: false
       };
     }
     // (4) shared account -> captured from sim.accounts.
     sharedFields.set(ident, account.name);
-    return { pubkey: `self.${ident}`, consumedSigner: false };
+    return { pubkey: unassigned ? `self.${ident}.ok_or_else(|| ${unassigned})?` : `self.${ident}`, consumedSigner: false };
   }
 
   // (5) account with a fixed IDL address (program ids / sysvars).
@@ -371,7 +400,8 @@ function renderExecFn(
   entry: MappedInstruction,
   accountFields: AccountField[],
   argFields: ArgField[],
-  resolved: boolean
+  resolved: boolean,
+  derivedBound: string[] = []
 ): string {
   const pascal = pascalCase(entry.idl.name);
   const builderFn = rustIdent(entry.idl.name);
@@ -399,13 +429,21 @@ ${accountsLines}
         `        riptide_sim::require_account(world, &builder.resolved_accounts()?.${rustIdent(slot)}.pubkey, ${rustStr(entry.idl.name)}, ${rustStr(slot)})?;`
     )
     .join("\n");
-  const build = required.length
+  // A bound account the IDL also derives must be the one it derives.
+  const boundChecks = derivedBound
+    .map(
+      (slot) =>
+        `        self.bindings.check_derived(actor, ${rustStr(entry.ixName)}, ${rustStr(slot)}, &builder.resolved_accounts()?.${rustIdent(slot)}.pubkey)?;`
+    )
+    .join("\n");
+  const checks = [requireLines, boundChecks].filter((block) => block.length > 0).join("\n");
+  const build = checks.length
     ? `        let builder = crate::types::${builderFn}(self.program_id)
             .args(crate::types::${pascal}InstructionData {
 ${argsLines || "                // (this instruction declares no args)"}
             })
             ${accountsCall};
-${requireLines}
+${checks}
         let instruction = builder.instruction();`
     : `        let instruction = crate::types::${builderFn}(self.program_id)
             .args(crate::types::${pascal}InstructionData {
@@ -433,7 +471,8 @@ ${build}
 
 function assembleExecutor(input: ExecutorModel): string {
   const structSharedFields = [...input.sharedFields.keys()]
-    .map((ident) => `    ${ident}: Pubkey,`)
+    .map((ident) => `    ${ident}: ${input.recipe ? "Option<Pubkey>" : "Pubkey"},`)
+    .concat(input.recipe ? ["    bindings: riptide_sim::genesis::Bindings,"] : [])
     .join("\n");
   const structAgentFields = [...input.agentFields.keys()]
     .map((ident) => `    ${ident}: BTreeMap<Pubkey, Pubkey>,`)
@@ -443,7 +482,13 @@ function assembleExecutor(input: ExecutorModel): string {
     .map(
       (ident) => `        let mut ${ident}: BTreeMap<Pubkey, Pubkey> = BTreeMap::new();
         for (idx, actor) in sim.actors.iter().enumerate() {
-            ${ident}.insert(*actor, sim.accounts.${ident}.agent(idx));
+            ${
+              input.recipe
+                ? `if let Some(account) = sim.accounts.${ident}.try_agent(idx) {
+                ${ident}.insert(*actor, account);
+            }`
+                : `${ident}.insert(*actor, sim.accounts.${ident}.agent(idx));`
+            }
         }`
     )
     .join("\n");
@@ -452,9 +497,12 @@ function assembleExecutor(input: ExecutorModel): string {
     "            program_id: sim.world.program_id(),",
     "            action_space: action_space(),",
     input.usesPersonaArgs ? "            persona_args," : null,
-    ...[...input.sharedFields.entries()].map(
-      ([ident, name]) => `            ${ident}: sim.accounts.${ident}.get(${rustStr(name)}),`
+    ...[...input.sharedFields.entries()].map(([ident, name]) =>
+      input.recipe
+        ? `            ${ident}: sim.accounts.${ident}.try_get(${rustStr(name)}),`
+        : `            ${ident}: sim.accounts.${ident}.get(${rustStr(name)}),`
     ),
+    input.recipe ? "            bindings: sim.bindings.clone()," : null,
     ...[...input.agentFields.keys()].map((ident) => `            ${ident},`)
   ]
     .filter((line): line is string => line !== null)

@@ -8,6 +8,7 @@ import path from "node:path";
 import { validateAdapter } from "../src/schemas/adapter.js";
 import { GenericIdlSchema } from "../src/sim/idl.js";
 import { compileRecipe } from "../src/sim/render-genesis.js";
+import { renderExecutor } from "../src/sim/render-flows.js";
 import { parseToml } from "../src/toml.js";
 
 const FIXTURES = path.resolve(process.cwd(), "..", "fixtures");
@@ -32,18 +33,52 @@ test("an account the semantic checks read and no export supplies is named", () =
     raw.genesis.exports = raw.genesis.exports!.filter((entry) => entry.role !== "pool_account_a");
   });
   assert.deepEqual(compiled.problems, [
-    "genesis.exports: the sim reads [accounts].pool_account_a (an action or a semantic check), so export it from the step or fixture that creates it"
+    "genesis.exports: a semantic check reads [accounts].pool_account_a, so export it from the step or fixture that creates it"
   ]);
 });
 
-test("a free account the recipe leaves unbound and bindings it cannot build yet are named", () => {
+test("a free account the recipe leaves unbound is named", () => {
   const compiled = recipe((raw) => {
     const pool = raw.genesis.steps![1]!;
     pool.accounts = { amm: "@amm.amm", mint_a: "@usdc" };
-    raw.genesis.bindings = [{ actor: "eve", instruction: "swap_exact_tokens_for_tokens", accounts: { pool: "@pool.pool" } }];
   });
   assert.deepEqual(compiled.problems, [
-    "genesis.bindings: per-actor bindings are checked but not built into a sim yet; export the accounts instead",
     "genesis.steps[1] (`pool`).accounts: `mint_b` of `create_pool` cannot be derived from the IDL; bind it under accounts"
+  ]);
+});
+
+const ESCROW_IDL = GenericIdlSchema.parse(JSON.parse(readFileSync(path.join(FIXTURES, "idls", "escrow.json"), "utf8")));
+const ESCROW = path.join(FIXTURES, "recipes", "escrow", "adapter.toml");
+
+function escrow(change?: (raw: { genesis: Record<string, Array<Record<string, unknown>>> }) => void) {
+  const raw = parseToml(readFileSync(ESCROW, "utf8"), ESCROW) as { genesis: Record<string, Array<Record<string, unknown>>> };
+  change?.(raw);
+  const adapter = validateAdapter(raw, ESCROW);
+  return { adapter, compiled: compileRecipe(adapter, ESCROW_IDL) };
+}
+
+test("each taker's take_offer is sent against the offer the recipe binds for them", () => {
+  const { adapter, compiled } = escrow();
+  assert.deepEqual(compiled.problems, []);
+  // Genesis records Ben's binding to Ana's offer, and the executor reads it ahead of any export.
+  assert.match(compiled.genesisRs!, /sim\.bindings\.bind\(actor_ben, "ben", "take_offer", "offer", step_offer_ana_offer\);/);
+  assert.match(compiled.genesisRs!, /sim\.bindings\.bind\(actor_ben, "ben", "take_offer", "maker", actor_ana\);/);
+  // make_offer leaves token_program free; the recipe fills in the token program, as actions do.
+  assert.match(compiled.genesisRs!, /token_program: Pubkey::from_str\("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"\)/);
+  const executor = renderExecutor(adapter, ESCROW_IDL);
+  assert.match(executor, /offer: match self\.bindings\.get\(actor, "take_offer", "offer"\) \{\s+Some\(bound\) => bound,\s+None => self\.offer\.ok_or_else\(\|\| riptide_sim::AccountUnassigned::error\("take_offer", "offer"\)\)\?,/);
+  // `maker` and `vault` are derived from the offer, so the bound ones are checked against it.
+  assert.match(executor, /self\.bindings\.check_derived\(actor, "take_offer", "maker", &builder\.resolved_accounts\(\)\?\.maker\.pubkey\)\?;/);
+  assert.match(executor, /self\.bindings\.check_derived\(actor, "take_offer", "vault", &builder\.resolved_accounts\(\)\?\.vault\.pubkey\)\?;/);
+  // Nothing exports `offer`: an actor without a binding skips, naming it, instead of a panic.
+  assert.match(executor, /offer: sim\.accounts\.offer\.try_get\("offer"\),/);
+});
+
+test("an action account that no export or binding gives to any actor is refused", () => {
+  const { compiled } = escrow((raw) => {
+    raw.genesis.bindings = [];
+  });
+  assert.deepEqual(compiled.problems, [
+    "genesis.exports: an action reads [accounts].offer, but no export or binding gives it to any actor; export it, or bind it per actor under [[genesis.bindings]]"
   ]);
 });

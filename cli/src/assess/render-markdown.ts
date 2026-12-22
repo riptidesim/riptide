@@ -178,7 +178,9 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
       const why = skip.reasons
         ? skip.reasons
             .map((reason) =>
-              reason.missing === reason.needed_for
+              reason.unassigned
+                ? `\`${reason.missing}\` never given to the actor: no export or binding (\`${reason.persona}\`, ${reason.count})`
+                : reason.missing === reason.needed_for
                 ? `\`${reason.missing}\` absent, which the adapter requires (\`${reason.persona}\`, ${reason.count})`
                 : `\`${reason.missing}\` gone, needed for \`${reason.needed_for}\` (\`${reason.persona}\`, ${reason.count})`
             )

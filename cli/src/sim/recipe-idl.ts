@@ -130,8 +130,11 @@ export function recipeIdlProblems(
     const instruction = findIdlInstruction(idl, binding.instruction);
     if (!instruction) return;
     for (const [name, address] of Object.entries(binding.accounts)) {
-      if (!instruction.accounts.some((account) => account.name === name)) {
+      const account = instruction.accounts.find((candidate) => candidate.name === name);
+      if (!account) {
         problems.push(`${where}.accounts.${name}: \`${instruction.name}\` has no account \`${name}\` (it has ${accountNames(instruction)})`);
+      } else if (account.signer) {
+        problems.push(`${where}.accounts.${name}: \`${name}\` is a signer seat of \`${instruction.name}\`, which the acting actor fills; a binding cannot sign for it`);
       }
       checkSlotReference(address, `${where}.accounts.${name}`);
     }

@@ -206,10 +206,24 @@ from = "@pool.pool"
   (`exists`, `closed`, `owner = "program" | "token" | "system"`, `mint`,
   `authority`, `amount`, `amount_gt`). Write one for every account a later
   step or flow relies on.
-- **Exports.** `generate` refuses a recipe that does not export a role an
-  action or semantic check reads, naming the role.
-- **Not yet supported:** per-actor `[[genesis.bindings]]` and snapshot
-  accounts; `generate` refuses them. Use `flows::after_genesis` for anything
+- **Exports.** Export every role a semantic check reads; `generate` refuses a
+  recipe that does not, naming the role. An action's accounts come from an
+  export or a binding: an actor given neither skips that action, and the
+  Assessment names the account it was never given.
+- **Bindings.** `[[genesis.bindings]]` fixes the accounts one actor's actions
+  of one instruction use, ahead of the exports: Ben always takes Ana's offer.
+  A bound account the IDL derives from the others is checked against the
+  derivation on every action. Once a bound account is closed (Ben took the
+  offer), his next `take_offer` is a skip naming it, not a send. Choosing
+  among live accounts at action time is not supported.
+
+  ```toml
+  [[genesis.bindings]]
+  actor = "ben"
+  instruction = "take_offer"
+  accounts = { maker = "ana", offer = "@offer[ana].offer", vault = "@offer[ana].vault" }
+  ```
+- **Not yet supported:** snapshot accounts; `generate` refuses them. Use `flows::after_genesis` for anything
   else tick 0 needs: it runs once after the recipe. A recipe crate has no
   `flows::init`; `generate` refuses a preserved one and says what to move.
 

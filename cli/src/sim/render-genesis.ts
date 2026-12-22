@@ -12,6 +12,7 @@ import {
 } from "../schemas/genesis.js";
 import type { GenericIdl, GenericInstruction } from "./idl.js";
 import { argRustType, executorAccountRoles, findIdlInstruction } from "./render-flows.js";
+import { wellKnownPubkey } from "./well-known.js";
 import { pascalCase, rustIdent } from "./render-types.js";
 import { renderSemantics } from "./render-invariants.js";
 import { planInstructionResolution } from "./resolve-plan.js";
@@ -37,9 +38,6 @@ function compileProblems(adapter: Adapter, genesis: Genesis, idl: GenericIdl): s
   if (genesis.actors.length === 0) {
     problems.push("genesis.actors: a recipe declares its population; add a [[genesis.actors]] entry per actor");
   }
-  if (genesis.bindings.length > 0) {
-    problems.push("genesis.bindings: per-actor bindings are checked but not built into a sim yet; export the accounts instead");
-  }
   genesis.steps.forEach((step, index) => {
     const where = `genesis.steps[${index}] (\`${step.id}\`)`;
     const instruction = findIdlInstruction(idl, step.instruction);
@@ -50,7 +48,8 @@ function compileProblems(adapter: Adapter, genesis: Genesis, idl: GenericIdl): s
       return;
     }
     for (const free of plan.free) {
-      if (!(free in step.signers) && !(free in step.accounts)) {
+      // A free program slot (`token_program`) takes the well-known program, as actions do.
+      if (!(free in step.signers) && !(free in step.accounts) && !wellKnownPubkey(free)) {
         problems.push(`${where}.accounts: \`${free}\` of \`${instruction.name}\` cannot be derived from the IDL; bind it under accounts`);
       }
     }
@@ -60,30 +59,42 @@ function compileProblems(adapter: Adapter, genesis: Genesis, idl: GenericIdl): s
     if (snapshots.length > 0) problems.push(`${where}: snapshot accounts are not built into a sim yet`);
   });
 
-  // The executor and the semantic checks read these from sim.accounts; until a
-  // missing export is a skip, the recipe must supply each one.
-  const roles = simAccountRoles(adapter, idl);
+  // A semantic check reads its roles for every run, so the recipe exports each
+  // one. An action reads its accounts per actor: an actor with no export or
+  // binding for one skips that action, naming it, but an account no actor is
+  // ever given is a recipe mistake.
+  const executor = executorAccountRoles(adapter, idl);
+  const semantic = semanticAccountRoles(adapter, idl);
+  const bound = new Set(genesis.bindings.flatMap((binding) => Object.keys(binding.accounts)));
   const exported = new Map(genesis.exports.map((entry) => [entry.role, entry]));
-  for (const role of roles.shared) {
+  for (const role of new Set([...executor.shared, ...semantic.shared])) {
     const entry = exported.get(role);
-    if (!entry) problems.push(`genesis.exports: the sim reads [accounts].${role} (an action or a semantic check), so export it from the step or fixture that creates it`);
-    else if (entry.per_actor) problems.push(`genesis.exports: [accounts].${role} is shared, so export it without per_actor`);
-  }
-  for (const role of roles.agent) {
-    const entry = exported.get(role);
-    if (!entry) {
-      problems.push(`genesis.exports: the sim reads [accounts].${role} for every actor, so export it with per_actor = true`);
-      continue;
+    if (entry?.per_actor) problems.push(`genesis.exports: [accounts].${role} is shared, so export it without per_actor`);
+    else if (!entry && semantic.shared.includes(role)) {
+      problems.push(`genesis.exports: a semantic check reads [accounts].${role}, so export it from the step or fixture that creates it`);
+    } else if (!entry && !bound.has(role)) {
+      problems.push(`genesis.exports: an action reads [accounts].${role}, but no export or binding gives it to any actor; export it, or bind it per actor under [[genesis.bindings]]`);
     }
-    if (!entry.per_actor) {
+  }
+  for (const role of new Set([...executor.agent, ...semantic.agent])) {
+    const entry = exported.get(role);
+    if (entry && !entry.per_actor) {
       problems.push(`genesis.exports: [accounts].${role} is per agent, so export it with per_actor = true`);
       continue;
     }
-    const covered = repeatedOver(genesis, parseGenesisReference(entry.from)?.name ?? "");
+    if (!semantic.agent.includes(role)) {
+      if (!entry && !bound.has(role)) {
+        problems.push(`genesis.exports: an action reads [accounts].${role} for each actor, but no export or binding gives it to any; export it with per_actor = true`);
+      }
+      continue;
+    }
+    const covered = entry ? repeatedOver(genesis, parseGenesisReference(entry.from)?.name ?? "") : [];
     const missing = genesis.actors.map((actor) => actor.id).filter((id) => !covered?.includes(id));
     if (missing.length > 0) {
       problems.push(
-        `genesis.exports: the sim reads [accounts].${role} for every actor, but \`${entry.from}\` has none for ${missing.join(", ")}`
+        entry
+          ? `genesis.exports: a semantic check reads [accounts].${role} for every actor, but \`${entry.from}\` has none for ${missing.join(", ")}`
+          : `genesis.exports: a semantic check reads [accounts].${role} for every actor, so export it with per_actor = true`
       );
     }
   }
@@ -91,14 +102,12 @@ function compileProblems(adapter: Adapter, genesis: Genesis, idl: GenericIdl): s
 }
 
 /**
- * Every `[accounts]` role the generated sim reads from `sim.accounts`: the
- * executor's, and those the semantic checks read, taken from the code
- * `renderSemantics` emits so the two cannot drift apart.
+ * The `[accounts]` roles the semantic checks read from `sim.accounts`, taken
+ * from the code `renderSemantics` emits so the two cannot drift apart.
  */
-function simAccountRoles(adapter: Adapter, idl: GenericIdl): { shared: string[]; agent: string[] } {
-  const executor = executorAccountRoles(adapter, idl);
-  const shared = new Set(executor.shared);
-  const agent = new Set(executor.agent);
+function semanticAccountRoles(adapter: Adapter, idl: GenericIdl): { shared: string[]; agent: string[] } {
+  const shared = new Set<string>();
+  const agent = new Set<string>();
   const byIdent = new Map(Object.keys(adapter.accounts).map((name) => [rustIdent(name), name]));
   const semantics = renderSemantics(adapter, idl);
   for (const match of semantics.matchAll(/sim\.accounts\.\w+\.get\("([^"]+)"\)/g)) shared.add(match[1]!);
@@ -190,6 +199,15 @@ function emit(genesis: Genesis, idl: GenericIdl): string {
       if (covered.includes(id)) out(`sim.accounts.${field}.insert_agent(${index}, ${reference(entry.from, id)});`);
     });
   }
+  if (genesis.bindings.length > 0) {
+    out();
+    out("// Bindings: one actor's accounts for one instruction, ahead of the exports.");
+  }
+  for (const binding of genesis.bindings) {
+    for (const [slot, value] of Object.entries(binding.accounts)) {
+      out(`sim.bindings.bind(${identity(binding.actor, undefined)}, ${str(binding.actor)}, ${str(binding.instruction)}, ${str(slot)}, ${address(value, undefined)});`);
+    }
+  }
   out("Ok(())");
 
   const body = lines.join("\n");
@@ -243,6 +261,12 @@ function emitStep(
   const bound = new Map<string, string>();
   for (const [slot, value] of Object.entries(step.signers)) bound.set(slot, identity(value, actor));
   for (const [slot, value] of Object.entries(step.accounts)) bound.set(slot, address(value, actor));
+  for (const account of instruction.accounts) {
+    const known = wellKnownPubkey(account.name);
+    if (free.has(account.name) && !bound.has(account.name) && known) {
+      bound.set(account.name, `Pubkey::from_str(${str(known)}).expect("well-known program id is valid")`);
+    }
+  }
   const freeFields = instruction.accounts
     .filter((account) => free.has(account.name) && bound.has(account.name))
     .map((account) => `${rustIdent(account.name)}: ${bound.get(account.name)}`)
@@ -315,6 +339,7 @@ function referencedOutputs(genesis: Genesis): Map<string, Set<string>> {
   };
   visit(genesis.steps);
   visit(genesis.exports);
+  visit(genesis.bindings);
   return used;
 }
 

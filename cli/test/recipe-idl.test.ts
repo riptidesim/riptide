@@ -63,3 +63,13 @@ test("unknown names, missing args and values the IDL type cannot hold are named"
     "genesis.exports[0].from: `create_amm` has no account `pool` (it has amm, admin, payer, system_program)"
   ]);
 });
+
+test("a binding cannot sign for the acting actor", () => {
+  const raw = tokenSwap();
+  (raw.genesis as { bindings: unknown[] }).bindings = [
+    { actor: "eve", instruction: "swap_exact_tokens_for_tokens", accounts: { trader: "ana" } }
+  ];
+  assert.deepEqual(problems(raw), [
+    "genesis.bindings[0].accounts.trader: `trader` is a signer seat of `swap_exact_tokens_for_tokens`, which the acting actor fills; a binding cannot sign for it"
+  ]);
+});

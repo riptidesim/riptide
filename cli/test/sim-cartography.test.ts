@@ -818,7 +818,8 @@ test("sim cartography: skipped actions say who skipped them, which account was g
     iteration.skipped = { take_offer: 3 };
     iteration.skip_reasons = [
       { instruction: "take_offer", persona: "taker", missing: "offer", needed_for: "maker", count: 2 },
-      { instruction: "take_offer", persona: "whale", missing: "offer", needed_for: "maker", count: 1 }
+      { instruction: "take_offer", persona: "whale", missing: "offer", needed_for: "maker", count: 1 },
+      { instruction: "take_offer", persona: "whale", missing: "offer", needed_for: "offer", unassigned: true, count: 1 }
     ];
   }
   const artifacts = buildCartographyArtifacts({
@@ -834,7 +835,8 @@ test("sim cartography: skipped actions say who skipped them, which account was g
       count: 6,
       reasons: [
         { persona: "taker", missing: "offer", needed_for: "maker", count: 4 },
-        { persona: "whale", missing: "offer", needed_for: "maker", count: 2 }
+        { persona: "whale", missing: "offer", needed_for: "maker", count: 2 },
+        { persona: "whale", missing: "offer", needed_for: "offer", unassigned: true, count: 2 }
       ]
     }
   ]);
@@ -847,7 +849,7 @@ test("sim cartography: skipped actions say who skipped them, which account was g
     const markdown = await readFile(path.join(root, "assessment.md"), "utf8");
     assert.match(
       markdown,
-      /\| `take_offer` \| 6 \| `offer` gone, needed for `maker` \(`taker`, 4\); `offer` gone, needed for `maker` \(`whale`, 2\) \| 0 \| — \|/
+      /\| `take_offer` \| 6 \| `offer` gone, needed for `maker` \(`taker`, 4\); `offer` gone, needed for `maker` \(`whale`, 2\); `offer` never given to the actor: no export or binding \(`whale`, 2\) \| 0 \| — \|/
     );
   } finally {
     await rm(root, { recursive: true, force: true });

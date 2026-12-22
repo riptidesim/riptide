@@ -122,6 +122,10 @@ pub struct SkipReason {
     pub persona: String,
     pub missing: String,
     pub needed_for: String,
+    /// The recipe never gave this actor `missing` (no export, no binding),
+    /// rather than the account having been closed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unassigned: bool,
 }
 
 /// A [`SkipReason`] and how many times this iteration it happened.

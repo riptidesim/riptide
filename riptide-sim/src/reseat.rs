@@ -61,6 +61,36 @@ impl std::fmt::Display for AccountGone {
 
 impl std::error::Error for AccountGone {}
 
+/// An account an action needs that the recipe gave this actor neither by an
+/// export nor by a binding: the action is skipped, naming the slot.
+#[derive(Debug, Clone)]
+pub struct AccountUnassigned {
+    pub instruction: String,
+    pub slot: String,
+}
+
+impl AccountUnassigned {
+    pub fn error(instruction: &str, slot: &str) -> anyhow::Error {
+        Self {
+            instruction: instruction.to_owned(),
+            slot: slot.to_owned(),
+        }
+        .into()
+    }
+}
+
+impl std::fmt::Display for AccountUnassigned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: no export or binding gives this actor `{}`",
+            self.instruction, self.slot
+        )
+    }
+}
+
+impl std::error::Error for AccountUnassigned {}
+
 /// An account the adapter says an action requires (`requires = [..]`): absent,
 /// the action is a skip naming it, as when an account it reads is gone.
 pub fn require_account(
@@ -400,19 +430,30 @@ pub fn step_personas(
                 // counted as refused, not as an action taken.
                 Ok(outcome) if outcome.ok => agent.total_actions += 1,
                 Ok(_) => world.count_metric(PERSONA_ACTIONS_REFUSED),
-                Err(err) => match err.downcast_ref::<AccountGone>() {
-                    Some(gone) => {
-                        world.count_metric(PERSONA_ACTIONS_SKIPPED);
-                        world.record_skip(&gone.instruction);
-                        world.record_skip_reason(crate::world::SkipReason {
+                Err(err) => {
+                    let reason = if let Some(gone) = err.downcast_ref::<AccountGone>() {
+                        crate::world::SkipReason {
                             instruction: gone.instruction.clone(),
                             persona: agent.policy.persona_id.clone(),
                             missing: gone.source.clone(),
                             needed_for: gone.slot.clone(),
-                        });
-                    }
-                    None => return Err(err),
-                },
+                            unassigned: false,
+                        }
+                    } else if let Some(unassigned) = err.downcast_ref::<AccountUnassigned>() {
+                        crate::world::SkipReason {
+                            instruction: unassigned.instruction.clone(),
+                            persona: agent.policy.persona_id.clone(),
+                            missing: unassigned.slot.clone(),
+                            needed_for: unassigned.slot.clone(),
+                            unassigned: true,
+                        }
+                    } else {
+                        return Err(err);
+                    };
+                    world.count_metric(PERSONA_ACTIONS_SKIPPED);
+                    world.record_skip(&reason.instruction);
+                    world.record_skip_reason(reason);
+                }
             }
         }
         decisions[idx] = Some(decision);
@@ -716,6 +757,55 @@ mod tests {
                 bail!("resolve take_offer: account is too short")
             }
         }
+    }
+
+    struct UnassignedExecutor {
+        space: Vec<RuntimeAction>,
+    }
+
+    impl ActionExecutor for UnassignedExecutor {
+        fn action_space(&self) -> &[RuntimeAction] {
+            &self.space
+        }
+
+        fn execute(
+            &mut self,
+            _world: &mut World,
+            _actor: &Pubkey,
+            _action: &RuntimeAction,
+            _amount: f64,
+        ) -> Result<TxOutcome> {
+            Err(AccountUnassigned::error("take_offer", "offer"))
+        }
+    }
+
+    #[test]
+    fn an_action_whose_account_the_recipe_never_gave_the_actor_is_a_skip_naming_it() {
+        let mut world = World::new(Pubkey::new_unique());
+        let mut agents = vec![Agent::new("a", policy("take_offer"), 1_000.0)];
+        step_personas(
+            &mut world,
+            &mut AgentRuntime::new(7),
+            &mut agents,
+            &[Pubkey::new_unique()],
+            |_world, _agent| ObservationBuilder::new(1).build(),
+            &mut UnassignedExecutor {
+                space: vec![RuntimeAction::Custom("take_offer".into())],
+            },
+        )
+        .unwrap();
+        assert_eq!(agents[0].total_actions, 0);
+        assert_eq!(
+            serde_json::to_value(world.iteration_skip_reasons()).unwrap(),
+            serde_json::json!([{
+                "instruction": "take_offer",
+                "persona": policy("take_offer").persona_id,
+                "missing": "offer",
+                "needed_for": "offer",
+                "unassigned": true,
+                "count": 1
+            }])
+        );
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! values named by the recipe and derived from the iteration seed, and the
 //! `expect` checks each step makes on the accounts it built.
 
+use std::collections::BTreeMap;
+
 use anyhow::{bail, Result};
 use sha2::{Digest, Sha256};
 use solana_sdk::{pubkey::Pubkey, signature::Keypair};
@@ -32,6 +34,60 @@ pub fn named_pubkey(seed: &[u8; 32], label: &str) -> Pubkey {
 }
 
 /// The u64 a recipe generates as `{ gen = "u64", name = label }`.
+/// The accounts a recipe's `[[genesis.bindings]]` fix for one actor's actions of
+/// one instruction. The generated genesis fills it; the executor reads it ahead
+/// of the adapter's exports.
+#[derive(Clone, Debug, Default)]
+pub struct Bindings {
+    accounts: BTreeMap<(Pubkey, String, String), Pubkey>,
+    actors: BTreeMap<Pubkey, String>,
+}
+
+impl Bindings {
+    /// Binds `slot` of `instruction` for the actor the recipe calls `actor_id`.
+    pub fn bind(
+        &mut self,
+        actor: Pubkey,
+        actor_id: &str,
+        instruction: &str,
+        slot: &str,
+        account: Pubkey,
+    ) {
+        self.actors.insert(actor, actor_id.to_owned());
+        self.accounts
+            .insert((actor, instruction.to_owned(), slot.to_owned()), account);
+    }
+
+    pub fn get(&self, actor: &Pubkey, instruction: &str, slot: &str) -> Option<Pubkey> {
+        self.accounts
+            .get(&(*actor, instruction.to_owned(), slot.to_owned()))
+            .copied()
+    }
+
+    /// A binding of a slot the IDL derives must name the account derived from
+    /// the others; one that does not is a recipe that contradicts the program.
+    pub fn check_derived(
+        &self,
+        actor: &Pubkey,
+        instruction: &str,
+        slot: &str,
+        derived: &Pubkey,
+    ) -> Result<()> {
+        match self.get(actor, instruction, slot) {
+            Some(bound) if bound != *derived => {
+                let who = self
+                    .actors
+                    .get(actor)
+                    .map_or_else(|| actor.to_string(), Clone::clone);
+                bail!(
+                    "the recipe binds {instruction}.{slot} for `{who}` to {bound}, but the IDL derives {derived} from the other accounts: fix that [[genesis.bindings]] entry"
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 pub fn named_u64(seed: &[u8; 32], label: &str) -> u64 {
     let bytes = named_bytes(seed, "u64", label);
     u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"))
@@ -233,6 +289,44 @@ fn pubkey_of(bytes: &[u8]) -> Pubkey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_binding_is_per_actor_and_instruction_and_checked_against_a_derivation() {
+        let (ben, dan) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let (offer, other) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut bindings = Bindings::default();
+        bindings.bind(ben, "ben", "take_offer", "offer", offer);
+        assert_eq!(bindings.get(&ben, "take_offer", "offer"), Some(offer));
+        assert_eq!(
+            bindings.get(&dan, "take_offer", "offer"),
+            None,
+            "another actor"
+        );
+        assert_eq!(
+            bindings.get(&ben, "refund_offer", "offer"),
+            None,
+            "another instruction"
+        );
+        assert!(bindings
+            .check_derived(&ben, "take_offer", "offer", &offer)
+            .is_ok());
+        assert!(
+            bindings
+                .check_derived(&dan, "take_offer", "offer", &other)
+                .is_ok(),
+            "nothing bound"
+        );
+        let error = bindings
+            .check_derived(&ben, "take_offer", "offer", &other)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!(
+                "binds take_offer.offer for `ben` to {offer}, but the IDL derives {other}"
+            )),
+            "{error}"
+        );
+    }
     use solana_sdk::signature::Signer;
 
     #[test]

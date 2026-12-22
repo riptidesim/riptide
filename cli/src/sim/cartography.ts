@@ -231,7 +231,7 @@ interface GuidedSimIteration {
   /** Persona actions skipped before sending, by instruction: an account they read was gone. */
   skipped?: Record<string, number>;
   /** Why each was skipped. Absent in runs from before the runtime recorded it. */
-  skip_reasons?: Array<{ instruction: string; persona: string; missing: string; needed_for: string; count: number }>;
+  skip_reasons?: Array<{ instruction: string; persona: string; missing: string; needed_for: string; unassigned?: boolean; count: number }>;
   tx_outcomes?: GuidedSimTxOutcome[];
 }
 
@@ -606,8 +606,14 @@ export function skippedActions(runDoc: GuidedSimRunDocument): GuidedSimSkip[] {
     }
     for (const entry of iteration.skip_reasons ?? []) {
       const byKey = reasons.get(entry.instruction) ?? new Map<string, GuidedSimSkipReason>();
-      const key = JSON.stringify([entry.persona, entry.missing, entry.needed_for]);
-      const reason = byKey.get(key) ?? { persona: entry.persona, missing: entry.missing, needed_for: entry.needed_for, count: 0 };
+      const key = JSON.stringify([entry.persona, entry.missing, entry.needed_for, entry.unassigned === true]);
+      const reason: GuidedSimSkipReason = byKey.get(key) ?? {
+        persona: entry.persona,
+        missing: entry.missing,
+        needed_for: entry.needed_for,
+        ...(entry.unassigned === true ? { unassigned: true as const } : {}),
+        count: 0
+      };
       reason.count += entry.count;
       byKey.set(key, reason);
       reasons.set(entry.instruction, byKey);

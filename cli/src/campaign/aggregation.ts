@@ -18,6 +18,8 @@ export interface GuidedSimSkipReason {
   missing: string;
   /** The slot that could not be derived without it. */
   needed_for: string;
+  /** The recipe gave the actor no export or binding for `missing`, rather than it being closed. */
+  unassigned?: true;
   count: number;
 }
 
