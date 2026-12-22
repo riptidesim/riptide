@@ -386,6 +386,34 @@ test("sweep-read gate: on a grid, a site counts for an axis only between cells t
   assert.match(constant!.detail, /its amount came out 5 at every coordinate/);
 });
 
+test("sweep-read gate: evidence that cannot show what an axis did fails with what is missing", () => {
+  const judge = (axes: string[], cells: Array<[Record<string, number>, number | undefined]>) => {
+    const base = healthyDoc().iterations[0]!;
+    const iterations = cells.map(([parameters, value], index) => ({
+      ...base,
+      iteration: index,
+      parameters,
+      sweep_axes_read: axes.filter((axis) => axis !== "x"),
+      recipe_sweep_values: (value === undefined ? {} : { x: { amount: value } }) as Record<string, Record<string, number>>
+    }));
+    return evaluateSweepRead({ ...healthyDoc(), iterations }, axes);
+  };
+  // Only the diagonal of an x-by-y grid ran: no pair differs in x alone.
+  const diagonal = judge(["x", "y"], [[{ x: 0, y: 0 }, 0], [{ x: 1, y: 1 }, 1]]);
+  assert.equal(diagonal?.status, "fail");
+  assert.match(diagonal!.detail, /no two coordinates that differ only in `x` reached the same recipe value/);
+  // Seeds at each coordinate disagree, so nothing follows from the values.
+  const seeds = judge(["x"], [[{ x: 0 }, 0], [{ x: 0 }, 1], [{ x: 1 }, 0], [{ x: 1 }, 1]]);
+  assert.equal(seeds?.status, "fail");
+  assert.match(seeds!.detail, /came out different for seeds at the same coordinate/);
+  // An iteration that lacks x is not a coordinate on x.
+  assert.equal(judge(["x", "y"], [[{ x: 0, y: 0 }, 0], [{ y: 0 }, 1]])?.status, "fail");
+  // A declared axis no iteration recorded is not silently skipped.
+  const unrecorded = judge(["x", "y"], [[{ y: 0 }, 0], [{ y: 1 }, 1]]);
+  assert.equal(unrecorded?.status, "fail");
+  assert.match(unrecorded!.detail, /no iteration recorded a coordinate on it/);
+});
+
 test("sweep-read gate: an earlier runtime's list of recipe values is no evidence", () => {
   // At the first coordinate setup stopped before a second constant value: [7], elsewhere [0, 7].
   const doc = healthyDoc();

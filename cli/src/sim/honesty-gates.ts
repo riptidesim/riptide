@@ -330,14 +330,18 @@ function sameValueGroups(sites: Array<{ site: string; value: number }>): string 
  * one, and only cells that reached it count, so an iteration whose setup
  * stopped early neither proves nor hides variation. Every value a cell gave
  * is kept, so the verdict does not depend on iteration order. A recorded
- * value that is not a per-site map (an earlier runtime's list) is no
- * evidence.
+ * value that is not a per-site map (an earlier runtime's list), or an
+ * iteration that lacks one of the axes, is no evidence.
  */
 function recipeSites(
   iterations: GuidedSimRunDocument["iterations"],
   axis: string,
   axes: string[]
-): { varied: boolean; cells: number; sites: Array<{ site: string; cells: number; value: number | null }> } {
+): {
+  varied: boolean;
+  cells: number;
+  sites: Array<{ site: string; cells: number; value: number | null; comparable: boolean; conflicting: boolean }>;
+} {
   const valueOf = (iteration: GuidedSimRunDocument["iterations"][number], name: string) =>
     iteration.parameters && Object.hasOwn(iteration.parameters, name) ? iteration.parameters[name]! : null;
   const others = axes.filter((name) => name !== axis);
@@ -345,6 +349,7 @@ function recipeSites(
   const bySite = new Map<string, Map<string, { others: string; values: Set<number> }>>();
   const cells = new Set<string>();
   for (const iteration of iterations) {
+    if (axes.some((name) => valueOf(iteration, name) === null)) continue;
     const cell = JSON.stringify(axes.map((name) => valueOf(iteration, name)));
     cells.add(cell);
     const recorded = iteration.recipe_sweep_values;
@@ -375,7 +380,17 @@ function recipeSites(
     cells: cells.size,
     sites: sites.map(([site, reached]) => {
       const values = new Set([...reached.values()].flatMap((entry) => [...entry.values]));
-      return { site, cells: reached.size, value: values.size === 1 ? [...values][0]! : null };
+      const groups = new Map<string, number>();
+      for (const { others: key } of reached.values()) groups.set(key, (groups.get(key) ?? 0) + 1);
+      return {
+        site,
+        cells: reached.size,
+        value: values.size === 1 ? [...values][0]! : null,
+        // Two cells that differ only in the axis reached it.
+        comparable: [...groups.values()].some((count) => count > 1),
+        // Seeds at one coordinate gave different values.
+        conflicting: [...reached.values()].some((entry) => entry.values.size > 1)
+      };
     })
   };
 }
@@ -395,6 +410,18 @@ export function evaluateSweepRead(runDoc: GuidedSimRunDocument, sweptAxes: strin
     .filter((axis) => sweptAxes.includes(axis))
     .sort(compareCodePoints);
   if (axes.length === 0) return null;
+  const missing = sweptAxes.filter(
+    (axis) => !swept.some((iteration) => iteration.parameters && Object.hasOwn(iteration.parameters, axis))
+  );
+  if (missing.length > 0) {
+    return {
+      id: "sweep_read",
+      status: "fail",
+      detail:
+        `the sweep varies ${missing.map((axis) => `\`${axis}\``).join(", ")}, but no iteration recorded a coordinate on it, ` +
+        "so the run does not show what it did. Rerun the crate's sweep with `riptide sim run`."
+    };
+  }
   const recipe = (axis: string) => recipeSites(swept, axis, sweptAxes);
   const unread = axes.filter(
     (axis) => !swept.some((iteration) => iteration.sweep_axes_read?.includes(axis)) && !recipe(axis).varied
@@ -403,20 +430,35 @@ export function evaluateSweepRead(runDoc: GuidedSimRunDocument, sweptAxes: strin
   if (judged) {
     const { sites, cells } = recipe(judged);
     const thin = sites.filter((site) => site.cells < cells);
-    const constant = sites.filter((site): site is { site: string; cells: number; value: number } => site.value !== null);
+    const conflicting = sites.filter((site) => site.conflicting);
+    const constant = sites.filter(
+      (site): site is (typeof sites)[number] & { value: number } => site.value !== null
+    );
+    const sameSim =
+      sweptAxes.length > 1
+        ? `so \`${judged}\` changed nothing in the sim`
+        : "so every coordinate ran the same sim and the surface is one point repeated";
     const detail =
       thin.length > 0
         ? `the recipe reads \`${judged}\`, but ${thin.map((site) => `its ${site.site} was reached at only ${site.cells} of ${cells} coordinates`).join(", ")} ` +
           "(setup stopped before it at the others), and no recipe value or flow showed the axis changing the run. " +
           "Fix the setup failures the run reports, then rerun"
-        : constant.length < sites.length
-          ? `the recipe reads \`${judged}\`, but no recipe value came out different between coordinates that differ only in ` +
-            `\`${judged}\` (the ones that change follow the other axes), and no flow read it, so \`${judged}\` changed nothing ` +
-            `in the sim. Give a value on it a \`scale\` that varies it, or read it in a flow with \`world.sweep_value("${judged}")\``
-        : `the recipe reads \`${judged}\`, but ${sameValueGroups(constant)} ` +
-          "at every coordinate: each `scale` rounds every coordinate down to the same amount, and no flow read the axis, so " +
-          "every coordinate ran the same sim and the surface is one point repeated. Raise the `scale` in the adapter, then " +
-          `\`riptide sim refresh\` and rerun, or read the axis in a flow with \`world.sweep_value("${judged}")\``;
+        : conflicting.length > 0
+          ? `the recipe reads \`${judged}\`, but ${conflicting.map((site) => `its ${site.site}`).join(", ")} came out different ` +
+            "for seeds at the same coordinate, which a value set only by the axis cannot do, so the run does not show what " +
+            `\`${judged}\` changed. Rerun; if it recurs, the setup is not deterministic`
+          : !sites.some((site) => site.comparable)
+            ? `the recipe reads \`${judged}\`, but no two coordinates that differ only in \`${judged}\` reached the same ` +
+              `recipe value, so the run does not show \`${judged}\` changing it. Run every combination of the axes ` +
+              "(the crate's `[sim.sweep]` grid), then rerun"
+            : constant.length < sites.length
+              ? `the recipe reads \`${judged}\`, but no recipe value came out different between coordinates that differ only in ` +
+                `\`${judged}\` (the ones that change follow the other axes), and no flow read it, so \`${judged}\` changed nothing ` +
+                `in the sim. Give a value on it a \`scale\` that varies it, or read it in a flow with \`world.sweep_value("${judged}")\``
+              : `the recipe reads \`${judged}\`, but ${sameValueGroups(constant)} ` +
+                `at every coordinate: each \`scale\` rounds every coordinate down to the same amount, and no flow read the axis, ${sameSim}. ` +
+                "Raise the `scale` in the adapter, then " +
+                `\`riptide sim refresh\` and rerun, or read the axis in a flow with \`world.sweep_value("${judged}")\``;
     return { id: "sweep_read", status: "fail", detail: `${detail}.` };
   }
   if (unread.length > 0) {
