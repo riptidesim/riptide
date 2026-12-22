@@ -9,6 +9,7 @@ import { parseToml } from "../toml.js";
 
 import {
   AdapterSchema,
+  normalizeAdapterFormat,
   isSupportedSemanticClass,
   validateAdapter,
 } from "../schemas/adapter.js";
@@ -687,7 +688,7 @@ function validateAdapterForInspection(
     return;
   }
 
-  const result = AdapterSchema.safeParse(parsed);
+  const result = AdapterSchema.safeParse(normalizeAdapterFormat(parsed, adapterPath));
   if (!result.success) {
     const first = result.error.issues[0];
     const key = first?.path.join(".") ?? "";
@@ -711,7 +712,7 @@ function summarizeAdapter(
   const actionsTable = asRecord(root["actions"]) ?? {};
   const accounts = asRecord(root["accounts"]) ?? {};
   const observations = asRecord(root["observations"]) ?? {};
-  const stateMapping = asRecord(root["state_mapping"]) ?? {};
+  const stateMapping = asRecord(root["state_mapping"] ?? root["state"]) ?? {};
   const semantics = asRecord(root["semantics"]) ?? {};
   const semanticRoles = asRecord(semantics["roles"]) ?? {};
   const derived = asRecord(semantics["derived"]) ?? {};

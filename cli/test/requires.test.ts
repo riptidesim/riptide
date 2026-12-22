@@ -79,7 +79,7 @@ test("an unknown adapter key is refused with the key it was probably meant to be
     () => validateAdapter(raw({ semantic: { roles: {} } }), "lend.toml"),
     /`\(root\)`: unknown key `semantic`; did you mean `semantics`\?/
   );
-  assert.throws(() => validateAdapter(raw({ genesis: { steps: [] } }), "lend.toml"), /unknown key `genesis`/);
+  assert.throws(() => validateAdapter(raw({ genesis: { steps: [] } }), "lend.toml"), /`genesis`: a recipe needs `format = 2`/);
   // The token-swap dogfood adapter carried exactly this: a persona value outside persona_args, ignored.
   const persona = raw({});
   (persona.personas.borrower as Record<string, unknown>).swap_a = true;

@@ -1,0 +1,365 @@
+// The `[genesis]` recipe of a format-2 adapter: who exists at tick 0, the
+// mints and token accounts they hold, and the program instructions that build
+// the protocol, each signed exactly as bound. The adapter-only checks live
+// here; the ones that need the IDL (signer seats, slots, args) run in
+// `sim generate`.
+import { z } from "zod";
+
+import { ArgLiteralSchema } from "./arg-literal.js";
+
+const Ident = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "use letters, digits and _, not starting with a digit");
+
+/** An address: `admin`, an actor id, `$actor`, `fresh:<name>`, `fresh:shared:<name>` or a reference. */
+const AddressSchema = z.union([z.string().min(1), z.object({ snapshot: z.string().min(1) }).strict()]);
+export type GenesisAddress = z.infer<typeof AddressSchema>;
+
+const GeneratedSchema = z.object({ gen: z.enum(["pubkey", "u64"]), name: Ident }).strict();
+const ValueRefSchema = z.object({ ref: z.string().min(1) }).strict();
+const StepArgSchema = z.union([ArgLiteralSchema, GeneratedSchema, ValueRefSchema]);
+export type GenesisArg = z.infer<typeof StepArgSchema>;
+
+const ActorSchema = z.object({
+  id: Ident,
+  persona: z.string().min(1),
+  lamports: ArgLiteralSchema.optional()
+}).strict();
+
+const MintFixtureSchema = z.object({
+  id: Ident,
+  kind: z.literal("mint"),
+  program: z.literal("token").default("token"),
+  decimals: z.number().int().min(0).max(255),
+  authority: z.string().min(1).default("admin")
+}).strict();
+
+const TokenAccountFixtureSchema = z.object({
+  id: Ident,
+  kind: z.literal("token_account"),
+  mint: z.string().min(1),
+  ata: z.boolean().optional(),
+  address: z.string().min(1).optional(),
+  for_each: z.array(z.string().min(1)).optional(),
+  owner: z.string().min(1),
+  amount: ArgLiteralSchema.default(0)
+}).strict();
+
+const FixtureSchema = z.discriminatedUnion("kind", [MintFixtureSchema, TokenAccountFixtureSchema]);
+export type GenesisFixture = z.infer<typeof FixtureSchema>;
+
+const ExpectSchema = z.object({
+  account: z.string().min(1),
+  exists: z.boolean().optional(),
+  closed: z.boolean().optional(),
+  owner: z.enum(["program", "token", "system"]).optional(),
+  mint: z.string().min(1).optional(),
+  authority: z.string().min(1).optional(),
+  amount: ArgLiteralSchema.optional(),
+  amount_gt: ArgLiteralSchema.optional()
+}).strict();
+
+const RemainingSchema = z.object({
+  account: AddressSchema,
+  writable: z.boolean().default(false),
+  signer: z.boolean().default(false)
+}).strict();
+
+const StepSchema = z.object({
+  id: Ident,
+  instruction: z.string().min(1),
+  for_each: z.array(z.string().min(1)).optional(),
+  signers: z.record(z.string(), z.string().min(1)).default({}),
+  fee_payer: z.string().min(1).optional(),
+  accounts: z.record(z.string(), AddressSchema).default({}),
+  args: z.record(z.string(), StepArgSchema).default({}),
+  args_for: z.record(z.string(), z.record(z.string(), StepArgSchema)).default({}),
+  remaining: z.array(RemainingSchema).default([]),
+  expect: z.array(ExpectSchema).default([])
+}).strict();
+export type GenesisStep = z.infer<typeof StepSchema>;
+
+const ExportSchema = z.object({
+  role: z.string().min(1),
+  from: z.string().min(1),
+  per_actor: z.boolean().default(false)
+}).strict();
+
+const BindingSchema = z.object({
+  actor: z.string().min(1),
+  instruction: z.string().min(1),
+  accounts: z.record(z.string(), AddressSchema)
+}).strict();
+
+export const GenesisSchema = z.object({
+  actors: z.array(ActorSchema).default([]),
+  fixtures: z.array(FixtureSchema).default([]),
+  steps: z.array(StepSchema).default([]),
+  exports: z.array(ExportSchema).default([]),
+  bindings: z.array(BindingSchema).default([])
+}).strict();
+export type Genesis = z.infer<typeof GenesisSchema>;
+
+/** A parsed `@name`, `@name[actor]`, `@name.slot` or `@name[actor].slot`. */
+export interface GenesisReference {
+  name: string;
+  actor?: string;
+  slot?: string;
+}
+
+const REFERENCE = /^@([A-Za-z_][A-Za-z0-9_]*)(?:\[(\$actor|[A-Za-z_][A-Za-z0-9_]*)\])?(?:\.([A-Za-z_][A-Za-z0-9_]*))?$/;
+
+export function parseGenesisReference(value: string): GenesisReference | undefined {
+  const match = REFERENCE.exec(value);
+  if (!match) return undefined;
+  return { name: match[1]!, ...(match[2] ? { actor: match[2] } : {}), ...(match[3] ? { slot: match[3] } : {}) };
+}
+
+/** What the recipe has defined by the time a step is checked. */
+interface Scope {
+  actors: Set<string>;
+  /** Fixtures and earlier steps, with the actors each repeats over (undefined: not repeated). */
+  outputs: Map<string, { kind: "mint" | "token_account" | "step"; forEach?: string[] }>;
+  generated: Map<string, { forEach?: string[] }>;
+}
+
+/**
+ * The recipe's problems that need only the adapter, each naming where it is:
+ * unknown actors and personas, repeated ids, references to nothing or to a
+ * later step, a repeated output referenced without its actor, exports to a
+ * role `[accounts]` does not declare or pins, bindings for unknown actions.
+ */
+export function genesisProblems(
+  genesis: Genesis,
+  adapter: { personas: Record<string, unknown>; accounts: Record<string, { address?: string }>; instructions: Record<string, unknown> }
+): string[] {
+  const problems: string[] = [];
+  const scope: Scope = { actors: new Set(), outputs: new Map(), generated: new Map() };
+
+  genesis.actors.forEach((actor, index) => {
+    const where = `genesis.actors[${index}]`;
+    if (actor.id === "admin") problems.push(`${where}: \`admin\` is the sim's own identity; give the actor another id`);
+    if (scope.actors.has(actor.id)) problems.push(`${where}: actor \`${actor.id}\` is declared twice`);
+    if (!Object.prototype.hasOwnProperty.call(adapter.personas, actor.persona)) {
+      problems.push(`${where}: persona \`${actor.persona}\` is not under [personas] (it has ${names(adapter.personas)})`);
+    }
+    scope.actors.add(actor.id);
+  });
+
+  const defineOutput = (id: string, where: string, kind: "mint" | "token_account" | "step", forEach?: string[]) => {
+    if (scope.outputs.has(id)) problems.push(`${where}: \`${id}\` is already a fixture or step id`);
+    scope.outputs.set(id, { kind, ...(forEach ? { forEach } : {}) });
+  };
+  const checkForEach = (forEach: string[] | undefined, where: string) => {
+    for (const actor of forEach ?? []) {
+      if (!scope.actors.has(actor)) problems.push(`${where}.for_each: \`${actor}\` is not a [[genesis.actors]] id`);
+    }
+  };
+
+  genesis.fixtures.forEach((fixture, index) => {
+    const where = `genesis.fixtures[${index}] (\`${fixture.id}\`)`;
+    if (fixture.kind === "mint") {
+      checkIdentity(fixture.authority, `${where}.authority`, undefined, scope, problems);
+      defineOutput(fixture.id, where, "mint");
+      return;
+    }
+    checkForEach(fixture.for_each, where);
+    if ((fixture.ata === true) === (fixture.address !== undefined)) {
+      problems.push(`${where}: give exactly one of \`ata = true\` or \`address = "fresh:<name>"\``);
+    }
+    if (fixture.address !== undefined && !fixture.address.startsWith("fresh:")) {
+      problems.push(`${where}.address: \`${fixture.address}\` is not \`fresh:<name>\``);
+    }
+    const mint = parseGenesisReference(fixture.mint);
+    if (!mint || mint.slot || mint.actor || scope.outputs.get(mint.name)?.kind !== "mint") {
+      problems.push(`${where}.mint: \`${fixture.mint}\` is not \`@<mint fixture>\` declared above`);
+    }
+    checkIdentity(fixture.owner, `${where}.owner`, fixture.for_each, scope, problems);
+    defineOutput(fixture.id, where, "token_account", fixture.for_each);
+  });
+
+  genesis.steps.forEach((step, index) => {
+    const where = `genesis.steps[${index}] (\`${step.id}\`)`;
+    checkForEach(step.for_each, where);
+    for (const [seat, identity] of Object.entries(step.signers)) {
+      checkIdentity(identity, `${where}.signers.${seat}`, step.for_each, scope, problems, { signer: true });
+    }
+    if (step.fee_payer !== undefined) checkIdentity(step.fee_payer, `${where}.fee_payer`, step.for_each, scope, problems, { signer: true });
+    for (const [slot, address] of Object.entries(step.accounts)) {
+      checkAddress(address, `${where}.accounts.${slot}`, step.for_each, scope, problems);
+    }
+    step.remaining.forEach((entry, remainingIndex) => {
+      const at = `${where}.remaining[${remainingIndex}].account`;
+      if (entry.signer && typeof entry.account === "string") checkIdentity(entry.account, at, step.for_each, scope, problems, { signer: true });
+      else checkAddress(entry.account, at, step.for_each, scope, problems);
+    });
+    for (const actor of Object.keys(step.args_for)) {
+      if (!step.for_each?.includes(actor)) problems.push(`${where}.args_for.${actor}: \`${actor}\` is not in this step's for_each`);
+    }
+    const argSets: Array<[string, Record<string, GenesisArg>]> = [
+      [`${where}.args`, step.args],
+      ...Object.entries(step.args_for).map(([actor, args]): [string, Record<string, GenesisArg>] => [`${where}.args_for.${actor}`, args])
+    ];
+    const definedHere = new Set<string>();
+    for (const [at, args] of argSets) {
+      for (const [arg, value] of Object.entries(args)) {
+        if (typeof value !== "object") continue;
+        if ("gen" in value) {
+          if (scope.generated.has(value.name) || definedHere.has(value.name)) {
+            problems.push(`${at}.${arg}: generated value \`${value.name}\` is already defined`);
+          }
+          definedHere.add(value.name);
+        } else {
+          checkValueRef(value.ref, `${at}.${arg}`, step.for_each, scope, problems);
+        }
+      }
+    }
+    step.expect.forEach((expectation, expectIndex) => {
+      const at = `${where}.expect[${expectIndex}]`;
+      checkAddress(expectation.account, `${at}.account`, step.for_each, scope, problems, step.id);
+      if (expectation.mint !== undefined) checkAddress(expectation.mint, `${at}.mint`, step.for_each, scope, problems, step.id);
+      if (expectation.authority !== undefined) checkAddress(expectation.authority, `${at}.authority`, step.for_each, scope, problems, step.id);
+      if (expectation.exists !== undefined && expectation.closed !== undefined) {
+        problems.push(`${at}: give \`exists\` or \`closed\`, not both`);
+      }
+    });
+    for (const name of definedHere) scope.generated.set(name, step.for_each ? { forEach: step.for_each } : {});
+    defineOutput(step.id, where, "step", step.for_each);
+  });
+
+  const roles = new Set<string>();
+  genesis.exports.forEach((entry, index) => {
+    const where = `genesis.exports[${index}]`;
+    const account = adapter.accounts[entry.role];
+    if (!account) {
+      problems.push(`${where}.role: \`${entry.role}\` is not under [accounts] (it has ${names(adapter.accounts)})`);
+    } else if (account.address !== undefined) {
+      problems.push(`${where}.role: [accounts].${entry.role} pins an address, so the recipe cannot supply it`);
+    }
+    if (roles.has(entry.role)) problems.push(`${where}.role: \`${entry.role}\` is exported twice`);
+    roles.add(entry.role);
+    const from = parseGenesisReference(entry.from);
+    const output = from ? scope.outputs.get(from.name) : undefined;
+    if (!from || !output) {
+      problems.push(`${where}.from: \`${entry.from}\` is not a fixture or step output`);
+    } else if (entry.per_actor !== (from.actor === "$actor")) {
+      problems.push(
+        entry.per_actor
+          ? `${where}.from: a per_actor export reads \`@${from.name}[$actor]...\``
+          : `${where}.from: \`$actor\` needs \`per_actor = true\``
+      );
+    } else {
+      checkReference(entry.from, `${where}.from`, entry.per_actor ? output.forEach : undefined, scope, problems);
+    }
+  });
+
+  genesis.bindings.forEach((binding, index) => {
+    const where = `genesis.bindings[${index}]`;
+    if (!scope.actors.has(binding.actor)) problems.push(`${where}.actor: \`${binding.actor}\` is not a [[genesis.actors]] id`);
+    if (!Object.prototype.hasOwnProperty.call(adapter.instructions, binding.instruction)) {
+      problems.push(`${where}.instruction: \`${binding.instruction}\` is not under [instructions]`);
+    }
+    for (const [slot, address] of Object.entries(binding.accounts)) {
+      checkAddress(address, `${where}.accounts.${slot}`, undefined, scope, problems);
+    }
+  });
+  return problems;
+}
+
+function checkIdentity(
+  value: string,
+  where: string,
+  forEach: string[] | undefined,
+  scope: Scope,
+  problems: string[],
+  options: { signer?: boolean } = {}
+): void {
+  if (value === "admin" || scope.actors.has(value)) return;
+  if (value === "$actor") {
+    if (!forEach) problems.push(`${where}: \`$actor\` is only meaningful in a step or fixture with for_each`);
+    return;
+  }
+  if (/^fresh:(shared:)?[A-Za-z_][A-Za-z0-9_]*$/.test(value)) return;
+  problems.push(
+    `${where}: \`${value}\` is not an identity: use \`admin\`, an actor id, \`$actor\` or \`fresh:<name>\`${options.signer ? "; a signer must be one of these, as only they have keypairs" : ""}`
+  );
+}
+
+function checkAddress(
+  value: GenesisAddress,
+  where: string,
+  forEach: string[] | undefined,
+  scope: Scope,
+  problems: string[],
+  currentStep?: string
+): void {
+  if (typeof value !== "string") return;
+  if (value.startsWith("@")) checkReference(value, where, forEach, scope, problems, currentStep);
+  else checkIdentity(value, where, forEach, scope, problems);
+}
+
+function checkReference(
+  value: string,
+  where: string,
+  forEach: string[] | undefined,
+  scope: Scope,
+  problems: string[],
+  currentStep?: string
+): void {
+  const reference = parseGenesisReference(value);
+  if (!reference) {
+    problems.push(`${where}: \`${value}\` is not \`@<name>\`, \`@<name>[<actor>]\` or \`@<step>.<account>\``);
+    return;
+  }
+  const output = reference.name === currentStep ? { kind: "step" as const, forEach } : scope.outputs.get(reference.name);
+  if (!output) {
+    problems.push(`${where}: \`@${reference.name}\` is not a fixture or an earlier step`);
+    return;
+  }
+  if (output.kind === "step" && !reference.slot) {
+    problems.push(`${where}: a step has one output per account; write \`@${reference.name}.<account>\``);
+  }
+  if (output.kind !== "step" && reference.slot) {
+    problems.push(`${where}: fixture \`${reference.name}\` is one account; drop \`.${reference.slot}\``);
+  }
+  checkRepetition(reference.name, reference.actor, output.forEach, where, forEach, problems);
+}
+
+function checkValueRef(value: string, where: string, forEach: string[] | undefined, scope: Scope, problems: string[]): void {
+  const match = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[(\$actor|[A-Za-z_][A-Za-z0-9_]*)\])?$/.exec(value);
+  const generated = match ? scope.generated.get(match[1]!) : undefined;
+  if (!match || !generated) {
+    problems.push(`${where}: \`{ ref = "${value}" }\` names no generated value of an earlier step`);
+    return;
+  }
+  checkRepetition(match[1]!, match[2], generated.forEach, where, forEach, problems);
+}
+
+/** A repeated output is read for one actor: `[ana]`, or `[$actor]` inside a for_each it covers. */
+function checkRepetition(
+  name: string,
+  actor: string | undefined,
+  repeatedOver: string[] | undefined,
+  where: string,
+  forEach: string[] | undefined,
+  problems: string[]
+): void {
+  if (!repeatedOver) {
+    if (actor) problems.push(`${where}: \`${name}\` is not repeated per actor; drop \`[${actor}]\``);
+    return;
+  }
+  if (!actor) {
+    problems.push(`${where}: \`${name}\` is one per actor (${repeatedOver.join(", ")}); write \`${name}[<actor>]\``);
+    return;
+  }
+  if (actor === "$actor") {
+    const missing = (forEach ?? []).filter((each) => !repeatedOver.includes(each));
+    if (!forEach) problems.push(`${where}: \`[$actor]\` is only meaningful in a step with for_each`);
+    else if (missing.length > 0) problems.push(`${where}: \`${name}\` has none for ${missing.join(", ")}`);
+    return;
+  }
+  if (!repeatedOver.includes(actor)) problems.push(`${where}: \`${name}\` has none for \`${actor}\``);
+}
+
+function names(record: Record<string, unknown>): string {
+  const keys = Object.keys(record);
+  return keys.length ? keys.map((key) => `\`${key}\``).join(", ") : "none";
+}

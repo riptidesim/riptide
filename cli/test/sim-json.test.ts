@@ -128,6 +128,29 @@ test("sim generate --json: a derived genesis is a success envelope carrying the 
   assert.ok(existsSync(path.join(cwd, ".riptide", "sim", "src", "flows.rs")));
 });
 
+test("sim generate --json: a [genesis] recipe is refused, not ignored, until the compiler builds it", async () => {
+  const cwd = await tempRepo("generate-recipe");
+  const source = await readFile(DERIVABLE_ADAPTER, "utf8");
+  const recipe = path.join(path.dirname(DERIVABLE_ADAPTER), `recipe-adapter-${process.pid}.toml`);
+  await writeFile(
+    recipe,
+    `format = 2\n${source.replace("[state_mapping]", "[state]")}\n[[genesis.actors]]\nid = "ana"\npersona = "steady"\n`,
+    "utf8"
+  );
+  try {
+    const failure = assertFailure(
+      await drive(cwd, (io) => runSimGenerate({ adapter: recipe, json: true }, io)),
+      "sim generate",
+      "sim_adapter_invalid",
+      2
+    );
+    assert.match(failure.error!.message, /\[genesis\] recipes load and are checked, but sim generate cannot build one into a sim yet/);
+    assert.equal(existsSync(path.join(cwd, ".riptide", "sim")), false, "nothing is written");
+  } finally {
+    await rm(recipe, { force: true });
+  }
+});
+
 test("sim generate --json: unresolved genesis seams are a setup-gap failure naming the file to author", async () => {
   const cwd = await tempRepo("generate-gaps");
   const failure = assertFailure(

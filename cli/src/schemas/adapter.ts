@@ -8,7 +8,9 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import { z } from "zod";
+import { ArgLiteralSchema } from "./arg-literal.js";
 import { ProgramErrorEntrySchema } from "./errors.js";
+import { GenesisSchema, genesisProblems } from "./genesis.js";
 
 export const LENDING_ACTIONS = [
   "deposit",
@@ -200,19 +202,7 @@ function hasNonEmptyRuntimePath(value: string | undefined): boolean {
   return value !== undefined && value.trim().length > 0;
 }
 
-// literal-bound IDL args for multi-arg dispatch.
-// Accepts natural TOML primitives: numbers (integer literals, no
-// floats), booleans, and strings (used for base58-encoded pubkey
-// literals). Mirrors `engine/src/adapter/schema.rs::ArgLiteral`.
-export const ArgLiteralSchema = z.union([
-  z.boolean(),
-  z.number().refine(Number.isSafeInteger, {
-    message:
-      "integer is beyond 9007199254740991, so reading the TOML already rounded it; write the exact value as a decimal string, such as \"18446744073709551615\""
-  }),
-  z.string()
-]);
-export type ArgLiteral = z.infer<typeof ArgLiteralSchema>;
+export { ArgLiteralSchema, type ArgLiteral } from "./arg-literal.js";
 
 export const InstructionMappingSchema = z.object({
   action: z.string().min(1),
@@ -479,6 +469,10 @@ export const AdapterLineageSchema = z.object({
 export type AdapterLineage = z.infer<typeof AdapterLineageSchema>;
 
 export const AdapterSchema = z.object({
+  // 2 marks a recipe adapter: `[genesis]` builds tick 0 and the state table
+  // is spelled `[state]`. Absent is format 1.
+  format: z.union([z.literal(1), z.literal(2)]).optional(),
+  genesis: GenesisSchema.optional(),
   protocol: ProtocolSchema.optional(),
   instructions: z.record(z.string(), InstructionMappingSchema),
   state_mapping: z.record(z.string(), z.string()),
@@ -749,8 +743,39 @@ function closest(key: string, known: string[]): string | undefined {
   return best?.name ?? known.find((name) => name.startsWith(key) || key.startsWith(name));
 }
 
+/**
+ * The adapter as the schema reads it: a format-2 adapter's `[state]` becomes
+ * `state_mapping`. Refuses the spellings that would mean something else in
+ * the other format: `[genesis]` or `[state]` without `format = 2`, and
+ * `[state_mapping]` in format 2. Every released Engine requires
+ * `state_mapping`, so it rejects a format-2 adapter instead of ignoring its
+ * recipe.
+ */
+export function normalizeAdapterFormat(raw: unknown, path: string): unknown {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const table = raw as Record<string, unknown>;
+  const has = (key: string) => Object.prototype.hasOwnProperty.call(table, key);
+  if (table.format === 2) {
+    if (has("state_mapping")) {
+      throw new Error(`${path}: \`state_mapping\`: a format-2 adapter spells this table \`[state]\``);
+    }
+    if (!has("state")) return raw;
+    const { state, ...rest } = table;
+    return { ...rest, state_mapping: state };
+  }
+  if (has("genesis")) {
+    throw new Error(`${path}: \`genesis\`: a recipe needs \`format = 2\` at the top of the adapter (and its state table spelled \`[state]\`)`);
+  }
+  if (has("state")) {
+    throw new Error(
+      `${path}: \`state\`: \`[state]\` is the format-2 spelling; add \`format = 2\`, or rename it \`[state_mapping]\``
+    );
+  }
+  return raw;
+}
+
 export function validateAdapter(raw: unknown, path: string): Adapter {
-  const parsed = AdapterSchema.safeParse(raw);
+  const parsed = AdapterSchema.safeParse(normalizeAdapterFormat(raw, path));
   if (!parsed.success) {
     throw adapterProblems(
       path,
@@ -782,6 +807,9 @@ export function validateAdapter(raw: unknown, path: string): Adapter {
   check(() => validateAccountBindings(normalized, path));
   check(() => validateAccountOwners(normalized, path));
   check(() => validateAccountDecoders(normalized, path));
+  if (normalized.genesis) {
+    problems.push(...genesisProblems(normalized.genesis, normalized).map((problem) => `${path}: ${problem}`));
+  }
   if (problems.length === 0) {
     const runtime = validateRuntimeSelection(normalized, path);
     if (runtime === "lending") {

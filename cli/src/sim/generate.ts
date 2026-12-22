@@ -114,6 +114,13 @@ export async function generateSim(
       `rebuild the program's IDL (anchor build) or point idl_path in ${resolved.path} at a readable Anchor IDL, then rerun`
     );
   }
+  if (resolved.adapter.genesis) {
+    throw new SimGenerateError(
+      `${resolved.path}: [genesis] recipes load and are checked, but sim generate cannot build one into a sim yet`,
+      "sim_adapter_invalid",
+      `remove [genesis] and format = 2 (spelling the state table [state_mapping] again) to build the sim from flows::init, then rerun`
+    );
+  }
   const argProblems = argLiteralProblems(resolved.adapter, idl);
   if (argProblems.length > 0) {
     throw new SimGenerateError(
