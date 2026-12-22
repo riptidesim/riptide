@@ -1,8 +1,8 @@
 # Setup — the guided-sim authoring contract
 
 With the target classified and the triggers scoped, author the adapter,
-generate the project-owned sim crate, fill the setup seams with deterministic
-facts, and author the flows, personas, invariants and sweep. Every file here is
+generate the project-owned sim crate, build tick 0 from a setup recipe or fill
+the setup seams with deterministic facts, and author the flows, personas, invariants and sweep. Every file here is
 an Internal Artifact in the `.riptide/` Workspace: the agent writes and repairs
 all of it.
 
@@ -149,7 +149,79 @@ authored actions, dynamic account resolution and service models under
 `flows.rs`, `invariants.rs`, `violations.rs` and `services/`, which generate
 writes once and then preserves.
 
-## d. Fill the setup seams
+## d. Prefer a setup recipe
+
+When the program's own instructions can build tick 0 (an Anchor program that
+creates its config, pools or vaults through instructions), describe the setup
+as a `[genesis]` recipe in the adapter instead of writing Rust. Set
+`format = 2` at the top of the adapter and spell `[state_mapping]` as
+`[state]`. `riptide sim generate` checks the recipe against the IDL and writes
+`src/genesis.rs`, rewritten on every generate like `types.rs`. The worked
+example is the token-swap recipe,
+[`fixtures/recipes/token-swap/adapter.toml`](https://github.com/riptidesim/riptide/blob/main/fixtures/recipes/token-swap/adapter.toml):
+
+```toml
+format = 2
+
+[[genesis.actors]]            # one per on-chain user; agents run in this order
+id = "ana"
+persona = "lp"
+
+[[genesis.fixtures]]          # SPL state the program does not create itself
+id = "usdc"
+kind = "mint"
+decimals = 6
+[[genesis.fixtures]]
+id = "usdc_ata"
+kind = "token_account"
+mint = "@usdc"
+ata = true
+for_each = ["ana"]
+owner = "$actor"
+amount = 20_000_000_000
+
+[[genesis.steps]]             # one program instruction, sent as written
+id = "pool"
+instruction = "create_pool"
+signers = { payer = "admin" }               # every signer seat, and only those
+accounts = { amm = "@amm.amm", mint_a = "@usdc", mint_b = "@sol" }
+expect = [{ account = "@pool.pool_account_a", owner = "token", mint = "@usdc", amount = 0 }]
+
+[[genesis.exports]]           # every [accounts] role the sim reads
+role = "pool"
+from = "@pool.pool"
+```
+
+- **References.** `@<fixture>` is a fixture's address, `@<step>.<account>`
+  an account a step used (`@seed[$actor].<account>` for a per-actor step),
+  `admin` the sim's admin and `$actor` the actor a `for_each` entry runs for.
+- **Signers and accounts.** Bind every signer seat of the instruction under
+  `signers`. Leave out any account the IDL derives (PDAs, ATAs, programs); a
+  bound one is checked against the derivation. An account the IDL cannot
+  derive must be bound under `accounts`.
+- **Values.** `args` gives every instruction argument; `args_for` overrides
+  them per actor. `{ gen = "pubkey", name = "amm_id" }` names a value
+  generated from the seed, so each iteration's setup is reproducible.
+- **Checks.** Each `expect` entry checks an account after its step
+  (`exists`, `closed`, `owner = "program" | "token" | "system"`, `mint`,
+  `authority`, `amount`, `amount_gt`). Write one for every account a later
+  step or flow relies on.
+- **Exports.** `generate` refuses a recipe that does not export a role an
+  action or semantic check reads, naming the role.
+- **Not yet supported:** per-actor `[[genesis.bindings]]` and snapshot
+  accounts; `generate` refuses them. Use `flows::after_genesis` for anything
+  else tick 0 needs: it runs once after the recipe. A recipe crate has no
+  `flows::init`; `generate` refuses a preserved one and says what to move.
+
+When a step or expect fails, `riptide sim run` stops with `sim_setup_failed`
+naming it. That is a broken setup, never a finding: fix the recipe and rerun
+`sim generate`. After editing the adapter, `sim run` refuses the crate as
+`sim_generated_stale` until you run the `sim refresh` it names.
+
+Hand-write `flows::init` (section e) only when the setup needs state no
+instruction creates: foreign program accounts, oracle bytes or snapshots.
+
+## e. Fill the setup seams
 
 Fill every `TODO(setup)` seam and every `setup-gaps.json` entry with
 **deterministic facts** — account bytes, SPL mints/vaults, PDAs, sibling
@@ -200,7 +272,7 @@ filename = "fork-cache/mainnet/dependency-account.json"
 overwrite = false
 ```
 
-## e. Author flows, personas, invariants and the sweep
+## f. Author flows, personas, invariants and the sweep
 
 Map triggers to seams: A → typed builders; B → deterministic oracle-account
 bytes in setup seams or project-owned services; C/D/E → authored flows in
