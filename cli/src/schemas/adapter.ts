@@ -227,7 +227,7 @@ export const InstructionMappingSchema = z.object({
   // Accounts of this instruction that must exist for the action to be sent:
   // without one it is a skip naming it, not a send the program refuses.
   requires: z.array(z.string().min(1)).optional()
-});
+}).strict();
 type ParsedInstructionMapping = z.infer<typeof InstructionMappingSchema>;
 export type InstructionMapping = Omit<ParsedInstructionMapping, "bindings"> & {
   bindings?: ParsedInstructionMapping["bindings"];
@@ -298,18 +298,18 @@ export const AccountDefinitionSchema = z.object({
   pda: PdaDefinitionSchema.optional(),
   owner: AccountOwnerSchema.optional(),
   decoder: AccountDecoderSchema.optional(),
-});
+}).strict();
 
 export const ActionDefinitionSchema = z.object({
   label: z.string().min(1).optional(),
   takes: z.array(z.string().min(1)).default([]),
-});
+}).strict();
 
 export const ObservationTypeSchema = z.enum(["int", "uint", "bool", "pubkey", "map"]);
 const ObservationShapeSchema = z.object({
   label: z.string().min(1).optional(),
   type: ObservationTypeSchema,
-});
+}).strict();
 const AutoObservationDefinitionSchema = z.object({
   accounts: z.array(z.string().min(1)).default([]),
 }).strict();
@@ -323,7 +323,7 @@ export const PersonaTriggerSchema = z.object({
   if: z.string().min(1),
   then: z.string().min(1),
   weight_boost: z.number().finite(),
-});
+}).strict();
 
 export const PersonaDefinitionSchema = z.object({
   label: z.string().min(1).optional(),
@@ -338,7 +338,7 @@ export const PersonaDefinitionSchema = z.object({
   // variant. Empty by default to preserve byte-stable parsing of
   // adapters.
   persona_args: z.record(z.string(), ArgLiteralSchema).default({})
-});
+}).strict();
 
 // declarative invariants block. Flat `{ name?, field, op,
 // value }` triples evaluated by the engine after every tick snapshot.
@@ -351,7 +351,7 @@ export const InvariantSchema = z.object({
   field: z.string().min(1),
   op: InvariantOpSchema,
   value: z.number().finite(),
-});
+}).strict();
 export type Invariant = z.infer<typeof InvariantSchema>;
 
 // generic oracle injection. Adapters can declare
@@ -369,7 +369,7 @@ export const OracleDefinitionSchema = z.object({
   base_price: z.number().finite().default(100),
   exponent: z.number().int().min(-128).max(127).default(0),
   confidence: z.number().int().nonnegative().optional(),
-});
+}).strict();
 export type OracleDefinition = z.infer<typeof OracleDefinitionSchema>;
 
 // engine-triggered scheduled actions. Each entry tells
@@ -381,7 +381,7 @@ export const ScheduledActionSchema = z.object({
   interval_ticks: z.number().int().positive(),
   accounts: z.array(z.string().min(1)).default([]),
   args: z.record(z.string(), z.unknown()).default({}),
-});
+}).strict();
 export type ScheduledAction = z.infer<typeof ScheduledActionSchema>;
 
 export const SemanticFieldTypeSchema = z.enum(LAYOUT_FIELD_TYPES);
@@ -495,7 +495,7 @@ export const AdapterSchema = z.object({
   semantics: SemanticsSchema.optional(),
   errors: z.array(ProgramErrorEntrySchema).default([]),
   lineage: AdapterLineageSchema.optional(),
-});
+}).strict();
 export type RawAdapter = z.infer<typeof AdapterSchema>;
 export type AccountDefinition = Omit<z.infer<typeof AccountDefinitionSchema>, "space"> & {
   space: number;
@@ -684,12 +684,77 @@ function validateAdapterIdentifiers(adapter: Adapter, path: string): void {
  */
 export const NO_OP_ACTION = "no_op";
 
+/**
+ * A schema issue in words an author can act on. An unknown key, which the
+ * adapter would otherwise silently drop (a `require` meant as `requires`, a
+ * `[semantic]` table), names the keys that are allowed there and the closest.
+ */
+function issueMessage(issue: z.core.$ZodIssue): string {
+  if (issue.code !== "unrecognized_keys") return issue.message;
+  const known = knownKeysAt(issue.path);
+  return issue.keys
+    .map((key) => {
+      const near = closest(key, known);
+      const personaArg = known.includes("persona_args")
+        ? `a value an instruction reads as \`@persona.${key}\` goes in \`persona_args = { ${key} = ... }\``
+        : undefined;
+      const hint =
+        near && personaArg
+          ? `; did you mean \`${near}\`? Or ${personaArg}`
+          : near
+            ? `; did you mean \`${near}\`?`
+            : personaArg
+              ? `; ${personaArg}`
+              : "";
+      return `unknown key \`${key}\`${hint} (allowed here: ${known.map((name) => `\`${name}\``).join(", ")})`;
+    })
+    .join("; ");
+}
+
+/** The keys the adapter schema allows at `path`, walking records and arrays by their values. */
+function knownKeysAt(path: readonly PropertyKey[]): string[] {
+  let schema: unknown = AdapterSchema;
+  const unwrap = (current: unknown): unknown => {
+    for (;;) {
+      const def = (current as { _zod?: { def?: { type?: string; innerType?: unknown; in?: unknown } } })._zod?.def;
+      if (!def) return current;
+      if (def.innerType !== undefined && ["optional", "default", "nullable", "readonly", "catch", "prefault"].includes(def.type ?? "")) {
+        current = def.innerType;
+      } else if (def.type === "pipe") {
+        current = def.in;
+      } else {
+        return current;
+      }
+    }
+  };
+  for (const segment of path) {
+    const def = (unwrap(schema) as { _zod: { def: { type: string; shape?: Record<string, unknown>; valueType?: unknown; element?: unknown } } })._zod.def;
+    if (def.type === "object") schema = def.shape?.[String(segment)];
+    else if (def.type === "record") schema = def.valueType;
+    else if (def.type === "array") schema = def.element;
+    else return [];
+    if (schema === undefined) return [];
+  }
+  const def = (unwrap(schema) as { _zod?: { def?: { type?: string; shape?: Record<string, unknown> } } })._zod?.def;
+  return def?.type === "object" && def.shape ? Object.keys(def.shape).sort() : [];
+}
+
+/** The known key within two edits of `key` (or containing it), if any. */
+function closest(key: string, known: string[]): string | undefined {
+  let best: { name: string; distance: number } | undefined;
+  for (const name of known) {
+    const distance = editDistance(key, name);
+    if (distance <= 2 && (!best || distance < best.distance)) best = { name, distance };
+  }
+  return best?.name ?? known.find((name) => name.startsWith(key) || key.startsWith(name));
+}
+
 export function validateAdapter(raw: unknown, path: string): Adapter {
   const parsed = AdapterSchema.safeParse(raw);
   if (!parsed.success) {
     throw adapterProblems(
       path,
-      parsed.error.issues.map((issue) => `${path}: \`${issue.path.join(".") || "(root)"}\`: ${issue.message}`)
+      parsed.error.issues.map((issue) => `${path}: \`${issue.path.join(".") || "(root)"}\`: ${issueMessage(issue)}`)
     );
   }
   const adapter = parsed.data;
