@@ -32,6 +32,13 @@ test("the executor reads a shared and a per-actor observation from their token a
   assert.match(renderRecipeFlows(), /let declared = declared_observations\(sim\);\s+drive_personas\(sim, move \|world, agent\| \{\s+let builder = declared\(world, agent\);\s+observe\(world, agent, builder\)/);
 });
 
+test("a reader with only shared accounts leaves the deciding agent unused, without a compiler warning", () => {
+  const raw = escrowRaw();
+  delete raw.observations!.my_a_balance;
+  const executor = renderExecutor(validateAdapter(raw, ESCROW), ESCROW_IDL);
+  assert.match(executor, /move \|world, _agent\| \{\s+let mut builder = ObservationBuilder::new\(1\);/);
+});
+
 test("an observation whose field no layout places is a named problem, not a zero", () => {
   const raw = escrowRaw();
   raw.observations!.vault_a = { type: "uint", from: "vault.balance" };

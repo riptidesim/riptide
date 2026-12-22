@@ -228,7 +228,12 @@ test("command io: sim run and sim debug pipe the sim crate's output into the inj
 
   const ran = await drive(cwd, (io) => runSimRun(".riptide/sim", { flows: "3" }, io));
   assert.equal(ran.exitCode, 0, ran.stderr);
-  assert.match(ran.stdout, /sim stdout: --flows 3\n/);
+  // Without --out the runner still writes its document, to a folder in the
+  // crate's target that is gone once the run is summarized.
+  const out = /sim stdout: --flows 3 --out (\S+)\n/.exec(ran.stdout)?.[1];
+  assert.ok(out, ran.stdout);
+  assert.match(out, /[\\/]\.riptide[\\/]sim[\\/]target[\\/]riptide-run-[^\\/]+$/);
+  assert.equal(existsSync(out), false);
   assert.match(ran.stderr, /sim stderr\n/);
 
   const debugged = await drive(cwd, (io) => runSimDebug(".riptide/sim", { seed: "ab" }, io));

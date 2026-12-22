@@ -188,7 +188,7 @@ function renderDeclaredObservations(reads: ObservationRead[]): string {
   const closure =
     reads.length === 0
       ? "    move |_world, _agent| ObservationBuilder::new(1)"
-      : `    move |world, agent| {
+      : `    move |world, ${reads.some((read) => read.isAgent) ? "agent" : "_agent"}| {
         let mut builder = ObservationBuilder::new(1);
 ${observes}
         builder

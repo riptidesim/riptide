@@ -1,0 +1,58 @@
+// The lines a person reads at the end of `riptide sim run`.
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { renderRunSummary } from "../src/sim/run-summary.js";
+
+test("a passing run names what was sent, refused and skipped", () => {
+  const lines = renderRunSummary({
+    flows_per_iteration: 8,
+    iterations: [
+      {
+        iteration: 0,
+        status: "passed",
+        tx_outcomes: [
+          { label: "genesis offer[ana]", ok: true },
+          { label: "take_offer", ok: true },
+          { label: "refund_offer", ok: false, error_name: "ConstraintHasOne" }
+        ],
+        skip_reasons: [{ instruction: "take_offer", missing: "offer", needed_for: "maker", count: 4 }]
+      },
+      {
+        iteration: 1,
+        status: "passed",
+        tx_outcomes: [{ label: "take_offer", ok: true }],
+        skip_reasons: [
+          { instruction: "take_offer", missing: "offer", needed_for: "maker", count: 2 },
+          { instruction: "refund_offer", missing: "offer", needed_for: "offer", unassigned: true, count: 1 }
+        ]
+      }
+    ]
+  });
+  assert.deepEqual(lines, [
+    "2 iterations × 8 flows: 2 passed",
+    "sent: setup 1 ok · refund_offer 0 ok, refused 1 ConstraintHasOne · take_offer 2 ok",
+    "skipped: refund_offer 1 (`offer` never given to the actor) · take_offer 6 (`offer` gone)"
+  ]);
+});
+
+test("a failed run leads with its first failure, and a run that sent nothing says so", () => {
+  const lines = renderRunSummary({
+    flows_per_iteration: 4,
+    iterations: [
+      {
+        iteration: 0,
+        seed: "52ab",
+        status: "failed",
+        first_failure: { stage: "invariant", failure_message: "vault_empty broke after step 3" },
+        tx_outcomes: []
+      },
+      { iteration: 1, status: "passed", error: "init panicked", tx_outcomes: [] }
+    ]
+  });
+  assert.deepEqual(lines, [
+    "2 iterations × 4 flows: 1 failed, 1 errored",
+    "first failure: iteration 0 (seed 52ab), invariant: vault_empty broke after step 3",
+    "sent: nothing — no flow sent a transaction"
+  ]);
+});

@@ -8,7 +8,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import chalk from "chalk";
@@ -41,6 +41,7 @@ import {
 import type { SetupGapsReport } from "../sim/setup-gaps.js";
 import { generatedActingPersonas, staleGeneration } from "../sim/generated-from.js";
 import { draftRecipe } from "../sim/draft-recipe.js";
+import { renderRunSummary } from "../sim/run-summary.js";
 import {
   cratePackageName,
   crateInputsSha256,
@@ -737,6 +738,29 @@ async function runCargoSim(
   options: RunOptions,
   io: ResolvedCommandIO
 ): Promise<number> {
+  // A person running without --out still gets the run summarized: the runner
+  // writes its document to a folder removed once the summary is printed.
+  // It sits in the crate's target folder, beside the build, not in a shared /tmp.
+  let summaryOut: string | null = null;
+  if (command === "sim run" && options.json !== true && options.firingCheck !== true && !options.out) {
+    const target = path.resolve(io.cwd, simPath, "target");
+    await mkdir(target, { recursive: true });
+    summaryOut = await mkdtemp(path.join(target, "riptide-run-"));
+  }
+  try {
+    return await runCargoSimIn(command, simPath, options, io, summaryOut);
+  } finally {
+    if (summaryOut) await rm(summaryOut, { recursive: true, force: true });
+  }
+}
+
+async function runCargoSimIn(
+  command: "sim run" | "sim debug",
+  simPath: string,
+  options: RunOptions,
+  io: ResolvedCommandIO,
+  summaryOut: string | null
+): Promise<number> {
   const { stdout, stderr } = io;
   const json = options.json === true;
   const cwd = path.resolve(io.cwd, simPath);
@@ -779,6 +803,7 @@ async function runCargoSim(
   if (options.seed) args.push("--seed", options.seed);
   if (options.debug) args.push("--debug");
   if (options.out) args.push("--out", path.resolve(io.cwd, options.out));
+  else if (summaryOut) args.push("--out", summaryOut);
 
   // A sweep iteration is a seed at a coordinate: a debug replay of a sweep
   // runs its one seed as a one-value sweep at the coordinate `--at` names, so
@@ -914,7 +939,7 @@ async function runCargoSim(
     }
   }
 
-  const outDir = options.out ? path.resolve(io.cwd, options.out) : null;
+  const outDir = options.out ? path.resolve(io.cwd, options.out) : summaryOut;
   // Warn (never block) at `sim run`: evaluate the run-only honesty gates
   // (positive control + lifecycle) so authoring iterations get early feedback
   // without being stopped. Emit-time enforcement happens at `riptide assess`.
@@ -923,6 +948,16 @@ async function runCargoSim(
 
 
   if (!json) {
+    const runFile = outDir ? path.join(outDir, "guided-sim-run.json") : null;
+    if (command === "sim run" && runFile && existsSync(runFile)) {
+      const doc = JSON.parse(await readFile(runFile, "utf8")) as Parameters<typeof renderRunSummary>[0];
+      stderr("\n");
+      for (const line of renderRunSummary(doc)) stderr(`  ${line}\n`);
+      if (options.out) stderr(dim(`  artifact: ${runFile}\n`));
+      const seed = /^riptide sim failure iteration=\d+ seed=([0-9a-fA-F]+)/m.exec(run.log)?.[1];
+      const setup = run.code !== 0 && seed ? await setupFailure(outDir!, seed, cwd, simPath, options.flows) : undefined;
+      if (setup) stderr(chalk.red(`  ${setup.message}\n`) + dim(`  next: ${setup.next}\n`));
+    }
     if (firstErrored) {
       const headline = noneCompleted
         ? chalk.red(`riptide sim: all ${iterationCount} iterations errored, so the run has no evidence\n`)
