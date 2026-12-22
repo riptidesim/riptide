@@ -838,6 +838,7 @@ export interface IngestAssessmentOptions {
 /** Thrown when a required campaign artifact is missing or malformed (R4.4). */
 export type AssessmentIngestErrorCode =
   | "assess_no_evidence"
+  | "assess_run_not_surfaced"
   | "assess_artifact_unreadable"
   | "assess_artifact_malformed"
   | "assess_artifact_schema_mismatch"
@@ -955,6 +956,21 @@ export async function ingestAssessmentWorkspace(
 
   const evidence = await ingestCorrectnessEvidence(root);
   if (!evidence.guided_sim && evidence.runs.length === 0 && evidence.packs.length === 0) {
+    if (await fileExists(path.join(root, GUIDED_SIM_FILE))) {
+      // A single run folder, the natural thing to point at after `sim run --out`.
+      const label = options.campaignRootLabel ?? options.campaignRoot;
+      const inArtifacts =
+        path.basename(path.dirname(root)) === "artifacts" && path.basename(path.dirname(path.dirname(root))) === "sim";
+      const workspace = inArtifacts ? path.normalize(path.join(label, "..", "..", "..")) : undefined;
+      throw new AssessmentIngestError(
+        `${label} holds one guided-sim run, but not the surface an Assessment of a sweep reads (campaign-summary.json, risk-surface.json).`,
+        `build it with \`riptide sim surface ${label} --out ${label} --json\` (it needs a [sim.sweep] in the crate's Riptide.toml), then rerun \`riptide assess ${label} --json\`` +
+          (workspace
+            ? `; or assess the crate's runs without a sweep, as correctness evidence, with \`riptide assess ${workspace} --json\``
+            : ""),
+        "assess_run_not_surfaced"
+      );
+    }
     throw new AssessmentIngestError(
       `no assessable evidence was found under ${root}.`,
       "Point `riptide assess` at a campaign root (campaign-summary.json + risk-surface.json) or a workspace " +

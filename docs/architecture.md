@@ -339,7 +339,8 @@ text output without it is a debugging aid for contributors.
   `review_rerun_script_missing`, `review_rerun_script_invalid`,
   `review_failed`.
 - **`assess`**: `data` is the `assess-cli.v1` result. Failures:
-  `assess_no_evidence`, `assess_input_not_found`, `assess_input_unreadable`,
+  `assess_no_evidence`, `assess_run_not_surfaced` (a single run folder without
+  its surface), `assess_input_not_found`, `assess_input_unreadable`,
   `assess_input_invalid`, `assess_artifact_unreadable`, `assess_artifact_malformed`,
   `assess_artifact_schema_mismatch`, `assess_artifacts_inconsistent`,
   `assess_surface_digest_mismatch`, `assess_honesty_gates_blocked` (with

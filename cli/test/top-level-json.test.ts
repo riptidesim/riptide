@@ -379,6 +379,17 @@ test("assess --json: every known failure path carries a stable code and a next a
     1
   );
 
+  // A run folder straight from `sim run --out`, before `sim surface`, names both ways forward.
+  const unsurfaced = await guidedSimWorkspace(true);
+  const runOnly = assertFailure(
+    await drive(unsurfaced, (io) => runAssess(".riptide/sim/artifacts/smoke", { json: true }, io)),
+    "assess",
+    "assess_run_not_surfaced",
+    1
+  );
+  assert.match(String(runOnly.error?.next), /`riptide sim surface \.riptide\/sim\/artifacts\/smoke --out \.riptide\/sim\/artifacts\/smoke --json`/);
+  assert.match(String(runOnly.error?.next), /`riptide assess \.riptide --json`$/);
+
   const cwd = await surfaced(true);
   assertFailure(
     await drive(cwd, (io) => runAssess(".riptide", { json: true, input: "missing.json" }, io)),
