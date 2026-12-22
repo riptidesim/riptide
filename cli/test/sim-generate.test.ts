@@ -1002,9 +1002,17 @@ test("generate warns about a trigger whose observation nothing provides, before 
   );
   await writeFile(flows, current);
 
-  // A key the author's flows.rs observes by hand is provided.
-  await writeFile(flows, `${await readFile(flows, "utf8")}\n// .observe("price", ObservationValue::UInt(1))\n`);
+  // A key a comment in flows.rs names is still observed by nothing.
+  await writeFile(flows, `${current}\n// .observe("price", ObservationValue::UInt(1))\n`);
   await writeFile(adapter, withTrigger("price"));
+  const commented = await generateQuiet(root, adapter);
+  assert.equal(commented.warnings.filter((warning) => warning.includes("which nothing observes")).length, 1, commented.warnings.join("\n"));
+
+  // A key the author's flows.rs observes by hand is provided.
+  await writeFile(
+    flows,
+    `${current}\nfn observe_price(builder: ObservationBuilder) -> ObservationBuilder {\n    builder.observe("price", ObservationValue::UInt(1))\n}\n`
+  );
   const byHand = await generateQuiet(root, adapter);
   assert.deepEqual(byHand.warnings.filter((warning) => warning.includes("which nothing observes")), []);
 });

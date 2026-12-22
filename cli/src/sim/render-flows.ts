@@ -173,12 +173,14 @@ export function unobservedTriggers(
   flowsSource: string
 ): Array<{ persona: string; condition: string; key: string; reason: "unread" | "flows_predates" }> {
   const read = new Set(declaredObservationReads(adapter, idl).reads.map((entry) => entry.name));
-  const passedOn = flowsSource.includes("declared_observations");
+  // A comment that names a key or the builder provides nothing.
+  const code = flowsSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+  const passedOn = code.includes("declared_observations");
   const found: Array<{ persona: string; condition: string; key: string; reason: "unread" | "flows_predates" }> = [];
   for (const [persona, definition] of Object.entries(adapter.personas).sort(([a], [b]) => compareCodePoints(a, b))) {
     for (const trigger of definition.triggers ?? []) {
       const key = trigger.if.trim().split(/\s+/)[0]!;
-      if (flowsSource.includes(JSON.stringify(key)) || (read.has(key) && passedOn)) continue;
+      if (code.includes(JSON.stringify(key)) || (read.has(key) && passedOn)) continue;
       found.push({ persona, condition: trigger.if, key, reason: read.has(key) ? "flows_predates" : "unread" });
     }
   }
