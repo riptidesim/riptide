@@ -1400,7 +1400,7 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
   const campaign = resolveCampaignReference(summary);
   const totals = resolveTotals(summary);
   const highlights = surfaceHighlights(surface);
-  const verdict = resolveVerdict(summary, surface, highlights, inputs.verdict);
+  const verdict = withoutUnprovenSend(summary, resolveVerdict(summary, surface, highlights, inputs.verdict));
   const riskPlan = resolveRiskPlan(summary, inputs.riskPlan);
   const scope = resolveScope(summary, surface, riskPlan);
   const coverage = inputs.coverage
@@ -2453,6 +2453,25 @@ function surfaceHighlights(surface: RiskSurfaceDocument): AssessmentSurfaceHighl
     safe_region_status: surface.safe_region.status,
     safe_region_threshold: roundNumber(surface.safe_region.threshold),
     safe_region_bounds: surface.safe_region.bounds
+  };
+}
+
+/**
+ * A sweep's summary that records no run provenance cannot be sent, whether
+ * the verdict was derived or declared: nothing ties its surface to the crate,
+ * programs and sources that produced it, so no one can check the Assessment
+ * describes the sim that exists. It is blocked until rerun with provenance.
+ */
+function withoutUnprovenSend(summary: CampaignSummaryJson, verdict: AssessmentVerdictBlock): AssessmentVerdictBlock {
+  if (verdict.value !== "ready_to_send" || !isGuidedSimDerived(summary) || summary.guided_sim_provenance) return verdict;
+  return {
+    value: "blocked",
+    source: "derived",
+    rationale:
+      `${verdict.rationale} It cannot be sent: the sweep's ${CAMPAIGN_SUMMARY_FILE} records no run provenance ` +
+      "(the run had no `--out`, or an older CLI surfaced it), so nothing ties the surface to the crate, programs and " +
+      "sources that produced it. Rerun `riptide sim run <crate> --out <run> --json` and `riptide sim surface <run> " +
+      "--out <dir> --json`, then assess again."
   };
 }
 
