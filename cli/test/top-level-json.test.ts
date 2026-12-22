@@ -379,7 +379,8 @@ test("assess --json: every known failure path carries a stable code and a next a
     1
   );
 
-  // A run folder straight from `sim run --out`, before `sim surface`, names both ways forward.
+  // A sweep's run folder straight from `sim run --out`, before `sim surface`, names the surface step,
+  // and never offers the workspace as a way round it.
   const unsurfaced = await guidedSimWorkspace(true);
   const runOnly = assertFailure(
     await drive(unsurfaced, (io) => runAssess(".riptide/sim/artifacts/smoke", { json: true }, io)),
@@ -388,7 +389,17 @@ test("assess --json: every known failure path carries a stable code and a next a
     1
   );
   assert.match(String(runOnly.error?.next), /`riptide sim surface \.riptide\/sim\/artifacts\/smoke --out \.riptide\/sim\/artifacts\/smoke --json`/);
-  assert.match(String(runOnly.error?.next), /`riptide assess \.riptide --json`$/);
+  assert.doesNotMatch(String(runOnly.error?.next), /riptide assess \.riptide /);
+
+  // The workspace holding that sweep (iteration 3 breaks `solvency`) is not rated as one passed run.
+  const asRun = assertFailure(
+    await drive(unsurfaced, (io) => runAssess(".riptide", { json: true }, io)),
+    "assess",
+    "assess_sweep_needs_surface",
+    1
+  );
+  assert.match(String(asRun.error?.message), /a sweep's run document reads passed even when its cells fail/);
+  assert.match(String(asRun.error?.next), /`riptide sim surface \.riptide\/sim\/artifacts\/smoke --out \.riptide\/sim\/artifacts\/smoke --json`/);
 
   // A surface whose crate changed after its run describes a sim that no longer exists.
   const edited = await surfaced(true);

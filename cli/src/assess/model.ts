@@ -645,6 +645,13 @@ export interface GuidedSimRunIteration {
   service_ticks: number;
   error: string | null;
   panic: boolean;
+  /** The swept coordinates of this iteration; absent or empty outside a sweep. */
+  parameters?: Record<string, number>;
+}
+
+/** Whether a run document is a sweep: some iteration carries a swept coordinate. */
+function isSweepRun(doc: GuidedSimRunDocument): boolean {
+  return (doc.iterations ?? []).some((iteration) => Object.keys(iteration.parameters ?? {}).length > 0);
 }
 
 /** One optional guided-sim trace step, when the artifact carries per-flow counters. */
@@ -840,6 +847,7 @@ export interface IngestAssessmentOptions {
 export type AssessmentIngestErrorCode =
   | "assess_no_evidence"
   | "assess_run_not_surfaced"
+  | "assess_sweep_needs_surface"
   | "assess_evidence_stale"
   | "assess_artifact_unreadable"
   | "assess_artifact_malformed"
@@ -994,14 +1002,17 @@ export async function ingestAssessmentWorkspace(
     return ingestAssessment(options);
   }
 
-  const evidence = await ingestCorrectnessEvidence(root);
+  const evidence = await ingestCorrectnessEvidence(root, options.campaignRootLabel ?? options.campaignRoot);
   if (!evidence.guided_sim && evidence.runs.length === 0 && evidence.packs.length === 0) {
     if (await fileExists(path.join(root, GUIDED_SIM_FILE))) {
       // A single run folder, the natural thing to point at after `sim run --out`.
       const label = options.campaignRootLabel ?? options.campaignRoot;
       const inArtifacts =
         path.basename(path.dirname(root)) === "artifacts" && path.basename(path.dirname(path.dirname(root))) === "sim";
-      const workspace = inArtifacts ? path.normalize(path.join(label, "..", "..", "..")) : undefined;
+      const swept = isSweepRun(
+        parseJson<GuidedSimRunDocument>(await readFile(path.join(root, GUIDED_SIM_FILE), "utf8"), GUIDED_SIM_FILE)
+      );
+      const workspace = inArtifacts && !swept ? path.normalize(path.join(label, "..", "..", "..")) : undefined;
       throw new AssessmentIngestError(
         `${label} holds one guided-sim run, but not the surface an Assessment of a sweep reads (campaign-summary.json, risk-surface.json).`,
         `build it with \`riptide sim surface ${label} --out ${label} --json\` (it needs a [sim.sweep] in the crate's Riptide.toml), then rerun \`riptide assess ${label} --json\`` +
@@ -1034,9 +1045,9 @@ export async function ingestAssessmentWorkspace(
  * packs. Pure I/O over already-written artifacts; missing pieces are simply
  * absent, not errors (the caller decides whether the bundle is empty).
  */
-async function ingestCorrectnessEvidence(root: string): Promise<AssessmentCorrectnessEvidence> {
+async function ingestCorrectnessEvidence(root: string, label: string): Promise<AssessmentCorrectnessEvidence> {
   const [guided_sim, runs, packs] = await Promise.all([
-    ingestGuidedSimEvidence(root),
+    ingestGuidedSimEvidence(root, label),
     ingestRunEvidence(root),
     ingestPackEvidence(root)
   ]);
@@ -1048,7 +1059,7 @@ async function ingestCorrectnessEvidence(root: string): Promise<AssessmentCorrec
  * (e.g. a smoke run plus the main run), the one with the most flows wins, with a
  * label tie-break, so the choice — and the resulting hash — is deterministic.
  */
-async function ingestGuidedSimEvidence(root: string): Promise<AssessmentGuidedSimEvidence | null> {
+async function ingestGuidedSimEvidence(root: string, label: string): Promise<AssessmentGuidedSimEvidence | null> {
   const artifactsDir = path.join(root, SIM_ARTIFACTS_DIR);
   let entries: Dirent[];
   try {
@@ -1067,6 +1078,7 @@ async function ingestGuidedSimEvidence(root: string): Promise<AssessmentGuidedSi
       continue;
     }
     const doc = parseJson<GuidedSimRunDocument>(raw, GUIDED_SIM_FILE);
+    if (isSweepRun(doc)) await refuseSweepAsRun(label, path.join(artifactsDir, entry.name), entry.name);
     validateGuidedSimRun(doc, entry.name);
     candidates.push({
       label: entry.name,
@@ -1083,6 +1095,24 @@ async function ingestGuidedSimEvidence(root: string): Promise<AssessmentGuidedSi
     path: chosen.relPath,
     sha256: chosen.sha256
   });
+}
+
+/**
+ * A sweep is never read as one run: its run document says `passed` once every
+ * coordinate ran, failing cells included, so only its surface and the gates
+ * over it can rate it.
+ */
+async function refuseSweepAsRun(workspace: string, runDir: string, runName: string): Promise<never> {
+  const dir = path.posix.join(workspace.split(path.sep).join("/"), SIM_ARTIFACTS_DIR.split(path.sep).join("/"), runName);
+  const surfaced = await fileExists(path.join(runDir, CAMPAIGN_SUMMARY_FILE));
+  throw new AssessmentIngestError(
+    `${workspace} holds the sweep ${dir}, which is assessed from its surface, ` +
+      "not as one run: a sweep's run document reads passed even when its cells fail.",
+    surfaced
+      ? `assess the sweep with \`riptide assess ${dir} --json\``
+      : `build its surface with \`riptide sim surface ${dir} --out ${dir} --json\`, then run \`riptide assess ${dir} --json\``,
+    "assess_sweep_needs_surface"
+  );
 }
 
 /** Read run-collection.json (if present) into one run-evidence row per scenario. */
