@@ -4,7 +4,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -199,6 +199,30 @@ test("a sweep whose every iteration broke an Error invariant is evidence, not a 
   );
   assert.equal(envelope.ok, true, JSON.stringify(envelope.error));
   assert.deepEqual(envelope.data!.errored_iterations, []);
+});
+
+test("a sweep run without --out still counts an invariant breach as evidence", async () => {
+  // Without --out the run document goes to a temporary folder; the breaches are read from it.
+  const fires = JSON.stringify({
+    iterations: [0, 1].map((iteration) => ({ iteration, seed: `ab${iteration}`, status: "failed", invariant_fires: ["solvent"] }))
+  });
+  const main = erroringSweepMain([0, 1])
+    .replace(
+      "fn main() {",
+      'fn main() {\n    let argv: Vec<String> = std::env::args().collect();\n' +
+        '    let out = argv.iter().position(|a| a == "--out").map(|i| argv[i + 1].clone()).expect("--out");\n' +
+        '    std::fs::create_dir_all(&out).unwrap();\n' +
+        '    std::fs::write(std::path::Path::new(&out).join("guided-sim-run.json"), ' +
+        JSON.stringify(fires) +
+        ").unwrap();"
+    )
+    .replaceAll("init failed: airdrop exceeds admin balance", "invariant `solvent` violated at tick 0");
+  const cwd = await sweepCrate(main);
+  const { envelope } = await drive(cwd, (io) => runSimRun(".riptide/sim", { json: true }, io));
+  assert.equal(envelope.ok, true, JSON.stringify(envelope.error));
+  assert.deepEqual(envelope.data!.errored_iterations, []);
+  assert.equal(envelope.data!.out, null, "the temporary folder is not reported");
+  assert.deepEqual(await readdir(path.join(cwd, ".riptide", "sim", "target")).then((names) => names.filter((name) => name.startsWith("riptide-run-"))), []);
 });
 
 test("sim run on a sweep lists the iterations that errored", async () => {

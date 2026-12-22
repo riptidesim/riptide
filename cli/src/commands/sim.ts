@@ -740,11 +740,12 @@ async function runCargoSim(
   options: RunOptions,
   io: ResolvedCommandIO
 ): Promise<number> {
-  // A person running without --out still gets the run summarized: the runner
-  // writes its document to a folder removed once the summary is printed.
-  // It sits in the crate's target folder, beside the build, not in a shared /tmp.
+  // A run without --out still writes its document, to a folder removed once
+  // the run is reported: the summary, the gates and which iterations broke an
+  // invariant are read from it. It sits in the crate's target folder, beside
+  // the build, not in a shared /tmp.
   let summaryOut: string | null = null;
-  if (command === "sim run" && options.json !== true && options.firingCheck !== true && !options.out) {
+  if (command === "sim run" && options.firingCheck !== true && !options.out) {
     const target = path.resolve(io.cwd, simPath, "target");
     await mkdir(target, { recursive: true });
     summaryOut = await mkdtemp(path.join(target, "riptide-run-"));
@@ -915,7 +916,8 @@ async function runCargoSimIn(
   // even when no iteration completed: an errored iteration is a broken sim,
   // not a point on the surface. One stopped by an invariant it broke is not
   // errored: that breach is the evidence the run exists to find.
-  const breached = provenanceDir ? await breachedIterations(provenanceDir) : new Set<number>();
+  const runDir = options.out ? path.resolve(io.cwd, options.out) : summaryOut;
+  const breached = runDir ? await breachedIterations(runDir) : new Set<number>();
   const errored =
     command === "sim run" && run.code === 0 && !firingCheck
       ? erroredIterations(run.log, simPath, options.flows).filter((entry) => !breached.has(entry.iteration))
@@ -957,7 +959,9 @@ async function runCargoSimIn(
     }
   }
 
-  const outDir = options.out ? path.resolve(io.cwd, options.out) : summaryOut;
+  const outDir = runDir;
+  // The folder an envelope names: a temporary one is gone once the run is reported.
+  const reportedOut = options.out ? outDir : null;
   // Warn (never block) at `sim run`: evaluate the run-only honesty gates
   // (positive control + lifecycle) so authoring iterations get early feedback
   // without being stopped. Emit-time enforcement happens at `riptide assess`.
@@ -1029,13 +1033,13 @@ async function runCargoSimIn(
   if (run.code !== 0) {
     const data = {
       crate: cwd,
-      out: outDir,
+      out: reportedOut,
       failing_seed: failingSeed ?? null,
       failing_coordinate: failingCoordinate.length > 0 ? Object.fromEntries(failingCoordinate) : null,
       log_tail: tailLines(run.log, LOG_TAIL_LINES)
     };
     if (!failingSeed) return fail(runnerFailure(run, command, simPath), run.code, data);
-    const setup = provenanceDir ? await setupFailure(provenanceDir, failingSeed, cwd, simPath, options.flows) : undefined;
+    const setup = runDir ? await setupFailure(runDir, failingSeed, cwd, simPath, options.flows) : undefined;
     if (setup) return fail(setup, run.code, data);
     const atFlags = failingCoordinate.map(([name, value]) => ` --at ${name}=${value}`).join("");
     return fail(
@@ -1050,10 +1054,8 @@ async function runCargoSimIn(
   }
 
   if (noneCompleted) {
-    const setup = provenanceDir
-      ? await setupFailure(provenanceDir, firstErrored.seed, cwd, simPath, options.flows)
-      : undefined;
-    if (setup) return fail(setup, 1, { crate: cwd, out: outDir, errored_iterations: errored });
+    const setup = runDir ? await setupFailure(runDir, firstErrored.seed, cwd, simPath, options.flows) : undefined;
+    if (setup) return fail(setup, 1, { crate: cwd, out: reportedOut, errored_iterations: errored });
     return fail(
       {
         code: "sim_run_no_iteration_completed",
@@ -1061,14 +1063,14 @@ async function runCargoSimIn(
         next: `replay it with \`${firstErrored.replay}\`, repair the init or flow its log names, then rerun \`riptide sim run ${simPath} --json\``
       },
       1,
-      { crate: cwd, out: outDir, errored_iterations: errored }
+      { crate: cwd, out: reportedOut, errored_iterations: errored }
     );
   }
   stdout(
     renderEnvelope(
       successEnvelope("sim run", {
         crate: cwd,
-        out: outDir,
+        out: reportedOut,
         errored_iterations: errored,
         sweep: sweep
           ? { axes: sweepAxes(sweep), seeds_per_value: sweep.seedsPerValue }

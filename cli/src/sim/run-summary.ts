@@ -23,6 +23,7 @@ interface Iteration {
   seed?: string;
   status?: string;
   error?: string | null;
+  invariant_fires?: string[];
   first_failure?: { stage?: string; failure_message?: string } | null;
   tx_outcomes?: TxOutcome[];
   skip_reasons?: SkipReason[];
@@ -34,7 +35,12 @@ export function renderRunSummary(doc: { iterations?: Iteration[]; flows_per_iter
   const lines: string[] = [];
   const statuses = new Map<string, number>();
   for (const iteration of iterations) {
-    const status = iteration.error ? "errored" : (iteration.status ?? "unknown");
+    // An iteration an invariant stopped is what the run exists to find, not a broken sim.
+    const status = (iteration.invariant_fires ?? []).length > 0
+      ? "breached an invariant"
+      : iteration.error
+        ? "errored"
+        : (iteration.status ?? "unknown");
     statuses.set(status, (statuses.get(status) ?? 0) + 1);
   }
   const verdict = [...statuses.entries()].map(([status, count]) => `${count} ${status}`).join(", ");

@@ -56,3 +56,14 @@ test("a failed run leads with its first failure, and a run that sent nothing say
     "sent: nothing — no flow sent a transaction"
   ]);
 });
+
+test("an iteration an invariant stopped is counted as a breach, not as an errored sim", () => {
+  const lines = renderRunSummary({
+    flows_per_iteration: 2,
+    iterations: [
+      { iteration: 0, status: "failed", error: "invariant `solvent` violated at tick 0", invariant_fires: ["solvent"], tx_outcomes: [] },
+      { iteration: 1, status: "passed", error: "init panicked", tx_outcomes: [] }
+    ]
+  });
+  assert.equal(lines[0], "2 iterations × 2 flows: 1 breached an invariant, 1 errored");
+});
