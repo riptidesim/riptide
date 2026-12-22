@@ -104,6 +104,8 @@ export interface ObservationRead {
   account: string;
   isAgent: boolean;
   layout: { offset: number; width: number; signed: boolean };
+  /** A shared role the recipe binds per actor: each actor reads the account its bindings give it. */
+  bound?: boolean;
   /** An account that does not exist reads as 0 (`missing = "zero"`), rather than leaving the observation unavailable. */
   missingZero: boolean;
 }
@@ -184,10 +186,18 @@ export function unobservedTriggers(
 }
 
 function renderDeclaredObservations(reads: ObservationRead[]): string {
-  const accounts = [...new Map(reads.map((read) => [read.account, read.isAgent])).entries()];
+  const accounts = [...new Map(reads.map((read) => [read.account, read])).entries()];
   const captures = accounts
-    .map(([account, isAgent]) =>
-      isAgent
+    .map(([account, { isAgent, bound }]) =>
+      bound
+        ? `    let obs_${rustIdent(account)} = sim.accounts.${rustIdent(account)}.try_get(${rustStr(account)});
+    let obs_${rustIdent(account)}_bound: BTreeMap<String, Pubkey> = sim
+        .agents
+        .iter()
+        .zip(sim.actors.iter())
+        .filter_map(|(agent, actor)| sim.bindings.slot(actor, ${rustStr(account)}).map(|account| (agent.agent_id.clone(), account)))
+        .collect();`
+        : isAgent
         ? `    let obs_${rustIdent(account)}: BTreeMap<String, Pubkey> = sim
         .agents
         .iter()
@@ -199,7 +209,11 @@ function renderDeclaredObservations(reads: ObservationRead[]): string {
     .join("\n");
   const observes = reads
     .map((read) => {
-      const address = read.isAgent ? `obs_${rustIdent(read.account)}.get(&agent.agent_id).copied()` : `obs_${rustIdent(read.account)}`;
+      const address = read.isAgent
+        ? `obs_${rustIdent(read.account)}.get(&agent.agent_id).copied()`
+        : read.bound
+          ? `obs_${rustIdent(read.account)}_bound.get(&agent.agent_id).copied().or(obs_${rustIdent(read.account)})`
+          : `obs_${rustIdent(read.account)}`;
       const [helper, variant] = read.layout.signed ? ["observed_int", "Int"] : ["observed_uint", "UInt"];
       const absent = read.missingZero
         ? `builder.observe(${rustStr(read.name)}, ObservationValue::${variant}(0))`
@@ -216,14 +230,16 @@ function renderDeclaredObservations(reads: ObservationRead[]): string {
   const closure =
     reads.length === 0
       ? "    move |_world, _agent| ObservationBuilder::new(1)"
-      : `    move |world, ${reads.some((read) => read.isAgent) ? "agent" : "_agent"}| {
+      : `    move |world, ${reads.some((read) => read.isAgent || read.bound) ? "agent" : "_agent"}| {
         let mut builder = ObservationBuilder::new(1);
 ${observes}
         builder
     }`;
   return `/// The observations the adapter reads from accounts (\`[observations.<name>]
 /// from = "<role>.<field>"\`), as a builder flows.rs \`observe\` adds its own to.
-/// A per-actor role reads the deciding actor's account. An account that does
+/// A per-actor role reads the deciding actor's account, and so does a shared
+/// role the recipe binds: the account the actor's bindings give it, else the
+/// export. An account that does
 /// not exist (closed, or never created) leaves the observation unavailable,
 /// so no trigger on it fires, unless the adapter says it reads as 0
 /// (\`missing = "zero"\`); one too short for the field is left out, so a
@@ -247,7 +263,12 @@ fn observed_int(world: &World, addr: &Pubkey, offset: usize, width: usize) -> Op
 /** The generated half of the sim crate, `src/executor.rs`. See {@link renderFlows}. */
 export function renderExecutor(adapter: Adapter, idl: GenericIdl): string {
   const model = analyzeExecutor(adapter, idl);
-  return model ? assembleExecutor(model, declaredObservationReads(adapter, idl).reads) : renderExecutorStub();
+  if (!model) return renderExecutorStub();
+  const boundSlots = new Set((adapter.genesis?.bindings ?? []).flatMap((binding) => Object.keys(binding.accounts)));
+  const reads = declaredObservationReads(adapter, idl).reads.map((read) =>
+    !read.isAgent && boundSlots.has(read.account) ? { ...read, bound: true } : read
+  );
+  return assembleExecutor(model, reads);
 }
 
 interface ExecutorModel {

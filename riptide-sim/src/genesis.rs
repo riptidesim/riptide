@@ -64,6 +64,19 @@ impl Bindings {
             .copied()
     }
 
+    /// The account every binding of `actor` gives `slot`, whatever the
+    /// instruction: what an observation of that role reads for the actor.
+    /// None when no binding gives it one, or two give it different accounts.
+    pub fn slot(&self, actor: &Pubkey, slot: &str) -> Option<Pubkey> {
+        let mut found = self
+            .accounts
+            .iter()
+            .filter(|((bound, _, name), _)| bound == actor && name == slot)
+            .map(|(_, account)| *account);
+        let first = found.next()?;
+        found.all(|account| account == first).then_some(first)
+    }
+
     /// A binding of a slot the IDL derives must name the account derived from
     /// the others; one that does not is a recipe that contradicts the program.
     pub fn check_derived(
@@ -396,6 +409,20 @@ mod tests {
             swept::<u64>(&world, "taker_fundng_pct", "1", "150").unwrap_err().to_string(),
             "the recipe reads the sweep axis `taker_fundng_pct`, but this run sweeps taker_funding_pct: name `taker_fundng_pct` in [sim.sweep] in Riptide.toml, or fix the recipe's `sweep`"
         );
+    }
+
+    #[test]
+    fn an_actor_s_bound_account_for_a_slot_is_the_one_every_binding_agrees_on() {
+        let (ben, dan) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let (offer, other) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut bindings = Bindings::default();
+        bindings.bind(ben, "ben", "take_offer", "offer", offer);
+        assert_eq!(bindings.slot(&ben, "offer"), Some(offer));
+        assert_eq!(bindings.slot(&dan, "offer"), None, "another actor");
+        bindings.bind(ben, "ben", "refund_offer", "offer", offer);
+        assert_eq!(bindings.slot(&ben, "offer"), Some(offer), "whatever the instruction");
+        bindings.bind(ben, "ben", "close_offer", "offer", other);
+        assert_eq!(bindings.slot(&ben, "offer"), None, "two bindings disagree");
     }
 
     #[test]
