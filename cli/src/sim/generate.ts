@@ -20,7 +20,7 @@ import {
 } from "./setup-gaps.js";
 import { renderBootstrapManifest } from "./render-manifest.js";
 import { renderInvariants, renderSemantics, renderViolations, uncheckedInvariants } from "./render-invariants.js";
-import { argLiteralProblems, declaredObservationReads, renderExecutor, unobservedTriggers, renderFlows, renderFlowsStub, renderRecipeFlows } from "./render-flows.js";
+import { argLiteralProblems, declaredObservationReads, partlyBoundObservations, renderExecutor, unobservedTriggers, renderFlows, renderFlowsStub, renderRecipeFlows } from "./render-flows.js";
 import { compileRecipe } from "./render-genesis.js";
 import { generationFingerprint, writeGeneratedFrom } from "./generated-from.js";
 import { recipeIdlProblems } from "./recipe-idl.js";
@@ -299,6 +299,11 @@ export async function generateSim(
   for (const { persona, condition, key } of unobserved.filter((entry) => entry.reason === "unread")) {
     warnings.push(
       `persona \`${persona}\`'s trigger \`${condition}\` compares \`${key}\`, which nothing observes, so the first flow it decides in fails: declare \`[observations.${key}] type = "uint", from = "<account>.<field>"\` in the adapter, or add \`.observe("${key}", ..)\` in flows.rs \`observe\``
+    );
+  }
+  for (const { role, unbound } of partlyBoundObservations(resolved.adapter, idl)) {
+    warnings.push(
+      `an observation reads [accounts].${role}, which [[genesis.bindings]] give some actors but not ${unbound.map((id) => `\`${id}\``).join(", ")}: they read its export, which may be another actor's account; bind \`${role}\` for them too`
     );
   }
   const notPassedOn = [...new Set(unobserved.filter((entry) => entry.reason === "flows_predates").map((entry) => `\`${entry.key}\``))];

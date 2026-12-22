@@ -64,17 +64,18 @@ impl Bindings {
             .copied()
     }
 
-    /// The account every binding of `actor` gives `slot`, whatever the
-    /// instruction: what an observation of that role reads for the actor.
-    /// None when no binding gives it one, or two give it different accounts.
-    pub fn slot(&self, actor: &Pubkey, slot: &str) -> Option<Pubkey> {
+    /// What the bindings of `actor` give `slot`, whatever the instruction:
+    /// what an observation of that role reads for the actor. None when no
+    /// binding names the slot; `Some(None)` when two name different accounts,
+    /// so no one account is the actor's.
+    pub fn slot(&self, actor: &Pubkey, slot: &str) -> Option<Option<Pubkey>> {
         let mut found = self
             .accounts
             .iter()
             .filter(|((bound, _, name), _)| bound == actor && name == slot)
             .map(|(_, account)| *account);
         let first = found.next()?;
-        found.all(|account| account == first).then_some(first)
+        Some(found.all(|account| account == first).then_some(first))
     }
 
     /// A binding of a slot the IDL derives must name the account derived from
@@ -417,16 +418,20 @@ mod tests {
         let (offer, other) = (Pubkey::new_unique(), Pubkey::new_unique());
         let mut bindings = Bindings::default();
         bindings.bind(ben, "ben", "take_offer", "offer", offer);
-        assert_eq!(bindings.slot(&ben, "offer"), Some(offer));
+        assert_eq!(bindings.slot(&ben, "offer"), Some(Some(offer)));
         assert_eq!(bindings.slot(&dan, "offer"), None, "another actor");
         bindings.bind(ben, "ben", "refund_offer", "offer", offer);
         assert_eq!(
             bindings.slot(&ben, "offer"),
-            Some(offer),
+            Some(Some(offer)),
             "whatever the instruction"
         );
         bindings.bind(ben, "ben", "close_offer", "offer", other);
-        assert_eq!(bindings.slot(&ben, "offer"), None, "two bindings disagree");
+        assert_eq!(
+            bindings.slot(&ben, "offer"),
+            Some(None),
+            "two bindings disagree"
+        );
     }
 
     #[test]

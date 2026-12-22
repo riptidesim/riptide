@@ -162,6 +162,29 @@ export function declaredObservationReads(adapter: Adapter, idl: GenericIdl): { r
 }
 
 /**
+ * Shared roles an observation reads that the recipe binds for some actors but
+ * not others: those others read the role's export, which may be another
+ * actor's account (Carla's derived vault read as Ana's exported one).
+ */
+export function partlyBoundObservations(adapter: Adapter, idl: GenericIdl): Array<{ role: string; unbound: string[] }> {
+  const genesis = adapter.genesis;
+  if (!genesis || genesis.bindings.length === 0) return [];
+  const roles = new Set(
+    declaredObservationReads(adapter, idl)
+      .reads.filter((read) => !read.isAgent)
+      .map((read) => read.account)
+  );
+  const found: Array<{ role: string; unbound: string[] }> = [];
+  for (const role of [...roles].sort(compareCodePoints)) {
+    const bound = new Set(genesis.bindings.filter((binding) => role in binding.accounts).map((binding) => binding.actor));
+    if (bound.size === 0) continue;
+    const unbound = genesis.actors.map((actor) => actor.id).filter((id) => !bound.has(id));
+    if (unbound.length > 0) found.push({ role, unbound });
+  }
+  return found;
+}
+
+/**
  * Persona triggers whose observation nothing provides: flows.rs never names
  * it, and the generated sim does not read it (`unread`) or reads it but a
  * flows.rs from before `declared_observations` never passes it on
@@ -196,7 +219,7 @@ function renderDeclaredObservations(reads: ObservationRead[]): string {
     .map(([account, { isAgent, bound }]) =>
       bound
         ? `    let obs_${rustIdent(account)} = sim.accounts.${rustIdent(account)}.try_get(${rustStr(account)});
-    let obs_${rustIdent(account)}_bound: BTreeMap<String, Pubkey> = sim
+    let obs_${rustIdent(account)}_bound: BTreeMap<String, Option<Pubkey>> = sim
         .agents
         .iter()
         .zip(sim.actors.iter())
@@ -217,13 +240,20 @@ function renderDeclaredObservations(reads: ObservationRead[]): string {
       const address = read.isAgent
         ? `obs_${rustIdent(read.account)}.get(&agent.agent_id).copied()`
         : read.bound
-          ? `obs_${rustIdent(read.account)}_bound.get(&agent.agent_id).copied().or(obs_${rustIdent(read.account)})`
+          ? `obs_${rustIdent(read.account)}_bound.get(&agent.agent_id).copied().unwrap_or(obs_${rustIdent(read.account)})`
           : `obs_${rustIdent(read.account)}`;
+      // Bindings that disagree about the role give the actor no one account to read.
+      const ambiguous = read.bound
+        ? `        if obs_${rustIdent(read.account)}_bound.get(&agent.agent_id) == Some(&None) {
+            builder = builder.unavailable(${rustStr(read.name)});
+        }
+`
+        : "";
       const [helper, variant] = read.layout.signed ? ["observed_int", "Int"] : ["observed_uint", "UInt"];
       const absent = read.missingZero
         ? `builder.observe(${rustStr(read.name)}, ObservationValue::${variant}(0))`
         : `builder.unavailable(${rustStr(read.name)})`;
-      return `        if let Some(addr) = ${address} {
+      return `${ambiguous}        if let Some(addr) = ${address} {
             if world.get_account(&addr).is_none() {
                 builder = ${absent};
             } else if let Some(value) = ${helper}(world, &addr, ${read.layout.offset}, ${read.layout.width}) {
@@ -244,7 +274,7 @@ ${observes}
 /// from = "<role>.<field>"\`), as a builder flows.rs \`observe\` adds its own to.
 /// A per-actor role reads the deciding actor's account, and so does a shared
 /// role the recipe binds: the account the actor's bindings give it, else the
-/// export. An account that does
+/// export, and nothing when its bindings name different accounts. An account that does
 /// not exist (closed, or never created) leaves the observation unavailable,
 /// so no trigger on it fires, unless the adapter says it reads as 0
 /// (\`missing = "zero"\`); one too short for the field is left out, so a

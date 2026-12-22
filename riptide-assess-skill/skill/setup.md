@@ -343,7 +343,10 @@ type = "uint", from = "vault.amount"` reads the `vault` role's `amount` through
 its decoder or the IDL layout. A per-actor role (`kind = "agent"`) reads the
 deciding actor's own account, and so does a shared role the recipe binds:
 the account the actor's `[[genesis.bindings]]` give that slot, else the
-export. While an account does not exist (never
+export. Bind that slot for every actor whose trigger reads it: `generate`
+warns about actors left reading the export, which may be another actor's
+account, and when an actor's bindings name two accounts for it the
+observation is unavailable. While an account does not exist (never
 created, or closed) its observation is unavailable and no trigger on it
 fires; add `missing = "zero"` when a missing account means 0, as a token
 balance does.

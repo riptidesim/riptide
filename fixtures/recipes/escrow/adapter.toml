@@ -168,8 +168,8 @@ accounts = { maker = "carla", offer = "@offer[carla].offer", vault = "@offer[car
 [[genesis.bindings]]
 actor = "ana"
 instruction = "refund_offer"
-accounts = { offer = "@offer[ana].offer" }
+accounts = { offer = "@offer[ana].offer", vault = "@offer[ana].vault" }
 [[genesis.bindings]]
 actor = "carla"
 instruction = "refund_offer"
-accounts = { offer = "@offer[carla].offer" }
+accounts = { offer = "@offer[carla].offer", vault = "@offer[carla].vault" }
