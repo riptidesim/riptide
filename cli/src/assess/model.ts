@@ -935,7 +935,15 @@ export async function ingestAssessment(options: IngestAssessmentOptions): Promis
  */
 async function refuseStaleGuidedSim(root: string, summary: CampaignSummaryJson, label: string): Promise<void> {
   const provenance = summary.guided_sim_provenance;
-  if (summary.guided_sim_crate === undefined || !provenance || provenance.schema_version !== RUN_PROVENANCE_SCHEMA) return;
+  if (provenance && provenance.schema_version !== RUN_PROVENANCE_SCHEMA) {
+    // Only a summary from before provenance existed goes unchecked; one this CLI cannot read is not that.
+    throw new AssessmentIngestError(
+      `${label}'s ${CAMPAIGN_SUMMARY_FILE} records run provenance as ${JSON.stringify(provenance.schema_version)}, not ${JSON.stringify(RUN_PROVENANCE_SCHEMA)}, so whether its sim crate still matches the run cannot be checked.`,
+      `rebuild the surface with this CLI: \`riptide sim surface <run> --out ${label} --json\`, then rerun \`riptide assess ${label} --json\``,
+      "assess_artifact_schema_mismatch"
+    );
+  }
+  if (summary.guided_sim_crate === undefined || !provenance) return;
   const crateDir = path.resolve(root, summary.guided_sim_crate);
   const crate = path.normalize(path.join(label, summary.guided_sim_crate));
   let what: string | undefined;

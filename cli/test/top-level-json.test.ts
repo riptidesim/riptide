@@ -413,6 +413,20 @@ test("assess --json: every known failure path carries a stable code and a next a
   assert.match(String(stale.error?.message), /an input of the sim crate \.riptide\/sim changed after the run/);
   assert.match(String(stale.error?.next), /`riptide sim run \.riptide\/sim --out <run> --json`/);
 
+  // Provenance this CLI cannot read is refused, not skipped like a summary from before provenance.
+  const future = await surfaced(true);
+  const summaryFile = path.join(future, ".riptide", "campaign-summary.json");
+  const futureSummary = JSON.parse(await readFile(summaryFile, "utf8")) as { guided_sim_provenance: { schema_version: string } };
+  futureSummary.guided_sim_provenance.schema_version = "run-provenance.v99";
+  await writeFile(summaryFile, JSON.stringify(futureSummary), "utf8");
+  const unreadable = assertFailure(
+    await drive(future, (io) => runAssess(".riptide", { json: true }, io)),
+    "assess",
+    "assess_artifact_schema_mismatch",
+    1
+  );
+  assert.match(String(unreadable.error?.message), /records run provenance as "run-provenance\.v99"/);
+
   const cwd = await surfaced(true);
   assertFailure(
     await drive(cwd, (io) => runAssess(".riptide", { json: true, input: "missing.json" }, io)),
