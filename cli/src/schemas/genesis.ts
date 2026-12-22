@@ -270,8 +270,19 @@ export function genesisProblems(
     }
   });
 
+  // One account per (actor, instruction, slot): a second would replace the first.
+  const boundAt = new Map<string, number>();
   genesis.bindings.forEach((binding, index) => {
     const where = `genesis.bindings[${index}]`;
+    for (const slot of Object.keys(binding.accounts)) {
+      const key = JSON.stringify([binding.actor, binding.instruction, slot]);
+      const first = boundAt.get(key);
+      if (first !== undefined) {
+        problems.push(
+          `${where}.accounts.${slot}: genesis.bindings[${first}] already binds \`${slot}\` for \`${binding.actor}\`'s \`${binding.instruction}\`; give each actor's slot one account`
+        );
+      } else boundAt.set(key, index);
+    }
     if (!scope.actors.has(binding.actor)) problems.push(`${where}.actor: \`${binding.actor}\` is not a [[genesis.actors]] id`);
     if (!Object.prototype.hasOwnProperty.call(adapter.instructions, binding.instruction)) {
       problems.push(`${where}.instruction: \`${binding.instruction}\` is not under [instructions]`);

@@ -150,3 +150,13 @@ test("an observation reads an integer whose sign and width its type holds", () =
   assert.match(observationTypeMismatch("uint", "i64")!, /declare the observation `type = "int"`/);
   assert.match(observationTypeMismatch("int", "u64")!, /declare the observation `type = "uint"`/);
 });
+
+test("a second binding of one actor's slot for the same instruction is refused, not silently replaced", () => {
+  const raw = escrowRaw();
+  const bindings = raw.genesis!.bindings as Array<{ actor: string; instruction: string; accounts: Record<string, unknown> }>;
+  bindings.push({ actor: "carla", instruction: "refund_offer", accounts: { vault: "@offer[ana].vault" } });
+  assert.throws(
+    () => validateAdapter(raw, ESCROW),
+    /genesis\.bindings\[\d+\]\.accounts\.vault: genesis\.bindings\[\d+\] already binds `vault` for `carla`'s `refund_offer`/
+  );
+});
