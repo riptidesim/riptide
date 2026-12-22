@@ -413,6 +413,30 @@ test("assess --json: every known failure path carries a stable code and a next a
   assert.match(String(stale.error?.message), /an input of the sim crate \.riptide\/sim changed after the run/);
   assert.match(String(stale.error?.next), /`riptide sim run \.riptide\/sim --out <run> --json`/);
 
+  // A surface built into its run's folder, whose run a later run then replaced, describes a run that is gone.
+  const rerun = await guidedSimWorkspace(true);
+  let surfaceErr = "";
+  assert.equal(
+    await runSimSurface(
+      ".riptide/sim/artifacts/smoke",
+      { sim: ".riptide/sim", out: ".riptide/sim/artifacts/smoke" },
+      { cwd: rerun, stdoutWrite: () => {}, stderrWrite: (chunk) => (surfaceErr += chunk) }
+    ),
+    0,
+    surfaceErr
+  );
+  const fresh = await drive(rerun, (io) => runAssess(".riptide/sim/artifacts/smoke", { json: true }, io));
+  assert.equal(fresh.envelope.ok, true, JSON.stringify(fresh.envelope.error));
+  const runFile = path.join(rerun, ".riptide", "sim", "artifacts", "smoke", "guided-sim-run.json");
+  await writeFile(runFile, `${await readFile(runFile, "utf8")}\n`, "utf8");
+  const replaced = assertFailure(
+    await drive(rerun, (io) => runAssess(".riptide/sim/artifacts/smoke", { json: true }, io)),
+    "assess",
+    "assess_evidence_stale",
+    1
+  );
+  assert.match(String(replaced.error?.message), /built from an earlier run than the guided-sim-run\.json beside it/);
+
   // Provenance this CLI cannot read is refused, not skipped like a summary from before provenance.
   const future = await surfaced(true);
   const summaryFile = path.join(future, ".riptide", "campaign-summary.json");

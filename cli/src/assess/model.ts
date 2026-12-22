@@ -944,6 +944,16 @@ async function refuseStaleGuidedSim(root: string, summary: CampaignSummaryJson, 
     );
   }
   if (summary.guided_sim_crate === undefined || !provenance) return;
+  // A surface built into its run's folder sits beside that run: a later run
+  // there replaces it, and the surface then describes a run that is gone.
+  const runBeside = path.join(root, GUIDED_SIM_FILE);
+  if (existsSync(runBeside) && provenance.run_sha256 && sha256Hex(await readFile(runBeside)) !== provenance.run_sha256) {
+    throw new AssessmentIngestError(
+      `${label} holds a surface built from an earlier run than the ${GUIDED_SIM_FILE} beside it, so an Assessment would describe a run that has been replaced.`,
+      `rebuild the surface from the run now there with \`riptide sim surface ${label} --out ${label} --json\`, then rerun \`riptide assess ${label} --json\``,
+      "assess_evidence_stale"
+    );
+  }
   const crateDir = path.resolve(root, summary.guided_sim_crate);
   const crate = path.normalize(path.join(label, summary.guided_sim_crate));
   let what: string | undefined;
