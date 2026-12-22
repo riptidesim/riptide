@@ -314,7 +314,8 @@ export function evaluateSweepRead(runDoc: GuidedSimRunDocument, sweptAxes: strin
       status: "fail",
       detail:
         `the sweep varies ${names}, but the sim never read it in any run, so every coordinate ran the same sim ` +
-        `and the surface is one point repeated. Read it in setup or a flow: \`world.sweep_value("${unread[0]}")\`, ` +
+        `and the surface is one point repeated. Read it in setup or a flow with \`world.sweep_value("${unread[0]}")\` ` +
+        "(the read the run records; `iteration_parameters()` is not one), " +
         `or \`{ sweep = "${unread[0]}", default = .. }\` for a recipe value.`
     };
   }

@@ -310,10 +310,10 @@ fn pubkey_of(bytes: &[u8]) -> Pubkey {
 pub fn swept<T: TryFrom<u64>>(world: &World, axis: &str, scale: &str, default: &str) -> Result<T> {
     let value = match world.sweep_value(axis) {
         Some(value) => format!("{value}"),
-        None if world.parameters().is_empty() => default.to_owned(),
+        None if world.iteration_parameters().is_empty() => default.to_owned(),
         None => {
             let swept: Vec<&str> = world
-                .parameters()
+                .iteration_parameters()
                 .keys()
                 .map(String::as_str)
                 .collect();
@@ -420,7 +420,11 @@ mod tests {
         assert_eq!(bindings.slot(&ben, "offer"), Some(offer));
         assert_eq!(bindings.slot(&dan, "offer"), None, "another actor");
         bindings.bind(ben, "ben", "refund_offer", "offer", offer);
-        assert_eq!(bindings.slot(&ben, "offer"), Some(offer), "whatever the instruction");
+        assert_eq!(
+            bindings.slot(&ben, "offer"),
+            Some(offer),
+            "whatever the instruction"
+        );
         bindings.bind(ben, "ben", "close_offer", "offer", other);
         assert_eq!(bindings.slot(&ben, "offer"), None, "two bindings disagree");
     }
