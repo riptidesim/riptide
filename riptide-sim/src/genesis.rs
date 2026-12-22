@@ -1,0 +1,316 @@
+//! Building blocks for the `src/genesis.rs` a `[genesis]` recipe generates:
+//! values named by the recipe and derived from the iteration seed, and the
+//! `expect` checks each step makes on the accounts it built.
+
+use anyhow::{bail, Result};
+use sha2::{Digest, Sha256};
+use solana_sdk::{pubkey::Pubkey, signature::Keypair};
+
+use crate::spl::token_program_id;
+use crate::world::World;
+
+/// 32 bytes from the seed, a kind and a label. A value depends only on its own
+/// name, so adding a step or an actor to a recipe leaves every other value as it was.
+fn named_bytes(seed: &[u8; 32], kind: &str, label: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"riptide-genesis\0");
+    hasher.update(seed);
+    hasher.update(kind.as_bytes());
+    hasher.update([0]);
+    hasher.update(label.as_bytes());
+    hasher.finalize().into()
+}
+
+/// The keypair a recipe names `label` (an actor id, `fresh:<name>`, `fresh:<name>[ana]`).
+pub fn named_keypair(seed: &[u8; 32], label: &str) -> Keypair {
+    Keypair::new_from_array(named_bytes(seed, "keypair", label))
+}
+
+/// The pubkey a recipe generates as `{ gen = "pubkey", name = label }`.
+pub fn named_pubkey(seed: &[u8; 32], label: &str) -> Pubkey {
+    Pubkey::new_from_array(named_bytes(seed, "pubkey", label))
+}
+
+/// The u64 a recipe generates as `{ gen = "u64", name = label }`.
+pub fn named_u64(seed: &[u8; 32], label: &str) -> u64 {
+    let bytes = named_bytes(seed, "u64", label);
+    u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"))
+}
+
+/// Who a recipe expects to own an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedOwner {
+    /// The program under test.
+    Program,
+    /// SPL Token.
+    Token,
+    /// The system program.
+    System,
+}
+
+const MINT_LEN: usize = 82;
+const TOKEN_ACCOUNT_LEN: usize = 165;
+
+/// The checks one `expect` entry makes on one account, all reported together.
+#[must_use = "call check() to run the expectation"]
+pub struct AccountExpectation<'a> {
+    world: &'a World,
+    address: Pubkey,
+    label: String,
+    problems: Vec<String>,
+}
+
+/// Starts the checks of an `expect` entry; `label` names it as the recipe does.
+pub fn expect_account<'a>(
+    world: &'a World,
+    address: &Pubkey,
+    label: &str,
+) -> AccountExpectation<'a> {
+    AccountExpectation {
+        world,
+        address: *address,
+        label: label.to_owned(),
+        problems: Vec::new(),
+    }
+}
+
+impl AccountExpectation<'_> {
+    fn account(&self) -> Option<solana_account::Account> {
+        self.world
+            .get_account(&self.address)
+            .filter(|account| account.lamports > 0)
+    }
+
+    pub fn exists(mut self) -> Self {
+        if self.account().is_none() {
+            self.problems.push("does not exist".to_owned());
+        }
+        self
+    }
+
+    pub fn closed(mut self) -> Self {
+        if let Some(account) = self.account() {
+            self.problems
+                .push(format!("still exists ({} lamports)", account.lamports));
+        }
+        self
+    }
+
+    pub fn owner(mut self, expected: ExpectedOwner) -> Self {
+        let Some(account) = self.account() else {
+            self.problems.push(format!(
+                "does not exist, so is not owned by {}",
+                owner_name(expected)
+            ));
+            return self;
+        };
+        let want = match expected {
+            ExpectedOwner::Program => self.world.program_id(),
+            ExpectedOwner::Token => token_program_id(),
+            ExpectedOwner::System => solana_system_interface::program::ID,
+        };
+        if account.owner != want {
+            self.problems.push(format!(
+                "is owned by {}, not {}",
+                account.owner,
+                owner_name(expected)
+            ));
+        }
+        self
+    }
+
+    /// The token account's mint.
+    pub fn mint(mut self, mint: &Pubkey) -> Self {
+        match self.token_field(0, 32, "mint") {
+            Ok(bytes) if bytes == mint.to_bytes() => {}
+            Ok(bytes) => self
+                .problems
+                .push(format!("holds mint {}, not {mint}", pubkey_of(&bytes))),
+            Err(problem) => self.problems.push(problem),
+        }
+        self
+    }
+
+    /// A token account's owner, or a mint's mint authority.
+    pub fn authority(mut self, authority: &Pubkey) -> Self {
+        let Some(account) = self.account() else {
+            self.problems
+                .push("does not exist, so has no authority".to_owned());
+            return self;
+        };
+        let actual = match (account.owner == token_program_id(), account.data.len()) {
+            (true, TOKEN_ACCOUNT_LEN) => Some(pubkey_of(&account.data[32..64])),
+            (true, MINT_LEN) if account.data[0..4] == [1, 0, 0, 0] => {
+                Some(pubkey_of(&account.data[4..36]))
+            }
+            (true, MINT_LEN) => {
+                self.problems
+                    .push("is a mint with no mint authority".to_owned());
+                return self;
+            }
+            _ => None,
+        };
+        match actual {
+            Some(actual) if actual == *authority => {}
+            Some(actual) => self
+                .problems
+                .push(format!("has authority {actual}, not {authority}")),
+            None => self.problems.push(
+                "is not an SPL Token account or mint, so has no authority to check".to_owned(),
+            ),
+        }
+        self
+    }
+
+    /// The token account's balance, exactly.
+    pub fn amount(mut self, amount: u64) -> Self {
+        match self.token_amount() {
+            Ok(actual) if actual == amount => {}
+            Ok(actual) => self.problems.push(format!("holds {actual}, not {amount}")),
+            Err(problem) => self.problems.push(problem),
+        }
+        self
+    }
+
+    /// The token account's balance, above `floor`.
+    pub fn amount_gt(mut self, floor: u64) -> Self {
+        match self.token_amount() {
+            Ok(actual) if actual > floor => {}
+            Ok(actual) => self
+                .problems
+                .push(format!("holds {actual}, not more than {floor}")),
+            Err(problem) => self.problems.push(problem),
+        }
+        self
+    }
+
+    /// Fails naming the account and every check it did not meet.
+    pub fn check(self) -> Result<()> {
+        if self.problems.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "expect {} ({}): {}",
+            self.label,
+            self.address,
+            self.problems.join("; ")
+        )
+    }
+
+    fn token_field(
+        &self,
+        start: usize,
+        end: usize,
+        what: &str,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let Some(account) = self.account() else {
+            return Err(format!("does not exist, so has no {what}"));
+        };
+        if account.owner != token_program_id() || account.data.len() != TOKEN_ACCOUNT_LEN {
+            return Err(format!("is not an SPL Token account, so has no {what}"));
+        }
+        Ok(account.data[start..end].to_vec())
+    }
+
+    fn token_amount(&self) -> std::result::Result<u64, String> {
+        let bytes = self.token_field(64, 72, "balance")?;
+        Ok(u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
+    }
+}
+
+fn owner_name(owner: ExpectedOwner) -> &'static str {
+    match owner {
+        ExpectedOwner::Program => "the program",
+        ExpectedOwner::Token => "SPL Token",
+        ExpectedOwner::System => "the system program",
+    }
+}
+
+fn pubkey_of(bytes: &[u8]) -> Pubkey {
+    Pubkey::new_from_array(bytes.try_into().expect("32 bytes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solana_sdk::signature::Signer;
+
+    #[test]
+    fn a_named_value_depends_on_its_seed_and_name_only() {
+        let seed = [3; 32];
+        assert_eq!(named_pubkey(&seed, "amm_id"), named_pubkey(&seed, "amm_id"));
+        assert_ne!(
+            named_pubkey(&seed, "amm_id"),
+            named_pubkey(&seed, "pool_id")
+        );
+        assert_ne!(
+            named_pubkey(&seed, "amm_id"),
+            named_pubkey(&[4; 32], "amm_id")
+        );
+        // The kind is part of the name: an actor and a generated pubkey called alike differ.
+        assert_ne!(
+            named_keypair(&seed, "ana").pubkey(),
+            named_pubkey(&seed, "ana")
+        );
+        assert_ne!(
+            named_u64(&seed, "offer_id[ana]"),
+            named_u64(&seed, "offer_id[carla]")
+        );
+    }
+
+    #[test]
+    fn an_expectation_reports_every_check_the_account_misses() {
+        let mut world = World::default();
+        let admin = world.admin_pubkey();
+        let mint = world.spl_mint(Pubkey::new_unique(), admin, 0, 6).unwrap();
+        let other = world.spl_mint(Pubkey::new_unique(), admin, 0, 6).unwrap();
+        let owner = Pubkey::new_unique();
+        let vault = world
+            .spl_token_account(Pubkey::new_unique(), mint, owner, 5)
+            .unwrap();
+
+        expect_account(&world, &vault, "@pool.vault")
+            .exists()
+            .owner(ExpectedOwner::Token)
+            .mint(&mint)
+            .authority(&owner)
+            .amount(5)
+            .amount_gt(4)
+            .check()
+            .unwrap();
+        expect_account(&world, &mint, "@usdc")
+            .authority(&admin)
+            .check()
+            .unwrap();
+
+        let error = expect_account(&world, &vault, "@pool.vault")
+            .owner(ExpectedOwner::Program)
+            .mint(&other)
+            .amount(0)
+            .check()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!("expect @pool.vault ({vault}): is owned by")),
+            "{error}"
+        );
+        assert!(error.contains("not the program"), "{error}");
+        assert!(
+            error.contains(&format!("holds mint {mint}, not {other}")),
+            "{error}"
+        );
+        assert!(error.contains("holds 5, not 0"), "{error}");
+
+        let missing = Pubkey::new_unique();
+        let error = expect_account(&world, &missing, "@pool.pool")
+            .exists()
+            .check()
+            .unwrap_err()
+            .to_string();
+        assert!(error.ends_with("does not exist"), "{error}");
+        expect_account(&world, &missing, "@offer.offer")
+            .closed()
+            .check()
+            .unwrap();
+    }
+}

@@ -6,6 +6,7 @@ pub mod accounts;
 pub mod bootstrap;
 pub mod dispatch;
 pub mod firing;
+pub mod genesis;
 pub mod kernel;
 pub mod oracle;
 pub mod reseat;
