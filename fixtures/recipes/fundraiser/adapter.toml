@@ -1,0 +1,147 @@
+# The fundraiser example (solana-developers/program-examples) as a format-2
+# recipe adapter: Mia opens a fundraiser, Ana and Ben contribute for the first
+# time (the program creates each contributor record on first use), and a
+# refund names Mia as maker through a binding, since the IDL cannot derive it.
+# The program binary is not in the repo; build it from program-examples to run
+# the sim.
+format = 2
+protocol = "generic"
+program_so = "fundraiser.so"
+idl_path = "../../idls/fundraiser.json"
+
+[accounts.fundraiser]
+kind = "shared"
+space = 99
+
+[accounts.maker]
+kind = "shared"
+space = 0
+
+[accounts.vault]
+kind = "shared"
+space = 165
+decoder = "spl_token_account"
+
+[accounts.mint_to_raise]
+kind = "shared"
+space = 82
+decoder = "spl_mint"
+
+[accounts.contributor_ata]
+kind = "agent"
+space = 165
+decoder = "spl_token_account"
+
+[semantics]
+class = "token.v1"
+
+[semantics.roles.source_account]
+source = "account.vault"
+fields.amount = "u64"
+
+[semantics.roles.destination_account]
+source = "account.contributor_ata"
+fields.amount = "u64"
+
+[semantics.roles.mint]
+source = "account.mint_to_raise"
+fields.supply = "u64"
+
+[semantics.derived]
+source_balance = "source_account.amount"
+destination_balance = "destination_account.amount"
+mint_supply = "mint.supply"
+
+[instructions]
+check_contributions = { action = "check_contributions" }
+contribute = { action = "contribute", amount = "amount" }
+refund = { action = "refund" }
+
+[state]
+
+[actions.check_contributions]
+label = "Check Contributions"
+takes = []
+
+[actions.contribute]
+label = "Contribute"
+takes = ["amount"]
+
+[actions.refund]
+label = "Refund"
+takes = []
+
+[observations.auto]
+accounts = ["fundraiser"]
+
+[personas.maker]
+label = "Maker checking the raise"
+action_rate_multiplier = 1
+action_weights = { check_contributions = 1, no_op = 4 }
+triggers = []
+
+[personas.backer]
+label = "Backer"
+action_rate_multiplier = 1
+amount = 50_000_000
+action_weights = { contribute = 3, refund = 1 }
+triggers = []
+
+[[genesis.actors]]
+id = "mia"
+persona = "maker"
+[[genesis.actors]]
+id = "ana"
+persona = "backer"
+[[genesis.actors]]
+id = "ben"
+persona = "backer"
+
+[[genesis.fixtures]]
+id = "raise"
+kind = "mint"
+decimals = 6
+# Every actor holds the raised mint: the semantic checks read each one's account.
+[[genesis.fixtures]]
+id = "raise_ata"
+kind = "token_account"
+mint = "@raise"
+ata = true
+for_each = ["mia", "ana", "ben"]
+owner = "$actor"
+amount = 1_000_000_000
+
+[[genesis.steps]]
+id = "fund"
+instruction = "initialize"
+signers = { maker = "mia" }
+accounts = { mint_to_raise = "@raise" }
+args = { amount = 1_000_000_000, duration = 7 }
+expect = [
+  { account = "@fund.fundraiser", exists = true, owner = "program" },
+  { account = "@fund.vault", owner = "token", mint = "@raise", amount = 0 },
+]
+
+[[genesis.exports]]
+role = "fundraiser"
+from = "@fund.fundraiser"
+[[genesis.exports]]
+role = "vault"
+from = "@fund.vault"
+[[genesis.exports]]
+role = "mint_to_raise"
+from = "@raise"
+[[genesis.exports]]
+role = "contributor_ata"
+from = "@raise_ata[$actor]"
+per_actor = true
+
+# refund takes the maker as an account the IDL cannot derive, so name it.
+[[genesis.bindings]]
+actor = "ana"
+instruction = "refund"
+accounts = { maker = "mia" }
+[[genesis.bindings]]
+actor = "ben"
+instruction = "refund"
+accounts = { maker = "mia" }

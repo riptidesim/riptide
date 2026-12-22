@@ -87,3 +87,17 @@ test("an action account that no export or binding gives to any actor is refused"
     "genesis.exports: an action reads [accounts].offer, but no export or binding gives it to any actor; export it, or bind it per actor under [[genesis.bindings]]"
   ]);
 });
+
+test("the fundraiser recipe names the maker refund cannot derive, and leaves the first contribution to the program", () => {
+  const idl = GenericIdlSchema.parse(JSON.parse(readFileSync(path.join(FIXTURES, "idls", "fundraiser.json"), "utf8")));
+  const file = path.join(FIXTURES, "recipes", "fundraiser", "adapter.toml");
+  const adapter = validateAdapter(parseToml(readFileSync(file, "utf8"), file), file);
+  const compiled = compileRecipe(adapter, idl);
+  assert.deepEqual(compiled.problems, []);
+  assert.match(compiled.genesisRs!, /sim\.bindings\.bind\(actor_ana, "ana", "refund", "maker", actor_mia\);/);
+  const executor = renderExecutor(adapter, idl);
+  // contribute creates the contributor's record on first use, so nothing makes it required.
+  const contribute = executor.slice(executor.indexOf("fn build_contribute("), executor.indexOf("fn exec_contribute("));
+  assert.doesNotMatch(contribute, /require_account/);
+  assert.match(executor, /maker: match self\.bindings\.get\(actor, "refund", "maker"\)/);
+});
