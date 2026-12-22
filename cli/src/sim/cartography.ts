@@ -173,9 +173,19 @@ function readSweepAxis(value: unknown): SweepAxisConfig | null {
   return { name, values, ...(control ? { control } : {}) };
 }
 
+/**
+ * The file `[sim.metrics]` names for the run document, resolved from the crate
+ * folder as the runner resolves it; null when metrics are off or name none.
+ */
+export async function readMetricsFile(crateDir: string): Promise<string | null> {
+  const block = await readSimBlock(path.join(crateDir, "Riptide.toml"), "metrics");
+  if (!block || block.enabled !== true || typeof block.filename !== "string") return null;
+  return path.resolve(crateDir, block.filename);
+}
+
 async function readSimBlock(
   manifestPath: string,
-  key: "sweep" | "cartography"
+  key: "sweep" | "cartography" | "metrics"
 ): Promise<Record<string, unknown> | null> {
   if (!existsSync(manifestPath)) return null;
   let parsed: unknown;

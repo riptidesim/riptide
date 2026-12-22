@@ -138,7 +138,7 @@ Schema reference:
 | `[[sim.programs]]` | `address`, `program`, `loader` | `program` is a local `.so`. `address` is optional only when loading the primary program from the sibling keypair. `loader` defaults to `direct`; other loader declarations fail lint. |
 | `[[sim.accounts]]` | `address`, `filename` | `filename` points to a base64 account snapshot. Top-level snapshot `pubkey`, when present, must match `address`. |
 | `[[sim.fork]]` | `address`, `cluster`, `filename`, `overwrite` | `cluster` accepts `mainnet`, `m`, `devnet`, `d`, `testnet`, `t`, or a custom RPC URL. Missing cache files warn because the first run may fetch them. |
-| `[sim.metrics]` | `enabled`, `filename` | Enables guided-run metrics in the JSON artifact. `sim run --out <dir>` chooses a stable directory; `filename` lets the manifest choose the JSON file path. |
+| `[sim.metrics]` | `enabled`, `filename` | Enables guided-run metrics in the JSON artifact. `sim run --out <dir>` chooses a stable directory, and wins; without `--out`, `filename` is where the run document stays, resolved from the crate folder. |
 | `[sim.regression]` | `enabled`, `accounts`, `state_hashes` | Hashes selected accounts in the JSON artifact. Accounts must be valid pubkeys; duplicate regression accounts fail lint. |
 | `[sim.coverage]` | `enabled` | Coverage is declared but unavailable here. `enabled = true` fails lint until guided runs emit coverage output. |
 

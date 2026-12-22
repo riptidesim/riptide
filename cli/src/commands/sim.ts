@@ -8,7 +8,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import chalk from "chalk";
@@ -61,6 +61,7 @@ import {
 } from "../sim/provenance.js";
 import { sha256Hex } from "../state-pack/json.js";
 import {
+  readMetricsFile,
   readSweepConfig,
   SweepConfigError,
   readCartographyConfig,
@@ -976,6 +977,10 @@ async function runCargoSimIn(
   const outDir = runDir;
   // The folder an envelope names: a temporary one is gone once the run is reported.
   const reportedOut = options.out ? outDir : null;
+  // A run without --out keeps its document where [sim.metrics] says, as the runner would.
+  const runArtifact = options.out
+    ? outDir && path.join(outDir, "guided-sim-run.json")
+    : summaryOut && (await keepMetricsFile(cwd, summaryOut));
   // Warn (never block) at `sim run`: evaluate the run-only honesty gates
   // (positive control + lifecycle) so authoring iterations get early feedback
   // without being stopped. Emit-time enforcement happens at `riptide assess`.
@@ -1089,7 +1094,7 @@ async function runCargoSimIn(
         sweep: sweep
           ? { axes: sweepAxes(sweep), seeds_per_value: sweep.seedsPerValue }
           : null,
-        run: outDir ? await readRunSummary(outDir, reportedOut !== null) : null,
+        run: outDir ? await readRunSummary(outDir, runArtifact ?? null) : null,
         execution_honesty_warnings: gateWarnings.map(({ id, status, detail }) => ({ id, status, detail }))
       })
     )
@@ -1451,13 +1456,13 @@ export interface SimRunSummaryJson {
   totals: unknown;
 }
 
-/** The run's summary; `artifact` is null when the run went to a temporary folder, removed once reported. */
-async function readRunSummary(outDir: string, kept: boolean): Promise<SimRunSummaryJson | null> {
+/** The run's summary; `artifact` is where its document stays, null when nowhere does. */
+async function readRunSummary(outDir: string, artifact: string | null): Promise<SimRunSummaryJson | null> {
   const runFile = path.join(outDir, "guided-sim-run.json");
   if (!existsSync(runFile)) return null;
   const doc = JSON.parse(await readFile(runFile, "utf8")) as Record<string, unknown>;
   return {
-    artifact: kept ? runFile : null,
+    artifact,
     status: doc.status ?? null,
     base_seed: doc.base_seed ?? null,
     retained_failing_seed: doc.retained_failing_seed ?? null,
@@ -1811,4 +1816,14 @@ async function readRustCode(file: string): Promise<string> {
   } catch {
     return "";
   }
+}
+
+/** Copy a temporary run's document to the `[sim.metrics]` file, returning its path; null when none is named or no document was written. */
+async function keepMetricsFile(crateDir: string, runDir: string): Promise<string | null> {
+  const target = await readMetricsFile(crateDir);
+  const runFile = path.join(runDir, "guided-sim-run.json");
+  if (!target || !existsSync(runFile)) return null;
+  await mkdir(path.dirname(target), { recursive: true });
+  await copyFile(runFile, target);
+  return target;
 }

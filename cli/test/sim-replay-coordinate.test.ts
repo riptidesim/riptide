@@ -4,7 +4,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, readdir, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -224,6 +224,14 @@ test("a sweep run without --out still counts an invariant breach as evidence", a
   assert.equal(envelope.data!.out, null, "the temporary folder is not reported");
   assert.equal((envelope.data!.run as { artifact: unknown } | null)?.artifact ?? null, null, "nor the run document in it");
   assert.deepEqual(await readdir(path.join(cwd, ".riptide", "sim", "target")).then((names) => names.filter((name) => name.startsWith("riptide-run-"))), []);
+
+  // A manifest naming a metrics file keeps the document there, as the runner would.
+  const manifest = path.join(cwd, ".riptide", "sim", "Riptide.toml");
+  await writeFile(manifest, `${await readFile(manifest, "utf8")}\n[sim.metrics]\nenabled = true\nfilename = "artifacts/run.json"\n`);
+  const kept = await drive(cwd, (io) => runSimRun(".riptide/sim", { json: true }, io));
+  const metricsFile = path.join(cwd, ".riptide", "sim", "artifacts", "run.json");
+  assert.equal((kept.envelope.data!.run as { artifact: unknown }).artifact, metricsFile);
+  assert.deepEqual(JSON.parse(await readFile(metricsFile, "utf8")), JSON.parse(fires));
 });
 
 test("sim run on a sweep lists the iterations that errored", async () => {
