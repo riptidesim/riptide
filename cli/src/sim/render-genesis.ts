@@ -1,0 +1,391 @@
+// Compiles a `[genesis]` recipe into `src/genesis.rs`: actors, fixtures and
+// the program instructions that build tick 0, unrolled per actor, each step
+// signed exactly as bound and checked against its `expect`, then the exports
+// the executor reads. Regenerated on every `sim generate`.
+import type { Adapter } from "../schemas/adapter.js";
+import {
+  parseGenesisReference,
+  type Genesis,
+  type GenesisAddress,
+  type GenesisArg,
+  type GenesisStep
+} from "../schemas/genesis.js";
+import type { GenericIdl, GenericInstruction } from "./idl.js";
+import { argRustType, executorAccountRoles, findIdlInstruction } from "./render-flows.js";
+import { pascalCase, rustIdent } from "./render-types.js";
+import { renderSemantics } from "./render-invariants.js";
+import { planInstructionResolution } from "./resolve-plan.js";
+
+export interface CompiledRecipe {
+  problems: string[];
+  genesisRs?: string;
+}
+
+/** An actor the current statement runs as, or none outside a `for_each`. */
+type Actor = string | undefined;
+
+export function compileRecipe(adapter: Adapter, idl: GenericIdl): CompiledRecipe {
+  const genesis = adapter.genesis!;
+  const problems = compileProblems(adapter, genesis, idl);
+  if (problems.length > 0) return { problems };
+  return { problems, genesisRs: emit(genesis, idl) };
+}
+
+/** What this compiler cannot build yet, and what the executor needs the recipe to export. */
+function compileProblems(adapter: Adapter, genesis: Genesis, idl: GenericIdl): string[] {
+  const problems: string[] = [];
+  if (genesis.actors.length === 0) {
+    problems.push("genesis.actors: a recipe declares its population; add a [[genesis.actors]] entry per actor");
+  }
+  if (genesis.bindings.length > 0) {
+    problems.push("genesis.bindings: per-actor bindings are checked but not built into a sim yet; export the accounts instead");
+  }
+  genesis.steps.forEach((step, index) => {
+    const where = `genesis.steps[${index}] (\`${step.id}\`)`;
+    const instruction = findIdlInstruction(idl, step.instruction);
+    if (!instruction) return;
+    const plan = planInstructionResolution(instruction, idl);
+    if (!plan) {
+      problems.push(`${where}: \`${instruction.name}\` cannot be resolved from its IDL, so a recipe cannot send it yet`);
+      return;
+    }
+    for (const free of plan.free) {
+      if (!(free in step.signers) && !(free in step.accounts)) {
+        problems.push(`${where}.accounts: \`${free}\` of \`${instruction.name}\` cannot be derived from the IDL; bind it under accounts`);
+      }
+    }
+    const snapshots = [...Object.values(step.accounts), ...step.remaining.map((entry) => entry.account)].filter(
+      (address) => typeof address !== "string"
+    );
+    if (snapshots.length > 0) problems.push(`${where}: snapshot accounts are not built into a sim yet`);
+  });
+
+  // The executor and the semantic checks read these from sim.accounts; until a
+  // missing export is a skip, the recipe must supply each one.
+  const roles = simAccountRoles(adapter, idl);
+  const exported = new Map(genesis.exports.map((entry) => [entry.role, entry]));
+  for (const role of roles.shared) {
+    const entry = exported.get(role);
+    if (!entry) problems.push(`genesis.exports: the sim reads [accounts].${role} (an action or a semantic check), so export it from the step or fixture that creates it`);
+    else if (entry.per_actor) problems.push(`genesis.exports: [accounts].${role} is shared, so export it without per_actor`);
+  }
+  for (const role of roles.agent) {
+    const entry = exported.get(role);
+    if (!entry) {
+      problems.push(`genesis.exports: the sim reads [accounts].${role} for every actor, so export it with per_actor = true`);
+      continue;
+    }
+    if (!entry.per_actor) {
+      problems.push(`genesis.exports: [accounts].${role} is per agent, so export it with per_actor = true`);
+      continue;
+    }
+    const covered = repeatedOver(genesis, parseGenesisReference(entry.from)?.name ?? "");
+    const missing = genesis.actors.map((actor) => actor.id).filter((id) => !covered?.includes(id));
+    if (missing.length > 0) {
+      problems.push(
+        `genesis.exports: the sim reads [accounts].${role} for every actor, but \`${entry.from}\` has none for ${missing.join(", ")}`
+      );
+    }
+  }
+  return problems;
+}
+
+/**
+ * Every `[accounts]` role the generated sim reads from `sim.accounts`: the
+ * executor's, and those the semantic checks read, taken from the code
+ * `renderSemantics` emits so the two cannot drift apart.
+ */
+function simAccountRoles(adapter: Adapter, idl: GenericIdl): { shared: string[]; agent: string[] } {
+  const executor = executorAccountRoles(adapter, idl);
+  const shared = new Set(executor.shared);
+  const agent = new Set(executor.agent);
+  const byIdent = new Map(Object.keys(adapter.accounts).map((name) => [rustIdent(name), name]));
+  const semantics = renderSemantics(adapter, idl);
+  for (const match of semantics.matchAll(/sim\.accounts\.\w+\.get\("([^"]+)"\)/g)) shared.add(match[1]!);
+  for (const match of semantics.matchAll(/sim\.accounts\.(\w+)\.agent\(/g)) {
+    const name = byIdent.get(match[1]!);
+    if (name) agent.add(name);
+  }
+  return { shared: [...shared].sort(), agent: [...agent].sort() };
+}
+
+function repeatedOver(genesis: Genesis, name: string): string[] | undefined {
+  const fixture = genesis.fixtures.find((candidate) => candidate.id === name);
+  if (fixture) return fixture.kind === "token_account" ? fixture.for_each : undefined;
+  return genesis.steps.find((candidate) => candidate.id === name)?.for_each;
+}
+
+function emit(genesis: Genesis, idl: GenericIdl): string {
+  const lines: string[] = [];
+  const out = (line = "") => lines.push(line ? `    ${line}` : "");
+  const actorIds = genesis.actors.map((actor) => actor.id);
+
+  out("let seed = sim.world.seed();");
+  out("let program_id = sim.world.program_id();");
+  out("let admin = sim.world.admin_pubkey();");
+  out("sim.agents = build_agents();");
+  out("sim.runtime = build_runtime(&sim.world);");
+  out();
+  out("// Actors, in recipe order: sim.actors[i] is the actor sim.agents[i] runs as.");
+  for (const actor of genesis.actors) {
+    const local = actorLocal(actor.id);
+    out(`let ${local} = sim.world.register_keypair(named_keypair(&seed, ${str(actor.id)}));`);
+    out(`sim.world.airdrop(&${local}, ${u64(actor.lamports ?? 1_000_000_000)})?;`);
+    out(`sim.actors.push(${local});`);
+  }
+
+  const fresh = freshIdentities(genesis);
+  if (fresh.length > 0) {
+    out();
+    out("// Fresh keypairs the recipe names.");
+    for (const label of fresh) out(`let ${freshLocal(label)} = sim.world.register_keypair(named_keypair(&seed, ${str(label)}));`);
+  }
+
+  if (genesis.fixtures.length > 0) {
+    out();
+    out("// Fixtures: SPL Token mints and funded token accounts.");
+  }
+  for (const fixture of genesis.fixtures) {
+    if (fixture.kind === "mint") {
+      const local = fixtureLocal(fixture.id, undefined);
+      out(`let ${local} = named_pubkey(&seed, ${str(`fixture:${fixture.id}`)});`);
+      out(`sim.world.spl_mint(${local}, ${identity(fixture.authority, undefined)}, 0, ${fixture.decimals})?;`);
+      continue;
+    }
+    for (const actor of fixture.for_each ?? [undefined]) {
+      const local = fixtureLocal(fixture.id, actor);
+      const mint = reference(fixture.mint, actor);
+      const owner = identity(fixture.owner, actor);
+      if (fixture.ata) {
+        out(`let ${local} = sim.world.spl_associated_token_account(${owner}, ${mint}, ${u64(fixture.amount)})?;`);
+      } else {
+        out(`let ${local} = ${identity(fixture.address!, actor)};`);
+        out(`sim.world.spl_token_account(${local}, ${mint}, ${owner}, ${u64(fixture.amount)})?;`);
+      }
+    }
+  }
+
+  const outputs = referencedOutputs(genesis);
+  for (const step of genesis.steps) {
+    const instruction = findIdlInstruction(idl, step.instruction)!;
+    const plan = planInstructionResolution(instruction, idl)!;
+    for (const actor of step.for_each ?? [undefined]) {
+      out();
+      emitStep(out, step, instruction, new Set(plan.free), actor, outputs.get(step.id) ?? new Set());
+    }
+  }
+
+  if (genesis.exports.length > 0) {
+    out();
+    out("// Exports: the accounts the actions and invariants read.");
+  }
+  for (const entry of genesis.exports) {
+    const field = rustIdent(entry.role);
+    if (!entry.per_actor) {
+      out(`sim.accounts.${field}.insert(${str(entry.role)}, ${reference(entry.from, undefined)});`);
+      continue;
+    }
+    const covered = repeatedOver(genesis, parseGenesisReference(entry.from)!.name) ?? [];
+    actorIds.forEach((id, index) => {
+      if (covered.includes(id)) out(`sim.accounts.${field}.insert_agent(${index}, ${reference(entry.from, id)});`);
+    });
+  }
+  out("Ok(())");
+
+  const body = lines.join("\n");
+  const imports = [
+    "expect_account",
+    body.includes("ExpectedOwner::") ? "ExpectedOwner" : null,
+    "named_keypair",
+    body.includes("named_pubkey(") ? "named_pubkey" : null,
+    body.includes("named_u64(") ? "named_u64" : null
+  ].filter((item): item is string => item !== null);
+  return `// @generated by riptide sim generate from [genesis] in the adapter. Do not edit by hand:
+// change the recipe and rerun \`riptide sim generate\`. Authored setup goes in
+// flows::after_genesis, which runs once this has.
+#![allow(unused_imports, unused_variables, clippy::too_many_lines)]
+${body.includes("Pubkey::from_str(") ? "use std::str::FromStr;\n\n" : ""}use riptide_sim::anyhow::{anyhow, bail, Result};
+use riptide_sim::genesis::{${imports.join(", ")}};
+${body.includes("AccountMeta {") ? "use riptide_sim::solana_sdk::instruction::AccountMeta;\n" : ""}${body.includes("Pubkey::from_str(") ? "use riptide_sim::solana_sdk::pubkey::Pubkey;\n" : ""}
+use crate::executor::{build_agents, build_runtime};
+use crate::Simulation;
+
+/// Builds tick 0 from the recipe: every step must succeed and meet its \`expect\`.
+pub fn run(sim: &mut Simulation) -> Result<()> {
+${body}
+}
+`;
+}
+
+function emitStep(
+  out: (line?: string) => void,
+  step: GenesisStep,
+  instruction: GenericInstruction,
+  free: Set<string>,
+  actor: Actor,
+  outputs: Set<string>
+): void {
+  const label = actor ? `${step.id}[${actor}]` : step.id;
+  const pascal = pascalCase(instruction.name);
+  const builder = `step_${rustIdent(step.id)}${actor ? `_${rustIdent(actor)}` : ""}`;
+  out(`// step \`${label}\`: ${instruction.name}`);
+
+  const args = { ...step.args, ...(actor ? (step.args_for[actor] ?? {}) : {}) };
+  for (const value of Object.values(args)) {
+    if (typeof value === "object" && "gen" in value) {
+      const name = generatedLabel(value.name, actor);
+      out(`let ${generatedLocal(name)} = ${value.gen === "pubkey" ? "named_pubkey" : "named_u64"}(&seed, ${str(name)});`);
+    }
+  }
+  const argFields = instruction.args
+    .map((arg) => `${rustIdent(arg.name)}: ${argExpr(args[arg.name]!, argRustType(arg.type), actor)}`)
+    .join(", ");
+  const bound = new Map<string, string>();
+  for (const [slot, value] of Object.entries(step.signers)) bound.set(slot, identity(value, actor));
+  for (const [slot, value] of Object.entries(step.accounts)) bound.set(slot, address(value, actor));
+  const freeFields = instruction.accounts
+    .filter((account) => free.has(account.name) && bound.has(account.name))
+    .map((account) => `${rustIdent(account.name)}: ${bound.get(account.name)}`)
+    .join(", ");
+  out(`let ${builder} = crate::types::${rustIdent(instruction.name)}(program_id)`);
+  out(`    .args(crate::types::${pascal}InstructionData { ${argFields} })`);
+  out(`    .resolve(&sim.world, crate::types::${pascal}Free { ${freeFields} })?;`);
+  if (step.remaining.length > 0) {
+    const metas = step.remaining
+      .map((entry) => `AccountMeta { pubkey: ${address(entry.account, actor)}, is_signer: ${entry.signer}, is_writable: ${entry.writable} }`)
+      .join(", ");
+    out(`let ${builder} = ${builder}.remaining_accounts(vec![${metas}]);`);
+  }
+  // A slot the recipe binds that the IDL also derives must be the derived one.
+  for (const [slot, expr] of bound) {
+    if (free.has(slot)) continue;
+    out(`let derived = ${builder}.resolved_accounts()?.${rustIdent(slot)}.pubkey;`);
+    out(`if derived != ${expr} {`);
+    out(`    bail!("genesis step \`${label}\`: ${slot} is bound to {} but ${instruction.name} derives {derived}", ${expr});`);
+    out("}");
+  }
+  for (const slot of [...outputs].sort()) {
+    out(`let ${stepLocal(step.id, actor, slot)} = ${builder}.resolved_accounts()?.${rustIdent(slot)}.pubkey;`);
+  }
+
+  const signers = unique([
+    ...Object.values(step.signers).map((value) => identity(value, actor)),
+    ...step.remaining.filter((entry) => entry.signer && typeof entry.account === "string").map((entry) => identity(entry.account as string, actor))
+  ]);
+  out("sim.world");
+  out("    .transaction()");
+  out(`    .instruction(${builder}.instruction())`);
+  for (const signer of signers) out(`    .signer(${signer})`);
+  out(`    .fee_payer(${step.fee_payer ? identity(step.fee_payer, actor) : "admin"})`);
+  out("    .exact_signers()");
+  out(`    .label(${str(`genesis ${label}`)})`);
+  out("    .expect_success()");
+  out("    .send()");
+  out(`    .map_err(|error| anyhow!("genesis step \`${label}\` (${instruction.name}) failed: {error:#}"))?;`);
+
+  step.expect.forEach((expectation) => {
+    const target = address(expectation.account, actor, { step: step.id, actor });
+    const checks: string[] = [];
+    if (expectation.exists) checks.push(".exists()");
+    if (expectation.closed) checks.push(".closed()");
+    if (expectation.owner) checks.push(`.owner(ExpectedOwner::${pascalCase(expectation.owner)})`);
+    if (expectation.mint) checks.push(`.mint(&${address(expectation.mint, actor, { step: step.id, actor })})`);
+    if (expectation.authority) checks.push(`.authority(&${address(expectation.authority, actor, { step: step.id, actor })})`);
+    if (expectation.amount !== undefined) checks.push(`.amount(${u64(expectation.amount)})`);
+    if (expectation.amount_gt !== undefined) checks.push(`.amount_gt(${u64(expectation.amount_gt)})`);
+    const shown = actor ? expectation.account.replace("[$actor]", `[${actor}]`) : expectation.account;
+    out(`expect_account(&sim.world, &${target}, ${str(shown)})${checks.join("")}.check()?;`);
+  });
+}
+
+/** Every `@step.slot` the recipe reads, by step, so each step binds only those. */
+function referencedOutputs(genesis: Genesis): Map<string, Set<string>> {
+  const used = new Map<string, Set<string>>();
+  const visit = (value: unknown) => {
+    if (typeof value === "string") {
+      const reference = value.startsWith("@") ? parseGenesisReference(value) : undefined;
+      if (reference?.slot) {
+        const slots = used.get(reference.name) ?? new Set<string>();
+        slots.add(reference.slot);
+        used.set(reference.name, slots);
+      }
+    } else if (value && typeof value === "object") {
+      for (const inner of Object.values(value)) visit(inner);
+    }
+  };
+  visit(genesis.steps);
+  visit(genesis.exports);
+  return used;
+}
+
+function freshIdentities(genesis: Genesis): string[] {
+  const labels = new Set<string>();
+  const visit = (value: unknown, forEach: string[] | undefined) => {
+    if (typeof value === "string" && value.startsWith("fresh:")) {
+      if (value.startsWith("fresh:shared:") || !forEach) labels.add(value);
+      else for (const actor of forEach) labels.add(`${value}[${actor}]`);
+    } else if (value && typeof value === "object") {
+      for (const inner of Object.values(value)) visit(inner, forEach);
+    }
+  };
+  for (const fixture of genesis.fixtures) visit(fixture, fixture.kind === "token_account" ? fixture.for_each : undefined);
+  for (const step of genesis.steps) visit(step, step.for_each);
+  return [...labels].sort();
+}
+
+function identity(value: string, actor: Actor): string {
+  if (value === "admin") return "admin";
+  if (value === "$actor") return actorLocal(actor!);
+  if (value.startsWith("fresh:")) {
+    return freshLocal(value.startsWith("fresh:shared:") || !actor ? value : `${value}[${actor}]`);
+  }
+  return actorLocal(value);
+}
+
+function address(value: GenesisAddress, actor: Actor, current?: { step: string; actor: Actor }): string {
+  if (typeof value !== "string") throw new Error("snapshot addresses are refused before emitting");
+  return value.startsWith("@") ? reference(value, actor, current) : identity(value, actor);
+}
+
+function reference(value: string, actor: Actor, current?: { step: string; actor: Actor }): string {
+  const parsed = parseGenesisReference(value)!;
+  const who = parsed.actor === "$actor" ? actor : parsed.actor;
+  if (parsed.slot) return stepLocal(parsed.name, current && parsed.name === current.step ? current.actor : who, parsed.slot);
+  return fixtureLocal(parsed.name, who);
+}
+
+function argExpr(value: GenesisArg, ty: string, actor: Actor): string {
+  if (typeof value === "object") {
+    if ("gen" in value) return generatedLocal(generatedLabel(value.name, actor));
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[(\$actor|[A-Za-z_][A-Za-z0-9_]*)\])?$/.exec(value.ref)!;
+    const who = match[2] === "$actor" ? actor : match[2];
+    return generatedLocal(generatedLabel(match[1]!, who));
+  }
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (ty === "Pubkey") return `Pubkey::from_str(${str(String(value))}).expect("recipe address is valid")`;
+  if (ty === "String") return `${str(String(value))}.to_string()`;
+  return `${BigInt(value as number | string)}_${ty}`;
+}
+
+function generatedLabel(name: string, actor: Actor): string {
+  return actor ? `${name}[${actor}]` : name;
+}
+
+function u64(value: number | string | boolean): string {
+  return `${BigInt(value as number | string)}_u64`;
+}
+
+const actorLocal = (id: string) => `actor_${rustIdent(id)}`;
+const freshLocal = (label: string) => `fresh_${rustIdent(label.slice("fresh:".length))}`;
+const fixtureLocal = (id: string, actor: Actor) => `fixture_${rustIdent(id)}${actor ? `_${rustIdent(actor)}` : ""}`;
+const stepLocal = (id: string, actor: Actor, slot: string) =>
+  `step_${rustIdent(id)}${actor ? `_${rustIdent(actor)}` : ""}_${rustIdent(slot)}`;
+const generatedLocal = (label: string) => `gen_${rustIdent(label)}`;
+
+function str(value: string): string {
+  return JSON.stringify(value);
+}
+
+function unique(values: string[]): string[] {
+  return [...new Set(values)];
+}

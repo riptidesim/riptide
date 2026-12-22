@@ -49,6 +49,43 @@ export function renderFlows(adapter: Adapter, idl: GenericIdl, plan?: GenesisPla
   return assembleFlows(model, plan ?? planGenesis(adapter, idl));
 }
 
+/**
+ * `src/flows.rs` for a recipe adapter: `src/genesis.rs` builds tick 0, so the
+ * authored half is `after_genesis` (anything the recipe cannot express),
+ * the persona observation and `guided_flow`.
+ */
+export function renderRecipeFlows(): string {
+  return `// Persona-driven flows over the tick 0 the adapter's [genesis] recipe builds.
+//
+// This file is yours: \`riptide sim generate\` writes it once and never again.
+// src/genesis.rs (the recipe) and src/executor.rs (personas and actions) are
+// generated from the adapter on every generate.
+#![allow(dead_code)]
+use riptide_sim::anyhow::Result;
+use riptide_sim::kernel::persona::{Agent, AgentObservation};
+use riptide_sim::World;
+use crate::executor::{drive_personas, minimal_observation};
+use crate::Simulation;
+
+/// Runs once, after every recipe step and its checks: setup the recipe cannot
+/// express (a clock, an oracle price). The recipe has already built the actors.
+pub fn after_genesis(_sim: &mut Simulation) -> Result<()> {
+    Ok(())
+}
+
+/// What each persona sees before it decides. Every observation an adapter
+/// trigger compares (\`if = "vault_a < 50"\`) must be here, read from the world.
+fn observe(world: &mut World, agent: &Agent) -> AgentObservation {
+    minimal_observation(world, agent)
+}
+
+/// One flow: every actor observes, decides and executes once.
+pub fn guided_flow(sim: &mut Simulation) -> Result<()> {
+    drive_personas(sim, observe)
+}
+`;
+}
+
 /** The generated half of the sim crate, `src/executor.rs`. See {@link renderFlows}. */
 export function renderExecutor(adapter: Adapter, idl: GenericIdl): string {
   const model = analyzeExecutor(adapter, idl);
@@ -56,7 +93,8 @@ export function renderExecutor(adapter: Adapter, idl: GenericIdl): string {
 }
 
 interface ExecutorModel {
-  personas: Array<{ name: string; def: PersonaDefinition }>;
+  /** One agent each: a persona, or in a recipe an actor (`agentId`) running one. */
+  personas: Array<{ name: string; def: PersonaDefinition; agentId?: string }>;
   sharedFields: Map<string, string>;
   agentFields: Map<string, string>;
   usesPersonaArgs: boolean;
@@ -107,7 +145,11 @@ function analyzeExecutor(adapter: Adapter, idl: GenericIdl): ExecutorModel | und
     }
   }
 
-  const personas = personaNames.sort().map((name) => ({ name, def: adapter.personas[name]! }));
+  // A recipe's actors are the population, in recipe order, so sim.agents[i]
+  // acts as sim.actors[i]; otherwise one agent per persona, by name.
+  const personas = adapter.genesis?.actors.length
+    ? adapter.genesis.actors.map((actor) => ({ name: actor.persona, def: adapter.personas[actor.persona]!, agentId: actor.id }))
+    : personaNames.sort().map((name) => ({ name, def: adapter.personas[name]! }));
   return { personas, sharedFields, agentFields, usesPersonaArgs, execFns, actionArms, actionOrder };
 }
 
@@ -694,7 +736,15 @@ use crate::Simulation;
 ${body}`;
 }
 
-function renderAgentPush(persona: { name: string; def: PersonaDefinition }): string {
+/** The `[accounts]` roles the generated executor reads, shared and per agent. */
+export function executorAccountRoles(adapter: Adapter, idl: GenericIdl): { shared: string[]; agent: string[] } {
+  const model = analyzeExecutor(adapter, idl);
+  return model
+    ? { shared: [...model.sharedFields.values()].sort(), agent: [...model.agentFields.values()].sort() }
+    : { shared: [], agent: [] };
+}
+
+function renderAgentPush(persona: { name: string; def: PersonaDefinition; agentId?: string }): string {
   const def = persona.def;
   const label = def.label ?? persona.name;
   const weights = Object.entries(def.action_weights);
@@ -716,9 +766,10 @@ function renderAgentPush(persona: { name: string; def: PersonaDefinition }): str
     triggers.length === 0
       ? "Vec::new()"
       : `vec![\n${triggers.map(renderTrigger).join("\n")}\n                ]`;
-  return `        // persona: ${persona.name}
+  const agentId = persona.agentId ?? persona.name;
+  return `        // ${persona.agentId ? `actor: ${persona.agentId}, persona: ${persona.name}` : `persona: ${persona.name}`}
         Agent::new(
-            ${rustStr(persona.name)},
+            ${rustStr(agentId)},
             Policy {
                 persona_id: ${rustStr(persona.name)}.to_string(),
                 persona_label: ${rustStr(label)}.to_string(),

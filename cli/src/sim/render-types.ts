@@ -445,7 +445,7 @@ export function snakeCase(value: string): string {
     .toLowerCase();
 }
 
-function rustIdent(value: string): string {
+export function rustIdent(value: string): string {
   const ident = snakeCase(value);
   const safe = ident.length > 0 ? ident : "field";
   return RUST_KEYWORDS.has(safe) ? `${safe}_` : safe;

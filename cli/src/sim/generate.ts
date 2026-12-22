@@ -11,6 +11,7 @@ import { planGenesis } from "./genesis.js";
 import { loadGenericIdl, type GenericIdl } from "./idl.js";
 import { renderAccounts } from "./render-accounts.js";
 import {
+  buildRecipeSetupReport,
   buildSetupGapsReport,
   renderSetupGapsJson,
   renderSetupGapsSummary,
@@ -19,7 +20,8 @@ import {
 } from "./setup-gaps.js";
 import { renderBootstrapManifest } from "./render-manifest.js";
 import { renderInvariants, renderSemantics, renderViolations, uncheckedInvariants } from "./render-invariants.js";
-import { argLiteralProblems, renderExecutor, renderFlows, renderFlowsStub } from "./render-flows.js";
+import { argLiteralProblems, renderExecutor, renderFlows, renderFlowsStub, renderRecipeFlows } from "./render-flows.js";
+import { compileRecipe } from "./render-genesis.js";
 import { recipeIdlProblems } from "./recipe-idl.js";
 import {
   renderMain,
@@ -115,20 +117,18 @@ export async function generateSim(
       `rebuild the program's IDL (anchor build) or point idl_path in ${resolved.path} at a readable Anchor IDL, then rerun`
     );
   }
+  let recipe: string | undefined;
   if (resolved.adapter.genesis) {
-    const recipeProblems = recipeIdlProblems(resolved.adapter.genesis, resolved.adapter.instructions, idl);
-    if (recipeProblems.length > 0) {
+    const compiled = recipeIdlProblems(resolved.adapter.genesis, resolved.adapter.instructions, idl);
+    const built = compiled.length === 0 ? compileRecipe(resolved.adapter, idl) : { problems: compiled };
+    if (built.problems.length > 0) {
       throw new SimGenerateError(
-        `${resolved.path}: ${recipeProblems.join("; ")}`,
+        `${resolved.path}: ${built.problems.join("; ")}`,
         "sim_adapter_invalid",
-        `change each named [genesis] entry to match the program's IDL, then rerun`
+        `change each named [genesis] entry, then rerun`
       );
     }
-    throw new SimGenerateError(
-      `${resolved.path}: [genesis] recipes load and are checked, but sim generate cannot build one into a sim yet`,
-      "sim_adapter_invalid",
-      `remove [genesis] and format = 2 (spelling the state table [state_mapping] again) to build the sim from flows::init, then rerun`
-    );
+    recipe = built.genesisRs!;
   }
   const argProblems = argLiteralProblems(resolved.adapter, idl);
   if (argProblems.length > 0) {
@@ -140,6 +140,8 @@ export async function generateSim(
   }
   const outDir = path.resolve(cwd, options.dir ?? ".riptide/sim");
   const srcDir = path.join(outDir, "src");
+  // Checked before any file is written, so a refused migration leaves the crate as it was.
+  if (recipe !== undefined && !options.forceGenerated) await refuseFlowsInitWithRecipe(path.join(srcDir, "flows.rs"));
   const servicesDir = path.join(srcDir, "services");
   const manifestPath = path.join(outDir, "Cargo.toml");
   const bootstrapManifestPath = path.join(outDir, "Riptide.toml");
@@ -186,39 +188,61 @@ export async function generateSim(
     renderMain(resolved.adapter, {
       adapterPath: resolved.path,
       idlProgramId: idl.address,
-      programSoPath
+      programSoPath,
+      recipe: recipe !== undefined
     }),
     "utf8"
   );
   await copyRuntimeLockfile(outDir, runtimeSource);
 
+  if (recipe !== undefined) {
+    await writeFile(path.join(srcDir, "genesis.rs"), recipe, "utf8");
+  } else {
+    // A recipe removed from the adapter takes its generated genesis with it; a file the author wrote stays.
+    const stale = path.join(srcDir, "genesis.rs");
+    if (existsSync(stale) && (await readFile(stale, "utf8")).startsWith(GENERATED_MARKER)) await rm(stale);
+  }
+
   if (!options.regenTypesOnly) {
-    const genesis = planGenesis(resolved.adapter, idl, await readAnchorProgramFacts(idlPath));
-    const flowsPath = path.join(srcDir, "flows.rs");
-    // The stub written while the adapter mapped no action is not the author's:
-    // keeping it once actions are mapped would run a sim that sends nothing.
-    const untouchedStub =
-      existsSync(flowsPath) && (await readFile(flowsPath, "utf8")).replace(/\r\n/g, "\n") === renderFlowsStub();
-    const flowsAuthored = existsSync(flowsPath) && !forceUserOwned && !untouchedStub;
-    await writeIfFirst(flowsPath, renderFlows(resolved.adapter, idl, genesis), forceUserOwned || untouchedStub);
-    const authoredFlows = flowsAuthored ? await readFile(flowsPath, "utf8") : "";
-    if (authoredFlows.includes("struct GeneratedExecutor")) {
-      warnings.push(
-        "src/flows.rs predates src/executor.rs and still holds its own persona roster and executor, so adapter changes to personas and instruction mappings do not reach the sim. Move your init into a fresh flows.rs: rename the old one, rerun `riptide sim generate`, and copy init back."
-      );
-    } else if (authoredFlows.includes("build_runtime()")) {
-      warnings.push(
-        "src/flows.rs calls `build_runtime()`, which now takes the world so each iteration seed draws its own persona choices: change it to `build_runtime(&sim.world)`."
-      );
+    if (recipe !== undefined) {
+      const flowsPath = path.join(srcDir, "flows.rs");
+      const flowsAuthored = existsSync(flowsPath) && !forceUserOwned;
+      await writeIfFirst(flowsPath, renderRecipeFlows(), forceUserOwned);
+      setupGaps = buildRecipeSetupReport({
+        adapterPath: path.relative(outDir, resolved.path).split(path.sep).join("/"),
+        flowsAuthored
+      });
+      setupGapsPath = path.join(outDir, SETUP_GAPS_FILENAME);
+      await writeFile(setupGapsPath, renderSetupGapsJson(setupGaps), "utf8");
+      writeSummary(renderSetupGapsSummary(setupGaps, setupGapsPath));
+    } else {
+      const genesis = planGenesis(resolved.adapter, idl, await readAnchorProgramFacts(idlPath));
+      const flowsPath = path.join(srcDir, "flows.rs");
+      // The stub written while the adapter mapped no action is not the author's:
+      // keeping it once actions are mapped would run a sim that sends nothing.
+      const untouchedStub =
+        existsSync(flowsPath) && (await readFile(flowsPath, "utf8")).replace(/\r\n/g, "\n") === renderFlowsStub();
+      const flowsAuthored = existsSync(flowsPath) && !forceUserOwned && !untouchedStub;
+      await writeIfFirst(flowsPath, renderFlows(resolved.adapter, idl, genesis), forceUserOwned || untouchedStub);
+      const authoredFlows = flowsAuthored ? await readFile(flowsPath, "utf8") : "";
+      if (authoredFlows.includes("struct GeneratedExecutor")) {
+        warnings.push(
+          "src/flows.rs predates src/executor.rs and still holds its own persona roster and executor, so adapter changes to personas and instruction mappings do not reach the sim. Move your init into a fresh flows.rs: rename the old one, rerun `riptide sim generate`, and copy init back."
+        );
+      } else if (authoredFlows.includes("build_runtime()")) {
+        warnings.push(
+          "src/flows.rs calls `build_runtime()`, which now takes the world so each iteration seed draws its own persona choices: change it to `build_runtime(&sim.world)`."
+        );
+      }
+      setupGaps = buildSetupGapsReport(genesis, {
+        // Relative to the sim crate: a cloned repo still resolves it, and no home path is committed.
+        adapterPath: path.relative(outDir, resolved.path).split(path.sep).join("/"),
+        flowsAuthored
+      });
+      setupGapsPath = path.join(outDir, SETUP_GAPS_FILENAME);
+      await writeFile(setupGapsPath, renderSetupGapsJson(setupGaps), "utf8");
+      writeSummary(renderSetupGapsSummary(setupGaps, setupGapsPath));
     }
-    setupGaps = buildSetupGapsReport(genesis, {
-      // Relative to the sim crate: a cloned repo still resolves it, and no home path is committed.
-      adapterPath: path.relative(outDir, resolved.path).split(path.sep).join("/"),
-      flowsAuthored
-    });
-    setupGapsPath = path.join(outDir, SETUP_GAPS_FILENAME);
-    await writeFile(setupGapsPath, renderSetupGapsJson(setupGaps), "utf8");
-    writeSummary(renderSetupGapsSummary(setupGaps, setupGapsPath));
     const invariantsPath = path.join(srcDir, "invariants.rs");
     const violationsPath = path.join(srcDir, "violations.rs");
     const invariantsAuthored = existsSync(invariantsPath) && !forceUserOwned;
@@ -270,6 +294,21 @@ export async function generateSim(
  */
 /** The first line of every file generate rewrites starts with this. */
 const GENERATED_MARKER = "// @generated by riptide sim generate";
+
+/**
+ * A preserved flows.rs that still builds tick 0 in `init` would set up a second
+ * world beside the recipe's. Refuse it, naming the move.
+ */
+async function refuseFlowsInitWithRecipe(flowsPath: string): Promise<void> {
+  if (!existsSync(flowsPath)) return;
+  const source = await readFile(flowsPath, "utf8");
+  if (!/\bpub\s+fn\s+init\s*\(/.test(source)) return;
+  throw new SimGenerateError(
+    "src/flows.rs defines flows::init, but this adapter's [genesis] recipe builds tick 0 in src/genesis.rs",
+    "sim_adapter_invalid",
+    "move the setup in flows::init into [[genesis.steps]], keep the rest in a `pub fn after_genesis(sim: &mut Simulation) -> Result<()>` in src/flows.rs, delete init, then rerun"
+  );
+}
 
 async function refuseToOverwriteAuthoredFiles(srcDir: string, names: string[]): Promise<void> {
   for (const name of names) {

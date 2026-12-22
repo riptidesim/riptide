@@ -7,7 +7,8 @@
 // state codegen refused to invent.
 //
 // Contract:
-//   - `genesis: "derived"` ⇔ `gaps: []`.
+//   - `genesis: "derived"` or `"recipe"` ⇔ `gaps: []`. `"recipe"`: the adapter's
+//     `[genesis]` recipe built `src/genesis.rs`, so nothing is left to author.
 //   - `flows_rs: "preserved"` means `src/flows.rs` already existed and was kept,
 //     so the gaps describe what codegen *would* derive, not what the on-disk
 //     genesis does. A consumer must not treat gaps as blocking in that case.
@@ -27,7 +28,7 @@ export interface SetupGapsReport {
   schema_version: typeof SETUP_GAPS_SCHEMA;
   /** Adapter the classification was made from, as passed to `sim generate`. */
   adapter: string;
-  genesis: "derived" | "gaps";
+  genesis: "derived" | "gaps" | "recipe";
   flows_rs: "generated" | "preserved";
   agent_skill: typeof SETUP_GAPS_AGENT_SKILL;
   gaps: GenesisGap[];
@@ -49,6 +50,18 @@ export function buildSetupGapsReport(
   };
 }
 
+/** The report for a crate whose tick 0 the adapter's `[genesis]` recipe builds. */
+export function buildRecipeSetupReport(options: { adapterPath: string; flowsAuthored: boolean }): SetupGapsReport {
+  return {
+    schema_version: SETUP_GAPS_SCHEMA,
+    adapter: options.adapterPath,
+    genesis: "recipe",
+    flows_rs: options.flowsAuthored ? "preserved" : "generated",
+    agent_skill: SETUP_GAPS_AGENT_SKILL,
+    gaps: []
+  };
+}
+
 export function renderSetupGapsJson(report: SetupGapsReport): string {
   return `${JSON.stringify(report, null, 2)}\n`;
 }
@@ -62,7 +75,10 @@ export function renderSetupGapsSummary(report: SetupGapsReport, reportPath: stri
   // Self-contained (own `riptide sim:` header, no indent-only continuation) so it
   // reads correctly whichever order the caller interleaves its own output in.
   const lines: string[] = [];
-  if (report.genesis === "derived") {
+  if (report.genesis === "recipe") {
+    lines.push("riptide sim: tick-0 genesis built from the adapter's [genesis] recipe into src/genesis.rs");
+    lines.push("  each step is sent signed exactly as bound and must meet its expect; the run fails setup naming the step otherwise");
+  } else if (report.genesis === "derived") {
     lines.push("riptide sim: tick-0 genesis derived from declared adapter facts");
     lines.push("  one funded signer per persona agent; each [accounts] entry allocated at its declared space");
     lines.push("  baseline starting state — not a model of the protocol's real launch conditions");
@@ -78,7 +94,7 @@ export function renderSetupGapsSummary(report: SetupGapsReport, reportPath: stri
       `  next: ${SETUP_GAPS_AGENT_SKILL} to author the seams above in ${report.gaps[0]?.file ?? "src/flows.rs"}`
     );
   }
-  if (report.flows_rs === "preserved") {
+  if (report.flows_rs === "preserved" && report.genesis !== "recipe") {
     lines.push(
       "  src/flows.rs already existed and was preserved; the classification above describes what codegen would generate, not the genesis on disk"
     );
