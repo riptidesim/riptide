@@ -1002,8 +1002,8 @@ test("generate warns about a trigger whose observation nothing provides, before 
   );
   await writeFile(flows, current);
 
-  // A key a comment in flows.rs names is still observed by nothing.
-  await writeFile(flows, `${current}\n// .observe("price", ObservationValue::UInt(1))\n`);
+  // A key a comment or a message in flows.rs names is still observed by nothing.
+  await writeFile(flows, `${current}\n// .observe("price", ObservationValue::UInt(1))\nfn note() { println!("price"); }\n`);
   await writeFile(adapter, withTrigger("price"));
   const commented = await generateQuiet(root, adapter);
   assert.equal(commented.warnings.filter((warning) => warning.includes("which nothing observes")).length, 1, commented.warnings.join("\n"));

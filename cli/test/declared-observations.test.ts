@@ -7,7 +7,7 @@ import path from "node:path";
 
 import { validateAdapter } from "../src/schemas/adapter.js";
 import { GenericIdlSchema } from "../src/sim/idl.js";
-import { declaredObservationReads, renderExecutor, renderRecipeFlows } from "../src/sim/render-flows.js";
+import { declaredObservationReads, observationTypeMismatch, renderExecutor, renderRecipeFlows } from "../src/sim/render-flows.js";
 import { parseToml } from "../src/toml.js";
 
 const FIXTURES = path.resolve(process.cwd(), "..", "fixtures");
@@ -90,4 +90,13 @@ test("a shared role the recipe binds is read, for each actor, from the account i
   // Dan is bound to Carla's offer, so his `vault_a` reads Carla's vault, not the exported one of Ana.
   assert.match(executor, /\.filter_map\(\|\(agent, actor\)\| sim\.bindings\.slot\(actor, "vault"\)\.map\(\|account\| \(agent\.agent_id\.clone\(\), account\)\)\)/);
   assert.match(executor, /if let Some\(addr\) = obs_vault_bound\.get\(&agent\.agent_id\)\.copied\(\)\.or\(obs_vault\) \{/);
+});
+
+test("an observation reads an integer whose sign and width its type holds", () => {
+  assert.equal(observationTypeMismatch("uint", "u64"), undefined);
+  assert.equal(observationTypeMismatch("int", "u32"), undefined);
+  assert.match(observationTypeMismatch("uint", "u128")!, /wider than an observation's 64 bits/);
+  assert.match(observationTypeMismatch("int", "i128")!, /wider than an observation's 64 bits/);
+  assert.match(observationTypeMismatch("uint", "i64")!, /declare the observation `type = "int"`/);
+  assert.match(observationTypeMismatch("int", "u64")!, /declare the observation `type = "uint"`/);
 });

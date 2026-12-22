@@ -119,12 +119,13 @@ function observationType(definition: unknown): string | undefined {
 /**
  * Why an observation of `type` cannot hold a field stored as `stored`, or
  * undefined when it can: a `uint` reads an unsigned integer, an `int` a
- * signed one or an unsigned one narrower than 64 bits.
+ * signed one or an unsigned one narrower than 64 bits, neither a 128-bit one.
  */
-function observationTypeMismatch(type: string, stored: string): string | undefined {
+export function observationTypeMismatch(type: string, stored: string): string | undefined {
   const integer = /^([ui])(8|16|32|64|128)$/.exec(stored);
   if (!integer) return `a ${stored}, not an integer: read a numeric field`;
   const [, sign, bits] = integer;
+  if (bits === "128") return `a ${stored}, wider than an observation's 64 bits, so distinct values would read alike: read a 64-bit field`;
   if (type === "uint" && sign === "i") return `a signed ${stored}: declare the observation \`type = "int"\``;
   if (type === "int" && sign === "u" && Number(bits) >= 64) {
     return `an unsigned ${stored} an int cannot hold: declare the observation \`type = "uint"\``;
@@ -175,12 +176,14 @@ export function unobservedTriggers(
   const read = new Set(declaredObservationReads(adapter, idl).reads.map((entry) => entry.name));
   // A comment that names a key or the builder provides nothing.
   const code = flowsSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
-  const passedOn = code.includes("declared_observations");
+  const passedOn = /\bdeclared_observations\s*\(/.test(code);
+  // Only an `.observe("<key>", ..)` call provides a key; a label or message naming it does not.
+  const observedByHand = (key: string) => new RegExp(`\\.observe\\(\\s*${escapeRegExp(JSON.stringify(key))}`).test(code);
   const found: Array<{ persona: string; condition: string; key: string; reason: "unread" | "flows_predates" }> = [];
   for (const [persona, definition] of Object.entries(adapter.personas).sort(([a], [b]) => compareCodePoints(a, b))) {
     for (const trigger of definition.triggers ?? []) {
       const key = trigger.if.trim().split(/\s+/)[0]!;
-      if (code.includes(JSON.stringify(key)) || (read.has(key) && passedOn)) continue;
+      if (observedByHand(key) || (read.has(key) && passedOn)) continue;
       found.push({ persona, condition: trigger.if, key, reason: read.has(key) ? "flows_predates" : "unread" });
     }
   }
@@ -1529,3 +1532,7 @@ const RUST_KEYWORDS = new Set([
   "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
   "type", "unsafe", "use", "where", "while", "async", "await", "dyn"
 ]);
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
