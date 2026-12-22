@@ -190,7 +190,8 @@ export async function generateSim(
       adapterPath: resolved.path,
       idlProgramId: idl.address,
       programSoPath,
-      recipe: recipe !== undefined
+      recipe: recipe !== undefined,
+      checkBindings: recipe !== undefined && (resolved.adapter.genesis?.bindings.length ?? 0) > 0
     }),
     "utf8"
   );

@@ -213,7 +213,8 @@ from = "@pool.pool"
 - **Bindings.** `[[genesis.bindings]]` fixes the accounts one actor's actions
   of one instruction use, ahead of the exports: Ben always takes Ana's offer.
   A bound account the IDL derives from the others is checked against the
-  derivation on every action. Once a bound account is closed (Ben took the
+  derivation once at the end of setup, where a contradiction is
+  `sim_setup_failed` naming the actor, and again on every action. Once a bound account is closed (Ben took the
   offer), his next `take_offer` is a skip naming it, not a send. Choosing
   among live accounts at action time is not supported.
 

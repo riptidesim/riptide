@@ -8,6 +8,8 @@ export interface RenderMainOptions {
   programSoPath?: string;
   /** The adapter's `[genesis]` recipe builds tick 0 in `src/genesis.rs`. */
   recipe?: boolean;
+  /** The recipe binds accounts, so init builds each bound action once after setup. */
+  checkBindings?: boolean;
 }
 
 export function renderMain(adapter: Adapter, options: RenderMainOptions): string {
@@ -76,7 +78,11 @@ impl Simulation {
         self.world.apply_manifest_if_exists("Riptide.toml")?;
         self.world.name_instructions_with(types::instruction_name);
         self.world.name_errors_with(types::error_name);
-${loadProgram}${options.recipe ? "        genesis::run(self)?;\n        flows::after_genesis(self)" : "        flows::init(self)"}
+${loadProgram}${
+    options.recipe
+      ? `        genesis::run(self)?;\n        flows::after_genesis(self)${options.checkBindings ? "?;\n        executor::check_bindings(self)" : ""}`
+      : "        flows::init(self)"
+  }
     }
 
     #[flow(weight = 100)]

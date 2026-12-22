@@ -97,6 +97,8 @@ interface ExecutorModel {
   personas: Array<{ name: string; def: PersonaDefinition; agentId?: string }>;
   /** Built over a [genesis] recipe: its bindings apply, and a missing export is a skip. */
   recipe: boolean;
+  /** Each (actor, instruction) a recipe binds, built once at the end of setup. */
+  bindingChecks: Array<{ actorIndex: number; actorId: string; instruction: string; buildFn: string }>;
   sharedFields: Map<string, string>;
   agentFields: Map<string, string>;
   usesPersonaArgs: boolean;
@@ -161,7 +163,16 @@ function analyzeExecutor(adapter: Adapter, idl: GenericIdl): ExecutorModel | und
   const personas = adapter.genesis?.actors.length
     ? adapter.genesis.actors.map((actor) => ({ name: actor.persona, def: adapter.personas[actor.persona]!, agentId: actor.id }))
     : personaNames.sort().map((name) => ({ name, def: adapter.personas[name]! }));
-  return { personas, recipe, sharedFields, agentFields, usesPersonaArgs, execFns, actionArms, actionOrder };
+  const actorIndex = new Map((adapter.genesis?.actors ?? []).map((actor, index) => [actor.id, index]));
+  const bindingChecks = (adapter.genesis?.bindings ?? [])
+    .filter((binding) => mapped.some((entry) => entry.ixName === binding.instruction) && actorIndex.has(binding.actor))
+    .map((binding) => ({
+      actorIndex: actorIndex.get(binding.actor)!,
+      actorId: binding.actor,
+      instruction: binding.instruction,
+      buildFn: `build_${rustIdent(binding.instruction)}`
+    }));
+  return { personas, recipe, bindingChecks, sharedFields, agentFields, usesPersonaArgs, execFns, actionArms, actionOrder };
 }
 
 export function renderFlowsStub(): string {
@@ -451,14 +462,26 @@ ${argsLines || "                // (this instruction declares no args)"}
             })
             ${accountsCall}
             .instruction();`;
-  return `    fn ${fnName}(
+  const buildFn = fnName.replace(/^exec_/, "build_");
+  return `    /// \`${entry.ixName}\` for \`actor\`, every account resolved and checked, not sent.
+    fn ${buildFn}(
+        &self,
+        world: &World,
+        actor: &Pubkey,
+        amount: f64,
+    ) -> Result<riptide_sim::solana_sdk::instruction::Instruction> {
+        let _ = amount;
+${build}
+        Ok(instruction)
+    }
+
+    fn ${fnName}(
         &mut self,
         world: &mut World,
         actor: &Pubkey,
         amount: f64,
     ) -> Result<TxOutcome> {
-        let _ = amount;
-${build}
+        let instruction = self.${buildFn}(world, actor, amount)?;
         world
             .transaction()
             .instruction(instruction)
@@ -687,7 +710,7 @@ pub fn drive_personas(
     )?;
     Ok(())
 }
-`;
+${renderBindingChecks(input)}`;
 
   // `FromStr` is only reachable through a rendered pubkey literal (a well-known
   // program, an adapter address, a `@persona.*` pubkey arg, or a PDA seed). An
@@ -711,6 +734,42 @@ use riptide_sim::{step_personas, ActionExecutor, ObservationBuilder, TxOutcome, 
 use crate::Simulation;
 
 ${body}`;
+}
+
+/**
+ * In a recipe crate with bindings: builds each bound (actor, instruction) once
+ * after setup, without sending, so a binding that contradicts what the program
+ * derives fails setup (\`sim_setup_failed\`) instead of reading like a finding
+ * at the first action. An account the actor was never given is the action's
+ * skip, not a setup failure.
+ */
+function renderBindingChecks(input: ExecutorModel): string {
+  if (!input.recipe) return "";
+  const checks = input.bindingChecks
+    .map(
+      (check) => `    check(
+        executor.${check.buildFn}(&sim.world, &sim.actors[${check.actorIndex}], 0.0),
+        ${rustStr(check.actorId)},
+        ${rustStr(check.instruction)},
+    )?;`
+    )
+    .join("\n");
+  return `
+/// Builds every (actor, instruction) the recipe binds once, after setup, without
+/// sending: a binding the program's derivation contradicts fails setup here.
+pub fn check_bindings(sim: &Simulation) -> Result<()> {
+    let executor = GeneratedExecutor::from_sim(sim);
+    let check = |built: Result<riptide_sim::solana_sdk::instruction::Instruction>, actor: &str, instruction: &str| -> Result<()> {
+        match built {
+            Ok(_) => Ok(()),
+            Err(err) if err.downcast_ref::<riptide_sim::AccountUnassigned>().is_some() => Ok(()),
+            Err(err) => Err(anyhow!("genesis binding for \`{actor}\` {instruction}: {err:#}")),
+        }
+    };
+${checks || "    let _ = (&executor, check);"}
+    Ok(())
+}
+`;
 }
 
 function assembleFlows(input: ExecutorModel, genesis: GenesisPlan): string {

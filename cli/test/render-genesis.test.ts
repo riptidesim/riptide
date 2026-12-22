@@ -9,6 +9,7 @@ import { validateAdapter } from "../src/schemas/adapter.js";
 import { GenericIdlSchema } from "../src/sim/idl.js";
 import { compileRecipe } from "../src/sim/render-genesis.js";
 import { renderExecutor } from "../src/sim/render-flows.js";
+import { renderMain } from "../src/sim/render-main.js";
 import { parseToml } from "../src/toml.js";
 
 const FIXTURES = path.resolve(process.cwd(), "..", "fixtures");
@@ -72,6 +73,10 @@ test("each taker's take_offer is sent against the offer the recipe binds for the
   assert.match(executor, /self\.bindings\.check_derived\(actor, "take_offer", "vault", &builder\.resolved_accounts\(\)\?\.vault\.pubkey\)\?;/);
   // Nothing exports `offer`: an actor without a binding skips, naming it, instead of a panic.
   assert.match(executor, /offer: sim\.accounts\.offer\.try_get\("offer"\),/);
+  // Setup builds every bound action once without sending, so a contradicting binding fails setup.
+  assert.match(executor, /check\(\s+executor\.build_take_offer\(&sim\.world, &sim\.actors\[2\], 0\.0\),\s+"ben",\s+"take_offer",\s+\)\?;/);
+  const main = renderMain(adapter, { adapterPath: ESCROW, programSoPath: "escrow.so", recipe: true, checkBindings: true });
+  assert.match(main, /genesis::run\(self\)\?;\s+flows::after_genesis\(self\)\?;\s+executor::check_bindings\(self\)/);
 });
 
 test("an action account that no export or binding gives to any actor is refused", () => {

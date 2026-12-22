@@ -269,7 +269,7 @@ test("the generated executor resolves an instruction's derivable accounts from t
     "amm.toml"
   );
   const executor = renderExecutor(adapter, IDL);
-  const exec = executor.slice(executor.indexOf("fn exec_swap("), executor.indexOf("fn exec_swap(") + 2000);
+  const exec = executor.slice(executor.indexOf("fn build_swap("), executor.indexOf("fn build_swap(") + 2000);
 
   assert.match(exec, /\.resolve\(world, crate::types::SwapFree \{/);
   assert.match(exec, /pool: self\.pool,/);
@@ -308,7 +308,7 @@ function withSwapAccount(account: Record<string, unknown>) {
 
 test("a second signer seat the IDL ties to nothing is the actor: the generated sim signs it", () => {
   const executor = renderExecutor(swapAdapter(), IDL);
-  const exec = executor.slice(executor.indexOf("fn exec_swap("), executor.indexOf("fn exec_swap(") + 2000);
+  const exec = executor.slice(executor.indexOf("fn build_swap("), executor.indexOf("fn build_swap(") + 2000);
   assert.match(exec, /payer: \*actor,/);
   assert.doesNotMatch(exec, /TODO\(account\): `payer`/);
   assert.ok(!planGenesis(swapAdapter(), IDL).gaps.some((gap) => gap.kind === "additional_signer"));
