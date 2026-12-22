@@ -470,9 +470,10 @@ function renderDefaultedAdapterFor(
   }
 
   const plan = planDefaultAdapter(facts);
-  if (!plan) {
+  if ("unmapped" in plan) {
     warnings.push(
-      `${idlRelPath} declares no instructions Riptide can map by itself; wrote the thin bootstrap adapter for ${programName} instead.`
+      `${idlRelPath} declares no instructions Riptide can map by itself; wrote the thin bootstrap adapter for ${programName} instead.` +
+        plan.unmapped.map((reason) => `\n    - ${reason}`).join("")
     );
     return undefined;
   }

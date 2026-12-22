@@ -74,7 +74,11 @@ const AGENT_OWNER_FIELDS = new Set([
  * Plan a defaulted adapter. Returns `undefined` when the IDL declares
  * nothing init can act on — the caller then keeps the thin scaffold.
  */
-export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | undefined {
+/**
+ * The adapter init can write from the IDL alone, or, when it can map
+ * nothing, why (`unmapped`), so the warning can say so.
+ */
+export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | { unmapped: string[] } {
   const inferredAssumptions: string[] = [];
   const unsupportedFields: string[] = [];
 
@@ -82,7 +86,7 @@ export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | undefi
   const declared = new Map(accounts.map((account) => [account.name, account]));
   const instructions = planInstructions(facts, declared, unsupportedFields);
 
-  if (accounts.length === 0 && instructions.length === 0) return undefined;
+  if (accounts.length === 0 && instructions.length === 0) return { unmapped: unsupportedFields };
 
   // Only accounts an instruction actually touches stay in the adapter;
   // an unreferenced account would widen the observed surface without
@@ -214,10 +218,15 @@ function planInstructions(
       .filter((slot) => !declared.has(slot.name) && !accountCoveredWithoutBinding(slot, derived))
       .map((slot) => slot.name);
     if (unresolved.length > 0) {
+      const types = facts.accounts.map((account) => `\`${account.name}\``);
       unsupported.push(
         `instruction \`${instruction.name}\` — account slot(s) ${unresolved
           .map((name) => `\`${name}\``)
-          .join(", ")} could not be resolved from the IDL`
+          .join(", ")} could not be resolved from the IDL` +
+          (types.length > 0
+            ? ` (a slot is matched to the IDL account type of the same name; this IDL's types are ${types.join(", ")}): ` +
+              "declare each under `[accounts]` with its `space`"
+            : "")
       );
       continue;
     }

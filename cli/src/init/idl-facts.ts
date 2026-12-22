@@ -92,7 +92,8 @@ export function collectIdlFacts(parsed: unknown): IdlFacts | undefined {
     accounts.push({
       name,
       declaredSize: positiveInteger(account.size),
-      discriminatorLength: array(account.discriminator).length || undefined,
+      // `[]` declares no discriminator (a native program's raw struct); only an absent one is Anchor's default.
+      discriminatorLength: Array.isArray(account.discriminator) ? account.discriminator.length : undefined,
       fields: inline.length > 0 ? inline : (typeFields.get(normalizeIdlName(name)) ?? [])
     });
   }

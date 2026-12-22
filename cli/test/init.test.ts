@@ -623,3 +623,50 @@ test("init: accounts the IDL derives and a signer of any name do not block a map
   assert.match(unsupported, /`initialize` — account slot\(s\) `mint_to_raise`/);
   assert.match(unsupported, /`refund` — account slot\(s\) `maker`/);
 });
+
+function nativeVaultIdl(account: Record<string, unknown>, slot = "vault"): unknown {
+  return {
+    address: "11111111111111111111111111111111",
+    metadata: { name: "native_vault", version: "0.1.0", spec: "0.1.0" },
+    instructions: [
+      {
+        name: "deposit",
+        discriminator: [3],
+        accounts: [
+          { name: "owner", signer: true },
+          { name: slot, writable: true }
+        ],
+        args: [{ name: "amount", type: "u64" }]
+      }
+    ],
+    accounts: [{ name: "Vault", ...account }],
+    types: [
+      {
+        name: "Vault",
+        type: { kind: "struct", fields: [{ name: "owner", type: "pubkey" }, { name: "amount", type: "u64" }] }
+      }
+    ]
+  };
+}
+
+test("init: an account the IDL gives an empty discriminator is its struct alone; an omitted one is Anchor's", async () => {
+  const space = async (account: Record<string, unknown>) => {
+    const cwd = await mkTempRepo();
+    await writeArtifacts(cwd, [{ soName: "native_vault", idl: nativeVaultIdl(account) }]);
+    assert.equal(await runInit({ force: false, dir: cwd }), 0);
+    return (TOML.parse(await readAdapter(cwd, "native-vault")) as { accounts: { vault: { space: number } } }).accounts.vault.space;
+  };
+  // A native program's account is the Borsh struct itself: a longer one fails its try_from_slice.
+  assert.equal(await space({ discriminator: [] }), 40);
+  assert.equal(await space({}), 48);
+});
+
+test("init: a slot no IDL account type is named after is reported, with the types there are", async () => {
+  const cwd = await mkTempRepo();
+  await writeArtifacts(cwd, [{ soName: "native_vault", idl: nativeVaultIdl({ discriminator: [] }, "user_vault") }]);
+  const stderr = await captureStderr(async () => {
+    assert.equal(await runInit({ force: false, dir: cwd }), 0);
+  });
+  assert.match(stderr, /declares no instructions Riptide can map by itself/);
+  assert.match(stderr, /instruction `deposit` — account slot\(s\) `user_vault` could not be resolved from the IDL \(a slot is matched to the IDL account type of the same name; this IDL's types are `Vault`\)/);
+});
