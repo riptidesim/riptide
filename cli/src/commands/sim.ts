@@ -772,32 +772,33 @@ async function runCargoSim(
     summaryOut = await mkdtemp(path.join(target, "riptide-run-"));
   }
   // Interrupted, the run stops its cargo and removes the folder before exiting as the signal asks.
-  const interrupted = summaryOut ? removeOnSignal(summaryOut) : null;
+  const interrupt: Interrupt = { signal: null, children: new Set() };
+  const stopListening = summaryOut ? removeOnSignal(summaryOut, interrupt) : null;
   try {
-    return await runCargoSimIn(command, simPath, options, io, summaryOut);
+    return await runCargoSimIn(command, simPath, options, io, summaryOut, interrupt);
   } finally {
-    interrupted?.();
-    interruptedBy = null;
+    stopListening?.();
     if (summaryOut) await rm(summaryOut, { recursive: true, force: true });
   }
 }
 
-/** The cargo processes running now, so an interrupt can stop them first. */
-const runningCargo = new Set<ChildProcess>();
 /**
- * The signal an interrupt in progress began with: a cargo it stopped closes
- * as `interrupted`, so its command reports nothing and returns the signal's
- * exit status. Cleared when that command ends, so a host that survives the
- * signal can run another.
+ * One command's interrupt: the signal that stopped it, and the cargo
+ * processes it started, so the interrupt stops only those. Once stopped, the
+ * command starts no more cargo, reports nothing, and returns the signal's
+ * exit status, so a host that survives the signal can run the next command.
  */
-let interruptedBy: NodeJS.Signals | null = null;
+interface Interrupt {
+  signal: NodeJS.Signals | null;
+  children: Set<ChildProcess>;
+}
 
 /**
- * Until the returned function is called, SIGINT or SIGTERM stops any running
- * cargo (forcibly after 5 s), removes `dir`, and ends the process with that
- * signal. A second signal ends it at once.
+ * Until the returned function is called, SIGINT or SIGTERM stops the
+ * command's cargo (forcibly after 5 s), removes `dir`, and ends the process
+ * with that signal. A second signal ends it at once.
  */
-function removeOnSignal(dir: string): () => void {
+function removeOnSignal(dir: string, interrupt: Interrupt): () => void {
   const handlers = new Map<NodeJS.Signals, () => void>();
   const remove = () => {
     for (const [signal, handler] of handlers) process.off(signal, handler);
@@ -805,8 +806,8 @@ function removeOnSignal(dir: string): () => void {
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     const handler = () => {
       remove();
-      interruptedBy = signal;
-      void stopCargo(signal).then(() => {
+      interrupt.signal = signal;
+      void stopCargo(interrupt.children, signal).then(() => {
         rmSync(dir, { recursive: true, force: true });
         process.kill(process.pid, signal);
       });
@@ -817,9 +818,9 @@ function removeOnSignal(dir: string): () => void {
   return remove;
 }
 
-async function stopCargo(signal: NodeJS.Signals): Promise<void> {
+async function stopCargo(children: Set<ChildProcess>, signal: NodeJS.Signals): Promise<void> {
   await Promise.all(
-    [...runningCargo].map(
+    [...children].map(
       (child) =>
         new Promise<void>((resolve) => {
           if (child.exitCode !== null || child.signalCode !== null) return resolve();
@@ -840,7 +841,8 @@ async function runCargoSimIn(
   simPath: string,
   options: RunOptions,
   io: ResolvedCommandIO,
-  summaryOut: string | null
+  summaryOut: string | null,
+  interrupt: Interrupt
 ): Promise<number> {
   const { stdout, stderr } = io;
   const json = options.json === true;
@@ -950,7 +952,7 @@ async function runCargoSimIn(
   }
 
   const cargo = (cargoArgs: string[], human: "show" | "show-and-record" = "show") =>
-    spawnCargo(cargoArgs, cwd, io, json ? "capture" : human);
+    spawnCargo(cargoArgs, cwd, io, json ? "capture" : human, interrupt);
   let build: CargoOutcome;
   let run: CargoOutcome;
   try {
@@ -1476,9 +1478,12 @@ function spawnCargo(
   args: string[],
   cwd: string,
   io: ResolvedCommandIO,
-  output: "capture" | "show" | "show-and-record"
+  output: "capture" | "show" | "show-and-record",
+  interrupt: Interrupt
 ): Promise<CargoOutcome> {
   return new Promise((resolve, reject) => {
+    // An interrupt that came while the command was still preparing starts nothing.
+    if (interrupt.signal) return resolve({ code: signalExit(interrupt.signal), log: "", interrupted: interrupt.signal });
     let log = "";
     const record = (chunk: string) => {
       log += chunk;
@@ -1497,16 +1502,22 @@ function spawnCargo(
       stdio: output === "show" && !io.injected ? "inherit" : ["ignore", "pipe", "pipe"],
       env: { ...process.env }
     });
-    runningCargo.add(child);
+    interrupt.children.add(child);
     child.stdout?.setEncoding("utf8").on("data", handle(io.stdout));
     child.stderr?.setEncoding("utf8").on("data", handle(io.stderr));
     child.once("error", (error) => {
-      runningCargo.delete(child);
+      interrupt.children.delete(child);
       reject(error);
     });
+    // Stopped, it is done when cargo exits: a process cargo started may hold the pipes open after.
+    child.once("exit", () => {
+      if (!interrupt.signal) return;
+      interrupt.children.delete(child);
+      resolve({ code: signalExit(interrupt.signal), log, interrupted: interrupt.signal });
+    });
     child.once("close", (closeCode) => {
-      runningCargo.delete(child);
-      resolve({ code: closeCode ?? 1, log, ...(interruptedBy ? { interrupted: interruptedBy } : {}) });
+      interrupt.children.delete(child);
+      resolve({ code: closeCode ?? 1, log, ...(interrupt.signal ? { interrupted: interrupt.signal } : {}) });
     });
   });
 }
