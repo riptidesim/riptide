@@ -140,6 +140,8 @@ every one of them: each writes one envelope to stdout, and on failure its
   `sim_build_failed`; a failing iteration is `sim_run_failed` with its seed.
   An iteration stopped in tick-0 setup (`init`, or a `[genesis]` step or
   expect) is `sim_setup_failed`: fix the setup it names; it is never a finding.
+  A crate whose adapter or IDL changed since it was generated is
+  `sim_generated_stale`: run the `sim refresh` its `next` gives, then rerun.
 - `riptide sim debug <sim-dir> --seed <hex> [--at <axis>=<value> ...] [--flows N] --json`
   — replay one iteration with verbose labelled transaction logging, returned
   as `data.log`, plus the `data.parameters`, `data.metrics` and

@@ -8,7 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -24,6 +24,7 @@ import {
   runSimSurface,
 } from "../src/commands/sim.js";
 import { proveRun } from "./proven-run.js";
+import { staleGeneration } from "../src/sim/generated-from.js";
 import { createHash } from "node:crypto";
 
 const execFileAsync = promisify(execFile);
@@ -219,6 +220,30 @@ test("sim generate and refresh --json: adapter and IDL problems carry a stable c
     "sim_idl_invalid",
     2
   );
+});
+
+test("sim run --json: a crate generated from an adapter that has since changed is refused until refreshed", async () => {
+  const cwd = await tempRepo("stale");
+  const workspace = path.join(cwd, "derivable");
+  await cp(path.dirname(DERIVABLE_ADAPTER), workspace, { recursive: true });
+  const adapter = path.join(workspace, "adapter.toml");
+  assertSuccess(await drive(cwd, (io) => runSimGenerate({ adapter, json: true }, io)), "sim generate");
+  const sim = path.join(cwd, ".riptide", "sim");
+  assert.equal(await staleGeneration(sim, ".riptide/sim", cwd), undefined, "a fresh crate is current");
+
+  const source = await readFile(adapter, "utf8");
+  await writeFile(adapter, source.replace("action_weights = { contribute = 1.0, withdraw = 0.2 }", "action_weights = { contribute = 1.0, withdraw = 0.9 }"), "utf8");
+  const failure = assertFailure(
+    await drive(cwd, (io) => runSimRun(".riptide/sim", { json: true }, io)),
+    "sim run",
+    "sim_generated_stale",
+    2
+  );
+  assert.match(failure.error!.message, /changed since this crate was generated/);
+  assert.equal(failure.error!.next, "run `riptide sim refresh --adapter derivable/adapter.toml --dir .riptide/sim --json`, then rerun");
+
+  assertSuccess(await drive(cwd, (io) => runSimRefresh({ adapter, json: true }, io)), "sim refresh");
+  assert.equal(await staleGeneration(sim, ".riptide/sim", cwd), undefined, "refresh records the new adapter");
 });
 
 test("sim refresh --json: a refresh is a success envelope", async () => {

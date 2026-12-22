@@ -22,6 +22,7 @@ import { renderBootstrapManifest } from "./render-manifest.js";
 import { renderInvariants, renderSemantics, renderViolations, uncheckedInvariants } from "./render-invariants.js";
 import { argLiteralProblems, renderExecutor, renderFlows, renderFlowsStub, renderRecipeFlows } from "./render-flows.js";
 import { compileRecipe } from "./render-genesis.js";
+import { generationFingerprint, writeGeneratedFrom } from "./generated-from.js";
 import { recipeIdlProblems } from "./recipe-idl.js";
 import {
   renderMain,
@@ -194,6 +195,7 @@ export async function generateSim(
     "utf8"
   );
   await copyRuntimeLockfile(outDir, runtimeSource);
+  await writeGeneratedFrom(outDir, resolved.path, await generationFingerprint(resolved.adapter, resolved.path));
 
   if (recipe !== undefined) {
     await writeFile(path.join(srcDir, "genesis.rs"), recipe, "utf8");

@@ -38,6 +38,7 @@ import {
   type SimManifestLintReport
 } from "../sim/manifest.js";
 import type { SetupGapsReport } from "../sim/setup-gaps.js";
+import { staleGeneration } from "../sim/generated-from.js";
 import {
   cratePackageName,
   crateInputsSha256,
@@ -710,6 +711,14 @@ async function runCargoSim(
       );
     }
     stderr(chalk.red(`riptide sim: ${message}\n`));
+    return 2;
+  }
+
+  const stale = await staleGeneration(cwd, simPath, io.cwd);
+  if (stale) {
+    if (json) return fail(stale, 2);
+    stderr(chalk.red(`riptide sim: ${stale.message}\n`));
+    stderr(`  next: ${stale.next}\n`);
     return 2;
   }
 
