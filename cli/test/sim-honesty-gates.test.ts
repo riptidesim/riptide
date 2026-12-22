@@ -14,7 +14,8 @@ import {
   evaluateDeterminism,
   evaluateLifecycle,
   evaluatePersonasActed,
-  evaluatePositiveControl
+  evaluatePositiveControl,
+  evaluateSweepRead
 } from "../src/sim/honesty-gates.js";
 
 const SWEEP = { name: "nav_markdown_bps", values: [0, 1000, 3000, 5000], seedsPerValue: 2 };
@@ -272,4 +273,40 @@ test("personas gate: passes once a flow stepped them, and is absent when no pers
   assert.equal(evaluatePersonasActed(stepped, ["lp"])?.status, "pass");
   assert.equal(evaluatePersonasActed(healthyDoc(), []), null);
   assert.equal(evaluatePersonasActed(healthyDoc(), null), null);
+});
+
+test("sweep-read gate: passes when the sim read the swept axis, fails when it never did, says nothing for an older runtime", () => {
+  const read = healthyDoc();
+  for (const it of read.iterations) it.sweep_axes_read = ["nav_markdown_bps"];
+  assert.equal(evaluateSweepRead(read)?.status, "pass");
+
+  const unread = healthyDoc();
+  for (const it of unread.iterations) it.sweep_axes_read = ["nav_markdwn_bps"];
+  const gate = evaluateSweepRead(unread);
+  assert.equal(gate?.status, "fail");
+  assert.match(gate!.detail, /^the sweep varies `nav_markdown_bps`, but the sim never read it in any run, so every coordinate ran the same sim/);
+
+  assert.equal(evaluateSweepRead(healthyDoc()), null, "a run that recorded no reads cannot be judged");
+});
+
+test("assess blocks a guided-sim surface whose swept axis the sim never read", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "honesty-unread-"));
+  try {
+    const doc = healthyDoc();
+    for (const it of doc.iterations) it.sweep_axes_read = [];
+    const artifacts = buildCartographyArtifacts({
+      runDoc: doc,
+      sweep: SWEEP,
+      cartography: CARTO,
+      positiveControl: { parameter: "nav_markdown_bps", value: 0 },
+      lifecycle: { required_flows: CORE_FLOWS }
+    });
+    await emitCartographyRoot(artifacts, root);
+    const { code, stderr } = await assessRoot(root);
+    assert.equal(code, 1, stderr);
+    assert.match(stderr, /sweep_read/);
+    assert.match(stderr, /surface is one point repeated/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

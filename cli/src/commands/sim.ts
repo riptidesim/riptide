@@ -73,6 +73,7 @@ import {
 import {
   evaluateLifecycle,
   evaluatePersonasActed,
+  evaluateSweepRead,
   evaluatePositiveControl,
   readLifecycleConfig,
   readPositiveControlConfig,
@@ -1502,6 +1503,7 @@ async function failedRunGates(
     const gates = [
       evaluatePositiveControl(runDoc, positiveControl),
       evaluateLifecycle(runDoc, lifecycle),
+      evaluateSweepRead(runDoc),
       evaluatePersonasActed(runDoc, await generatedActingPersonas(cwd))
     ];
     return gates.filter((gate): gate is GateResult => gate !== null && gate.status !== "pass");

@@ -543,6 +543,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             .flatten()
             .map(PathBuf::from);
         let parameters = world.iteration_parameters().clone();
+        let sweep_axes_read = (!parameters.is_empty()).then(|| world.sweep_axes_read());
         let metrics = world.iteration_metrics().clone();
         let invariant_fires = world.iteration_invariant_fires().to_vec();
         let invariant_steps = world.iteration_invariant_steps().to_vec();
@@ -583,6 +584,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 error,
                 panic,
                 parameters,
+                sweep_axes_read,
                 metrics,
                 invariant_fires,
                 invariant_steps,
@@ -981,6 +983,10 @@ struct GuidedSimIterationArtifact {
     /// byte-identical serialization (and `trace_schema_version` stays 1).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     parameters: BTreeMap<String, f64>,
+    /// In a swept iteration, every axis the sim read with `sweep_value`, even
+    /// none: a swept axis missing here varied nothing. Omitted outside a sweep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sweep_axes_read: Option<Vec<String>>,
     /// Outcome metrics a flow recorded for risk-surface cell percentiles.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     metrics: BTreeMap<String, f64>,

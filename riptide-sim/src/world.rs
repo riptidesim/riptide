@@ -1,6 +1,10 @@
 // Adapted from Trident (MIT) — https://github.com/Ackee-Blockchain/trident
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use borsh::{to_vec, BorshDeserialize, BorshSerialize};
@@ -79,6 +83,9 @@ pub struct World {
     /// artifact so a parameter sweep can be cross-tabulated into a risk
     /// surface. Empty for non-sweep runs (omitted from the artifact).
     iteration_parameters: BTreeMap<String, f64>,
+    /// Every axis `sweep_value` was asked for this iteration: a swept axis
+    /// nothing reads leaves every coordinate the same sim.
+    sweep_reads: RefCell<BTreeSet<String>>,
     /// Per-iteration outcome metrics a flow records (e.g. `bad_debt`,
     /// `liquidations`) for the risk-surface cell metrics. Empty by default.
     iteration_metrics: BTreeMap<String, f64>,
@@ -211,6 +218,7 @@ impl World {
             metrics_config: MetricsConfig::default(),
             regression_config: RegressionConfig::default(),
             iteration_parameters: BTreeMap::new(),
+            sweep_reads: RefCell::new(BTreeSet::new()),
             iteration_metrics: BTreeMap::new(),
             iteration_invariant_fires: Vec::new(),
             iteration_invariant_steps: Vec::new(),
@@ -235,7 +243,13 @@ impl World {
     /// iteration (e.g. the active `rate_shock_bps`). Returns `None` outside a
     /// sweep or before the runner sets it.
     pub fn sweep_value(&self, name: &str) -> Option<f64> {
+        self.sweep_reads.borrow_mut().insert(name.to_owned());
         self.iteration_parameters.get(name).copied()
+    }
+
+    /// The axes `sweep_value` was asked for this iteration, sorted.
+    pub fn sweep_axes_read(&self) -> Vec<String> {
+        self.sweep_reads.borrow().iter().cloned().collect()
     }
 
     /// Record an outcome metric for this iteration (e.g. `bad_debt`,
@@ -1379,6 +1393,16 @@ fn relative_to_cwd(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_world_records_every_sweep_axis_it_is_asked_for() {
+        let mut world = World::default();
+        world.record_parameter("taker_funding_pct", 150.0);
+        assert!(world.sweep_axes_read().is_empty());
+        assert_eq!(world.sweep_value("taker_funding_pct"), Some(150.0));
+        assert_eq!(world.sweep_value("misspelt"), None);
+        assert_eq!(world.sweep_axes_read(), ["misspelt", "taker_funding_pct"]);
+    }
+
     #[test]
     fn a_required_transaction_that_fails_names_the_program_error_first() {
         let named = super::TxOutcome {

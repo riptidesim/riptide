@@ -213,7 +213,7 @@ from = "@pool.pool"
   unsigned integer arg can come from the sweep:
   `amount = { sweep = "taker_funding_pct", scale = 20_000, default = 150 }`
   is the run's `taker_funding_pct` coordinate times 20 000, rounded down, so
-  with an offer asking 2 000 000, `100` funds a taker exactly. `default` is
+  with an offer wanting 2 000 000, `100` funds a taker exactly. `default` is
   used only in a run that sweeps nothing; a run that sweeps a different axis
   fails setup naming both, so a misspelt axis cannot leave every coordinate
   the same. Declare the axis in `[sim.sweep]` in the crate's `Riptide.toml`.

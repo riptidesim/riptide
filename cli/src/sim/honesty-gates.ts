@@ -5,6 +5,7 @@ import { parseToml } from "../toml.js";
 
 import type { GuidedSimStepCheck } from "../campaign/aggregation.js";
 import type { GuidedSimRunDocument } from "./cartography.js";
+import { compareCodePoints } from "../compare.js";
 
 /**
  * Execution-honesty gates: the buildable partial oracle that refuses to let a
@@ -35,7 +36,7 @@ import type { GuidedSimRunDocument } from "./cartography.js";
 
 export const EXECUTION_HONESTY_SCHEMA = "execution-honesty.v1" as const;
 
-export type GateId = "positive_control" | "lifecycle_executed" | "determinism" | "step_checks_judged" | "personas_acted";
+export type GateId = "positive_control" | "lifecycle_executed" | "determinism" | "step_checks_judged" | "personas_acted" | "sweep_read";
 export type GateStatus = "pass" | "fail" | "warn";
 
 export interface GateResult {
@@ -291,6 +292,36 @@ export function evaluatePersonasActed(runDoc: GuidedSimRunDocument, acting: stri
 }
 
 /**
+ * Whether the sim read every axis the sweep varied. One it never asked for
+ * with `sweep_value` (in flows or through a recipe's `{ sweep = .. }`) left
+ * every coordinate the same sim, so the surface is one point repeated: the
+ * gate fails. Null outside a sweep, or for a run from a runtime that did not
+ * record what it read.
+ */
+export function evaluateSweepRead(runDoc: GuidedSimRunDocument): GateResult | null {
+  const swept = runDoc.iterations.filter((iteration) => Object.keys(iteration.parameters ?? {}).length > 0);
+  if (swept.length === 0 || !swept.some((iteration) => iteration.sweep_axes_read !== undefined)) return null;
+  const axes = [...new Set(swept.flatMap((iteration) => Object.keys(iteration.parameters ?? {})))].sort(compareCodePoints);
+  const unread = axes.filter((axis) => !swept.some((iteration) => iteration.sweep_axes_read?.includes(axis)));
+  if (unread.length > 0) {
+    const names = unread.map((axis) => `\`${axis}\``).join(", ");
+    return {
+      id: "sweep_read",
+      status: "fail",
+      detail:
+        `the sweep varies ${names}, but the sim never read it in any run, so every coordinate ran the same sim ` +
+        `and the surface is one point repeated. Read it in setup or a flow: \`world.sweep_value("${unread[0]}")\`, ` +
+        `or \`{ sweep = "${unread[0]}", default = .. }\` for a recipe value.`
+    };
+  }
+  return {
+    id: "sweep_read",
+    status: "pass",
+    detail: `the sim read the swept ${axes.map((axis) => `\`${axis}\``).join(", ")} in its runs.`
+  };
+}
+
+/**
  * R3.3 — determinism. The producer records the surface hash; the emit step
  * passes the freshly hashed on-disk bytes. A mismatch means the surface drifted
  * or was tampered with between `sim surface` and `assess`. The assess command
@@ -335,9 +366,11 @@ export function buildExecutionHonestyReport(input: {
 }): ExecutionHonestyReport {
   const stepGate = evaluateStepChecks(input.stepChecks ?? []);
   const personaGate = evaluatePersonasActed(input.runDoc, input.actingPersonas ?? null);
+  const sweepGate = evaluateSweepRead(input.runDoc);
   const gates: GateResult[] = [
     evaluatePositiveControl(input.runDoc, input.positiveControl),
     evaluateLifecycle(input.runDoc, input.lifecycle),
+    ...(sweepGate ? [sweepGate] : []),
     ...(stepGate ? [stepGate] : []),
     ...(personaGate ? [personaGate] : []),
     {
