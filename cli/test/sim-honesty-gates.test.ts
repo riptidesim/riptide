@@ -357,6 +357,46 @@ test("sweep-read gate: a recipe value counts only if the same site came out diff
   assert.doesNotMatch(early!.detail, /Raise the `scale`/);
 });
 
+test("sweep-read gate: on a grid, a site counts for an axis only between cells that differ in that axis alone", () => {
+  // x and y each take 0 and 1; one iteration per cell, plus a replicate at (0, 0).
+  const grid = (site: (x: number, y: number, replicate: number) => number | undefined, extra?: (x: number) => Record<string, number>) => {
+    const base = healthyDoc().iterations[0]!;
+    const cells = [[0, 0, 0], [0, 0, 1], [1, 0, 0], [0, 1, 0], [1, 1, 0]] as const;
+    const iterations = cells.map(([x, y, replicate], index) => {
+      const value = site(x, y, replicate);
+      return {
+        ...base,
+        iteration: index,
+        parameters: { x, y, ...(extra?.(x) ?? {}) },
+        sweep_axes_read: ["y"],
+        recipe_sweep_values: (value === undefined ? {} : { x: { amount: value } }) as Record<string, Record<string, number>>
+      };
+    });
+    return evaluateSweepRead({ ...healthyDoc(), iterations }, ["x", "y"]);
+  };
+  // The amount follows y, which a flow reads: x changed nothing.
+  const follows = grid((_x, y) => y);
+  assert.equal(follows?.status, "fail");
+  assert.match(follows!.detail, /no recipe value came out different between coordinates that differ only in `x`/);
+  assert.equal(grid((x) => x * 10)?.status, "pass", "a value that follows x");
+  // Replicates that disagree give the same verdict whichever comes first.
+  assert.equal(grid((x, _y, replicate) => (x === 0 && replicate === 1 ? 1 : 0))?.status, grid((x, _y, replicate) => (x === 0 && replicate === 0 ? 1 : 0))?.status);
+  // A parameter a flow records beside the axes adds no cell.
+  const constant = grid((x, _y, replicate) => (x === 0 && replicate === 1 ? undefined : 5), (x): Record<string, number> => (x === 0 ? { z: 1 } : {}));
+  assert.match(constant!.detail, /its amount came out 5 at every coordinate/);
+});
+
+test("sweep-read gate: an earlier runtime's list of recipe values is no evidence", () => {
+  // At the first coordinate setup stopped before a second constant value: [7], elsewhere [0, 7].
+  const doc = healthyDoc();
+  const first = doc.iterations[0]!.parameters!.nav_markdown_bps;
+  for (const it of doc.iterations) {
+    it.sweep_axes_read = [];
+    (it as { recipe_sweep_values?: unknown }).recipe_sweep_values = { nav_markdown_bps: it.parameters!.nav_markdown_bps === first ? [7] : [0, 7] };
+  }
+  assert.equal(evaluateSweepRead(doc, ["nav_markdown_bps"])?.status, "fail");
+});
+
 test("sweep-read gate: an axis named like an object property is judged like any other", () => {
   const doc = healthyDoc();
   for (const it of doc.iterations) {

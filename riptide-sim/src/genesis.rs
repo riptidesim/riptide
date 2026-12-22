@@ -335,15 +335,17 @@ pub fn swept<T: TryFrom<u64>>(
             "sweep axis `{axis}` = {value} times {scale} is not an unsigned integer that fits in u64"
         )
     })?;
-    if let (Some(site), Some(_)) = (site, world.sweep_coordinate(axis)) {
-        world.record_recipe_sweep_value(axis, site, whole);
-    }
-    T::try_from(whole).map_err(|_| {
+    let converted = T::try_from(whole).map_err(|_| {
         anyhow::anyhow!(
             "sweep axis `{axis}` = {value} times {scale} is {whole}, too large for {}",
             std::any::type_name::<T>()
         )
-    })
+    })?;
+    // Only a value the setup could use is evidence the axis changed it.
+    if let (Some(site), Some(_)) = (site, world.sweep_coordinate(axis)) {
+        world.record_recipe_sweep_value(axis, site, whole);
+    }
+    Ok(converted)
 }
 
 /// `value` times `scale`, both non-negative decimals, rounded down; `None`
@@ -425,6 +427,12 @@ mod tests {
                 BTreeMap::from([("large".to_owned(), 1010), ("small".to_owned(), 1)])
             )]),
             "each site's value, and none for a check"
+        );
+        world.record_parameter("funding", 70_000.0);
+        assert!(swept::<u16>(&world, "funding", "1", "0", Some("narrow")).is_err());
+        assert!(
+            !world.recipe_sweep_values()["funding"].contains_key("narrow"),
+            "a value its type cannot hold set up nothing"
         );
     }
 

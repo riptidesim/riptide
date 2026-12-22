@@ -323,37 +323,60 @@ function sameValueGroups(sites: Array<{ site: string; value: number }>): string 
 }
 
 /**
- * What a recipe's swept values on `axis` did across the iterations: each
- * site (a setup value such as `fixture b_ata[ben] amount`) with the distinct
- * coordinates that reached it and, when it never changed, its one value.
- * The axis varied the run if one site gave different values. A site is
- * compared only across iterations that reached it, so one stopped early by
- * a setup failure neither proves nor hides variation.
+ * What a recipe's swept values on `axis` did across the run. A cell is one
+ * coordinate of the declared axes; a site (a setup value such as `fixture
+ * b_ata[ben] amount`) is compared only between cells that differ in `axis`
+ * alone, so a value that changes with another axis is no evidence for this
+ * one, and only cells that reached it count, so an iteration whose setup
+ * stopped early neither proves nor hides variation. Every value a cell gave
+ * is kept, so the verdict does not depend on iteration order. A recorded
+ * value that is not a per-site map (an earlier runtime's list) is no
+ * evidence.
  */
 function recipeSites(
   iterations: GuidedSimRunDocument["iterations"],
-  axis: string
-): { varied: boolean; coordinates: number; sites: Array<{ site: string; coordinates: number; value: number }> } {
-  const bySite = new Map<string, Map<string, number>>();
-  const all = new Set<string>();
+  axis: string,
+  axes: string[]
+): { varied: boolean; cells: number; sites: Array<{ site: string; cells: number; value: number | null }> } {
+  const valueOf = (iteration: GuidedSimRunDocument["iterations"][number], name: string) =>
+    iteration.parameters && Object.hasOwn(iteration.parameters, name) ? iteration.parameters[name]! : null;
+  const others = axes.filter((name) => name !== axis);
+  // site -> cell -> the other axes' values and every value the site gave there
+  const bySite = new Map<string, Map<string, { others: string; values: Set<number> }>>();
+  const cells = new Set<string>();
   for (const iteration of iterations) {
-    const coordinate = JSON.stringify(Object.entries(iteration.parameters ?? {}).sort(([a], [b]) => compareCodePoints(a, b)));
-    all.add(coordinate);
+    const cell = JSON.stringify(axes.map((name) => valueOf(iteration, name)));
+    cells.add(cell);
     const recorded = iteration.recipe_sweep_values;
     if (!recorded || !Object.hasOwn(recorded, axis)) continue;
-    for (const [site, value] of Object.entries(recorded[axis]!)) {
-      const values = bySite.get(site) ?? new Map<string, number>();
-      values.set(coordinate, value);
-      bySite.set(site, values);
+    const sites = recorded[axis];
+    if (!sites || typeof sites !== "object" || Array.isArray(sites)) continue;
+    for (const [site, value] of Object.entries(sites)) {
+      if (typeof value !== "number") continue;
+      const reached = bySite.get(site) ?? new Map<string, { others: string; values: Set<number> }>();
+      const entry = reached.get(cell) ?? { others: JSON.stringify(others.map((name) => valueOf(iteration, name))), values: new Set<number>() };
+      entry.values.add(value);
+      reached.set(cell, entry);
+      bySite.set(site, reached);
     }
   }
-  const sites = [...bySite.entries()]
-    .sort(([a], [b]) => compareCodePoints(a, b))
-    .map(([site, values]) => ({ site, coordinates: values.size, distinct: new Set(values.values()) }));
+  const changesWithAxis = (reached: Map<string, { others: string; values: Set<number> }>) => {
+    const byOthers = new Map<string, Set<string>>();
+    for (const { others: key, values } of reached.values()) {
+      const seen = byOthers.get(key) ?? new Set<string>();
+      seen.add(JSON.stringify([...values].sort((a, b) => a - b)));
+      byOthers.set(key, seen);
+    }
+    return [...byOthers.values()].some((seen) => seen.size > 1);
+  };
+  const sites = [...bySite.entries()].sort(([a], [b]) => compareCodePoints(a, b));
   return {
-    varied: sites.some((site) => site.distinct.size > 1),
-    coordinates: all.size,
-    sites: sites.map((site) => ({ site: site.site, coordinates: site.coordinates, value: [...site.distinct][0]! }))
+    varied: sites.some(([, reached]) => changesWithAxis(reached)),
+    cells: cells.size,
+    sites: sites.map(([site, reached]) => {
+      const values = new Set([...reached.values()].flatMap((entry) => [...entry.values]));
+      return { site, cells: reached.size, value: values.size === 1 ? [...values][0]! : null };
+    })
   };
 }
 
@@ -372,20 +395,25 @@ export function evaluateSweepRead(runDoc: GuidedSimRunDocument, sweptAxes: strin
     .filter((axis) => sweptAxes.includes(axis))
     .sort(compareCodePoints);
   if (axes.length === 0) return null;
-  const recipe = (axis: string) => recipeSites(swept, axis);
+  const recipe = (axis: string) => recipeSites(swept, axis, sweptAxes);
   const unread = axes.filter(
     (axis) => !swept.some((iteration) => iteration.sweep_axes_read?.includes(axis)) && !recipe(axis).varied
   );
   const judged = unread.find((axis) => recipe(axis).sites.length > 0);
   if (judged) {
-    const { sites, coordinates } = recipe(judged);
-    const thin = sites.filter((site) => site.coordinates < coordinates);
+    const { sites, cells } = recipe(judged);
+    const thin = sites.filter((site) => site.cells < cells);
+    const constant = sites.filter((site): site is { site: string; cells: number; value: number } => site.value !== null);
     const detail =
       thin.length > 0
-        ? `the recipe reads \`${judged}\`, but ${thin.map((site) => `its ${site.site} was reached at only ${site.coordinates} of ${coordinates} coordinates`).join(", ")} ` +
+        ? `the recipe reads \`${judged}\`, but ${thin.map((site) => `its ${site.site} was reached at only ${site.cells} of ${cells} coordinates`).join(", ")} ` +
           "(setup stopped before it at the others), and no recipe value or flow showed the axis changing the run. " +
           "Fix the setup failures the run reports, then rerun"
-        : `the recipe reads \`${judged}\`, but ${sameValueGroups(sites)} ` +
+        : constant.length < sites.length
+          ? `the recipe reads \`${judged}\`, but no recipe value came out different between coordinates that differ only in ` +
+            `\`${judged}\` (the ones that change follow the other axes), and no flow read it, so \`${judged}\` changed nothing ` +
+            `in the sim. Give a value on it a \`scale\` that varies it, or read it in a flow with \`world.sweep_value("${judged}")\``
+        : `the recipe reads \`${judged}\`, but ${sameValueGroups(constant)} ` +
           "at every coordinate: each `scale` rounds every coordinate down to the same amount, and no flow read the axis, so " +
           "every coordinate ran the same sim and the surface is one point repeated. Raise the `scale` in the adapter, then " +
           `\`riptide sim refresh\` and rerun, or read the axis in a flow with \`world.sweep_value("${judged}")\``;
