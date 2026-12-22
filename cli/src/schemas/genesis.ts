@@ -5,6 +5,7 @@
 // `sim generate`.
 import { z } from "zod";
 
+import { MAX_EXACT_DIGITS, significantDigits } from "../decimal.js";
 import { ArgLiteralSchema } from "./arg-literal.js";
 
 const Ident = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "use letters, digits and _, not starting with a digit");
@@ -19,10 +20,17 @@ const ValueRefSchema = z.object({ ref: z.string().min(1) }).strict();
  * A number the run's `[sim.sweep]` sets: the swept value times `scale`,
  * rounded down, or `default` times `scale` in a run that sweeps nothing.
  */
+/** A float the CLI and the runtime print as the same decimal. */
+const exactDecimal = (value: number) => significantDigits(value) <= MAX_EXACT_DIGITS;
 const SweptSchema = z.object({
   sweep: Ident,
-  scale: z.number().positive().default(1),
-  default: z.number().nonnegative()
+  scale: z
+    .number()
+    .positive()
+    .max(1e19, "a scale above 10^19 makes any coordinate of 1 or more too large for u64")
+    .refine(exactDecimal, "use at most 15 significant digits, the most a binary float carries exactly")
+    .default(1),
+  default: z.number().nonnegative().refine(exactDecimal, "use at most 15 significant digits, the most a binary float carries exactly")
 }).strict();
 export type GenesisSwept = z.infer<typeof SweptSchema>;
 const AmountSchema = z.union([ArgLiteralSchema, SweptSchema]);

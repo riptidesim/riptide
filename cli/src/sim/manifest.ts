@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
+import { MAX_EXACT_DIGITS, significantDigits } from "../decimal.js";
 import { parseToml } from "../toml.js";
 
 import { AXIS_CONTROLS } from "../campaign/schema.js";
@@ -430,6 +431,15 @@ function validateSweepValues(
           code: "sweep-value-type",
           path: `${diagnosticPath}[${index}]`,
           message: `${diagnosticPath}[${index}] must be a finite number`
+        });
+      } else if (significantDigits(entry) > MAX_EXACT_DIGITS) {
+        findings.push({
+          level: "fail",
+          code: "sweep-value-precision",
+          path: `${diagnosticPath}[${index}]`,
+          message:
+            `${diagnosticPath}[${index}] = ${entry} has ${significantDigits(entry)} significant digits; a sweep value ` +
+            `has at most ${MAX_EXACT_DIGITS}, the most a binary float carries exactly, so the CLI and the sim read the same value`
         });
       }
     });

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { GenesisSchema } from "../src/schemas/genesis.js";
 import { constantSweptValues } from "../src/sim/swept-values.js";
 
+
 const sweep = { name: "funding", values: [100, 101, 102], seedsPerValue: 1 };
 const genesis = (scale: number) =>
   GenesisSchema.parse({
@@ -26,4 +27,15 @@ test("a swept recipe value the coordinates tell apart, or one on an axis the run
   assert.deepEqual(constantSweptValues(genesis(0.01), { name: "other", values: [1, 2], seedsPerValue: 1 }), []);
   // 0.29 times 100 is exactly 29, as the runtime computes it, so 0.29 and 0.3 differ.
   assert.deepEqual(constantSweptValues(genesis(100), { name: "funding", values: [0.29, 0.3], seedsPerValue: 1 }), []);
+});
+
+test("a sweep value or scale the CLI and the sim could read differently is refused", async () => {
+  const { sweepFailures } = await import("../src/sim/manifest.js");
+  // JavaScript prints this float as ...0.2 and Rust as ...0.3, so the two would compute different amounts.
+  const failures = sweepFailures({ name: "funding", values: [100, 1000000000000000.2] });
+  assert.deepEqual(failures.map((finding) => finding.code), ["sweep-value-precision"]);
+  assert.match(failures[0]!.message, /has 17 significant digits; a sweep value has at most 15/);
+  assert.deepEqual(sweepFailures({ name: "funding", values: [0.29, 1e21, 123456789012345] }), []);
+  assert.throws(() => genesis(1.0000000000000002), /at most 15 significant digits/);
+  assert.throws(() => genesis(1e40), /too large for u64/);
 });
