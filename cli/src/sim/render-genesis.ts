@@ -405,11 +405,19 @@ function u64(value: number | string | boolean | GenesisSwept): string {
 
 /** The run's swept value for `value.sweep`, scaled into an integer of type `ty`. */
 function swept(value: GenesisSwept, ty: string): string {
-  return `riptide_sim::genesis::swept::<${ty}>(&sim.world, ${str(value.sweep)}, ${rustF64(value.scale)}, ${rustF64(value.default)})?`;
+  return `riptide_sim::genesis::swept::<${ty}>(&sim.world, ${str(value.sweep)}, ${str(plainDecimal(value.scale))}, ${str(plainDecimal(value.default))})?`;
 }
 
-function rustF64(value: number): string {
-  return Number.isInteger(value) ? `${value}.0` : String(value);
+/** A non-negative number as a plain decimal, never in exponent form: `1e21` is `1000000000000000000000`. */
+export function plainDecimal(value: number): string {
+  const [mantissa, exponentText] = String(value).split("e");
+  const exponent = Number(exponentText ?? 0);
+  const [whole, fraction = ""] = mantissa!.split(".");
+  const digits = whole! + fraction;
+  const point = whole!.length + exponent;
+  if (point <= 0) return `0.${"0".repeat(-point)}${digits}`;
+  if (point >= digits.length) return digits + "0".repeat(point - digits.length);
+  return `${digits.slice(0, point)}.${digits.slice(point)}`;
 }
 
 const actorLocal = (id: string) => `actor_${rustIdent(id)}`;

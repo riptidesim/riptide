@@ -7,7 +7,7 @@ import path from "node:path";
 
 import { validateAdapter } from "../src/schemas/adapter.js";
 import { GenericIdlSchema } from "../src/sim/idl.js";
-import { compileRecipe } from "../src/sim/render-genesis.js";
+import { compileRecipe, plainDecimal } from "../src/sim/render-genesis.js";
 import { renderExecutor } from "../src/sim/render-flows.js";
 import { renderMain } from "../src/sim/render-main.js";
 import { parseToml } from "../src/toml.js";
@@ -111,7 +111,7 @@ test("a recipe amount the sweep sets reads the run's coordinate, and only an uns
   assert.deepEqual(compiled.problems, []);
   assert.match(
     compiled.genesisRs!,
-    /spl_associated_token_account\(actor_ben, fixture_b, riptide_sim::genesis::swept::<u64>\(&sim\.world, "taker_funding_pct", 20000\.0, 150\.0\)\?\)\?;/
+    /spl_associated_token_account\(actor_ben, fixture_b, riptide_sim::genesis::swept::<u64>\(&sim\.world, "taker_funding_pct", "20000", "150"\)\?\)\?;/
   );
 
   const { adapter } = escrow((raw) => {
@@ -119,5 +119,12 @@ test("a recipe amount the sweep sets reads the run's coordinate, and only an uns
     (offer.args as Record<string, unknown>).token_b_wanted_amount = { sweep: "wanted", default: 2_000_000 };
   });
   assert.deepEqual(recipeIdlProblems(adapter.genesis!, adapter.instructions, ESCROW_IDL), []);
-  assert.match(compileRecipe(adapter, ESCROW_IDL).genesisRs!, /token_b_wanted_amount: riptide_sim::genesis::swept::<u64>\(&sim\.world, "wanted", 1\.0, 2000000\.0\)\?/);
+  assert.match(compileRecipe(adapter, ESCROW_IDL).genesisRs!, /token_b_wanted_amount: riptide_sim::genesis::swept::<u64>\(&sim\.world, "wanted", "1", "2000000"\)\?/);
+});
+
+test("a swept scale reaches the runtime as the decimal written, never in exponent form", () => {
+  assert.deepEqual(
+    [20_000, 0.29, 0.01, 1e21, 1e-7, 1.5e-7, 0].map(plainDecimal),
+    ["20000", "0.29", "0.01", "1000000000000000000000", "0.0000001", "0.00000015", "0"]
+  );
 });
