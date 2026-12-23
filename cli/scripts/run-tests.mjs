@@ -21,6 +21,11 @@ args.push(...testFiles);
 // on a machine whose /tmp is memory they would otherwise pile up.
 const runTmp = mkdtempSync(path.join(os.tmpdir(), "riptide-test-run-"));
 const env = { ...process.env, TMPDIR: runTmp, TMP: runTmp, TEMP: runTmp };
+// In a terminal, node's test runner turns color on in the test processes, and
+// the tests compare plain text. FORCE_COLOR settles it alone: with NO_COLOR
+// also set, node prints a warning into the stderr the tests read.
+env.FORCE_COLOR = "0";
+delete env.NO_COLOR;
 env.RIPTIDE_REGISTRY_HOME ??= mkdtempSync(path.join(runTmp, "riptide-test-registry-"));
 
 let result;
