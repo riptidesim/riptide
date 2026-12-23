@@ -1,6 +1,6 @@
 [package]
 name = "riptide-sim"
-version = "0.13.0"
+version = "0.13.1"
 edition = "2021"
 rust-version = "1.97.1"
 description = "Guided Rust simulation API for Riptide project-owned protocol flows."
