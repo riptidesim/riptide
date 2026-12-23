@@ -13,7 +13,7 @@
         "cli-table3": "^0.6.5",
         "commander": "^14.0.3",
         "ora": "^8.2.0",
-        "toml": "^4.1.1",
+        "toml": "^5.0.1",
         "zod": "^4.3.6"
       },
       "bin": {
@@ -365,9 +365,9 @@
       }
     },
     "node_modules/toml": {
-      "version": "4.1.1",
-      "resolved": "https://registry.npmjs.org/toml/-/toml-4.1.1.tgz",
-      "integrity": "sha512-EBJnVBr3dTXdA89WVFoAIPUqkBjxPMwRqsfuo1r240tKFHXv3zgca4+NJib/h6TyvGF7vOawz0jGuryJCdNHrw==",
+      "version": "5.0.1",
+      "resolved": "https://registry.npmjs.org/toml/-/toml-5.0.1.tgz",
+      "integrity": "sha512-EqYNA/YvUNndrA2B3O2ojzLQoTQrBxeZ9UIjQwk8t10oe6n7dwclBwd9IdZQTOKwe6vWX+AXtl6IntXRbepdxQ==",
       "license": "MIT",
       "engines": {
         "node": ">=20"
