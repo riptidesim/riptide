@@ -20,16 +20,36 @@ Assessment Context and, verbatim, under `## Breaches` in `assessment.md`
 - The replay log for the Breach's seed:
 
   ```bash
-  riptide sim debug .riptide/sim --seed <hex> --json
+  riptide sim debug .riptide/sim --seed <hex> [--at <axis>=<value> ...] [--flows <n>] --json
   ```
 
-  This reruns one seed with verbose labelled transaction logging, returned as
+  In a sweep, pass one `--at` per swept axis with the iteration's
+  `parameters`; `sim debug` refuses a swept sim without them
+  (`sim_debug_coordinate_required`). Pass the run's `--flows` too (the
+  `flows_per_iteration` in `guided-sim-run.json`) when it is above 1: without
+  it the replay stops after the first flow, before most Breaches happen. The
+  replay commands `sim run` prints already carry it. `data.status` is `breached` when the
+  replay fired an invariant, and `data.invariant_fires` and `data.metrics`
+  hold what it recorded: confirm the Breach's invariant is among the fires
+  before tracing it. `data.ticks` groups the transactions by the tick they ran
+  in: `phase: "flow"` entries carry the flow step index as `tick` (cite it as
+  `T<tick>`) and the flow's name; `init` is the setup before the first step,
+  `between` the services after step `tick`, and `end` the end-of-run checks.
+  Each transaction carries the `actor` it was sent as and, when refused, the
+  `error_name` that refused it; a flow tick carries `metrics_after`, the
+  metrics recorded by its end, so state recorded in `guided_flow` shows what
+  each step changed.
+  Cite setup and end-of-run transactions by those names, not by a tick number. A sim
+  whose one flow runs the whole lifecycle puts every transaction on `T0`;
+  cite those by their order within it ("`T0`, the fourth transaction:
+  `deposit_liquidity`"). This reruns one iteration with verbose labelled
+  transaction logging, returned as
   `data.log`. The Breach's replay command in the Assessment is the same
   replay run by the pinned Engine, with the Assessment Context's
   `engine_version`:
 
   ```bash
-  npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>
+  npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex> [--at <axis>=<value> ...] [--flows <n>]
   ```
 - The run's `guided-sim-run.json` (flow table, labelled transaction outcomes,
   retained failing seed, failure reason) and the review output for the run.

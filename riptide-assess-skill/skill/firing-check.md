@@ -14,14 +14,40 @@ Invariant needs the `[semantics]` class named in
 [family-library.md](./family-library.md) before it can fire; wire it once as a
 repair, and report it as a Gap if it still cannot be.
 
+The check injects its violation once the flows have run and then runs the
+end-of-run check, so it reaches only invariants that the end-of-run check
+judges from state. An agent invariant that a flow decides by itself (an
+`if loss > bound { record_invariant_fire(..) }` inside the flow) can never
+fire under injection. Write it in two halves instead: the flow records what
+the invariant compares against as a metric (an actor's starting holdings,
+a deposit size), and `invariants.rs` reads current balances at the end and
+compares them with that metric:
+
+```rust
+// flows.rs, before the attack
+sim.world.record_metric("attacker_start_holdings", holdings(&sim.world, &attacker) as f64);
+
+// invariants.rs, called from check()
+let start = sim.world.iteration_metrics()["attacker_start_holdings"];
+if holdings(&sim.world, &attacker) as f64 > start {
+    sim.world.record_invariant_fire("attack_unprofitable");
+}
+```
+
+Its violation then moves the balance the invariant reads, for example
+`Violation::custom("credit the attacker 1,000 units it did not earn", ...)`
+writing a larger amount into the attacker's token account.
+
 1. Pick the injected violation that the invariant exists to catch:
    - a solvency or bad-debt invariant: zero a borrower's collateral, or
      perturb the oracle price past the liquidation line;
    - a conservation invariant: skip one transfer inside a flow;
    - a price or peg invariant: perturb the oracle price outside the band.
 2. Declare it in `.riptide/sim/src/violations.rs`, one `FiringCheck` per
-   invariant. `riptide sim generate` scaffolds one that zeroes the first field
-   the invariant reads; replace it with the violation from step 1:
+   invariant of yours, added to the generated ones `declare` starts from.
+   For a semantic or Floor Invariant, `semantics.rs` scaffolds one that zeroes
+   the first field it reads; to inject the violation from step 1 instead,
+   drop the generated entry by name in `declare` and push yours:
    `Violation::zero_field(account, offset, width)`,
    `Violation::perturb_pyth_price(oracle, drop_bps)`,
    `Violation::skip_transfer(source, destination, amount)`, or

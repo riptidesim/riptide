@@ -156,7 +156,7 @@ test("review: with no path it reviews the Workspace's guided-sim artifacts", asy
   const envelope = JSON.parse(stdout) as { command: string; ok: boolean; data: { schema_version: string } };
   assert.equal(envelope.command, "review");
   assert.equal(envelope.ok, true);
-  assert.equal(envelope.data.schema_version, "guided-sim-review.v1");
+  assert.equal(envelope.data.schema_version, "guided-sim-review.v2");
 });
 
 test("init: completes without input while stdin stays open", async () => {

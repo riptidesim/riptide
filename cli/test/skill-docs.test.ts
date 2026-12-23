@@ -497,7 +497,7 @@ test("the Report stage records every Breach with its pinned replay command and a
   const replay = "npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>";
 
   assert.match(body, /\[causal-trace\.md\]\(\.\/causal-trace\.md\)/);
-  for (const field of ["invariant_id", "seed", "replay_command", "causal_trace"]) {
+  for (const field of ["invariant_id", "seed", "coordinate", "replay_command", "causal_trace"]) {
     assert.ok(report.includes(`"${field}"`), `report.md does not document the Breach field ${field}`);
   }
   assert.ok(report.includes(replay), "report.md does not give the pinned replay command");
@@ -509,7 +509,10 @@ test("the Report stage records every Breach with its pinned replay command and a
     cursor = index;
   }
 
-  assert.match(trace, /riptide sim debug \.riptide\/sim --seed <hex> --json/);
+  assert.match(trace, /riptide sim debug \.riptide\/sim --seed <hex> \[--at <axis>=<value> \.\.\.\] \[--flows <n>\] --json/);
+  assert.match(trace, /flows_per_iteration/, "causal-trace.md does not say a replay runs the run's flow count");
+  assert.match(report, /--flows <flows_per_iteration>/, "report.md does not put the flow count in replay_command");
+  assert.match(trace, /sim_debug_coordinate_required/, "causal-trace.md does not say a sweep replay needs its coordinate");
   assert.match(trace, /`\*\*T<n>\*\*`/);
   assert.doesNotMatch(trace, /not synthesized/, "the gate rejects a Breach without a Causal Trace");
   assert.match(trace, /simulation evidence/);
@@ -772,4 +775,12 @@ test("the reuse stage refreshes, repairs and reruns the previous region, and req
     assert.notEqual(index, -1, `report.md does not order the \`## ${section}\` section`);
     cursor = index;
   }
+});
+
+test("a TOML syntax error names the file, line and column", async () => {
+  const { parseToml } = await import("../src/toml.js");
+  assert.throws(
+    () => parseToml('protocol = "generic"\n\n[lineage] rather than a comment\n', "adapters/escrow.toml"),
+    /^Error: adapters\/escrow\.toml:3:11: TOML syntax error: /
+  );
 });

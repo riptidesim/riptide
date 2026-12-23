@@ -15,6 +15,7 @@ import type { CommandIO } from "../src/contract/index.js";
 import { runAssess } from "../src/commands/assess.js";
 import { runSimSurface } from "../src/commands/sim.js";
 import { runValidate } from "../src/commands/validate.js";
+import { proveRun } from "./proven-run.js";
 
 const EXAMPLES = path.resolve(process.cwd(), "..", "riptide-assess-skill", "skill", "examples");
 const { version: VERSION_PIN } = JSON.parse(readFileSync(path.resolve(process.cwd(), "package.json"), "utf8")) as {
@@ -31,7 +32,7 @@ const PINNED_INPUT = {
   ]
 };
 const EXAMPLE_SEED = "0000000000000000000000000000000000000000000000000000000000000003";
-const EXAMPLE_REPLAY = `${ENGINE} sim debug .riptide/sim --seed ${EXAMPLE_SEED}`;
+const EXAMPLE_REPLAY = `${ENGINE} sim debug .riptide/sim --seed ${EXAMPLE_SEED} --at collateral_price_drop_bps=300`;
 
 interface Envelope {
   schema_version: string;
@@ -89,7 +90,7 @@ function problemOf(envelope: Envelope, code: string): { code: string; message: s
 }
 
 /** A Workspace with surfaced guided-sim evidence and Engine Output rendered into `.riptide/assessment`. */
-async function renderedWorkspace(input: object = PINNED_INPUT): Promise<string> {
+async function renderedWorkspace(input: object = PINNED_INPUT, run: object = {}): Promise<string> {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "riptide-validate-"));
   const simDir = path.join(cwd, ".riptide", "sim");
   const runDir = path.join(simDir, "artifacts", "smoke");
@@ -136,10 +137,12 @@ async function renderedWorkspace(input: object = PINNED_INPUT): Promise<string> 
       status: "passed",
       base_seed: "52".repeat(32),
       retained_failing_seed: null,
-      iterations
+      iterations,
+      ...run
     }),
     "utf8"
   );
+  await proveRun(runDir, simDir);
 
   const surfaced = await drive(cwd, (io) =>
     runSimSurface(".riptide/sim/artifacts/smoke", { sim: ".riptide/sim", json: true }, io)
@@ -155,8 +158,8 @@ async function renderedWorkspace(input: object = PINNED_INPUT): Promise<string> 
 }
 
 /** A complete Assessment: Engine Output, the example Assessment Context, and the composed report. */
-async function validWorkspace(input?: object): Promise<string> {
-  const cwd = await renderedWorkspace(input);
+async function validWorkspace(input?: object, run?: object): Promise<string> {
+  const cwd = await renderedWorkspace(input, run);
   await writeFile(assessmentFile(cwd, "assessment-context.json"), await readFile(EXAMPLE_CONTEXT, "utf8"));
   await writeFile(assessmentFile(cwd, "assessment.md"), await composeReport(cwd));
   return cwd;
@@ -169,7 +172,8 @@ function assessmentFile(cwd: string, name: string): string {
 /** Compose assessment.md the way the Skill's Report stage does: Context sections, then the Engine's render. */
 async function composeReport(
   cwd: string,
-  sections = ["Scope Declaration", "Coverage", "Gaps", "Invariants", "Breaches", "Engine Output"]
+  sections = ["Scope Declaration", "Coverage", "Gaps", "Invariants", "Breaches", "Engine Output"],
+  replay = EXAMPLE_REPLAY
 ): Promise<string> {
   const engineMarkdown = await readFile(assessmentFile(cwd, "assessment.md"), "utf8");
   const { assessment_digest } = JSON.parse(
@@ -183,7 +187,7 @@ async function composeReport(
       "- debt_below_collateral (floor): fired, held\n" +
       "- debt_below_max_borrow (floor): did-not-fire, Gap\n" +
       "- utilization_bound (agent-authored): fired, breached",
-    Breaches: `### utilization_bound\n\nReplay: \`${EXAMPLE_REPLAY}\`\n\n**T4** the first \`borrow\` pushes utilization past the bound.`,
+    Breaches: `### utilization_bound\n\nReplay: \`${replay}\`\n\n**T4** the first \`borrow\` pushes utilization past the bound.`,
     "Engine Output": `Assessment digest: \`${assessment_digest}\`\n\n${engineMarkdown}`
   };
   return sections.map((section) => `## ${section}\n\n${bodies[section]}\n`).join("\n");
@@ -470,7 +474,7 @@ test("validate --json: a Breach with no Causal Trace is rejected", async () => {
     await editContext(cwd, (context) => edit(context.breaches[0]));
     const envelope = await assertRejected(cwd, "validate_breach_causal_trace_missing");
     assert.match(envelope.error!.message, /Breach of invariant "utilization_bound" at seed 0+3 has no Causal Trace/);
-    assert.match(envelope.error!.next, /riptide sim debug \.riptide\/sim --seed 0+3 --json/);
+    assert.match(envelope.error!.next, /riptide sim debug \.riptide\/sim --seed 0+3 --at collateral_price_drop_bps=300 --json/);
   }
 });
 
@@ -498,7 +502,8 @@ test("validate --json: a replay command that is not the seed's replay against th
   for (const replay of [
     `riptide sim debug .riptide/sim --seed ${EXAMPLE_SEED}`,
     `npx --yes @riptidesim/cli@0.11.0 sim debug .riptide/sim --seed ${EXAMPLE_SEED}`,
-    EXAMPLE_REPLAY.replace(/3$/, "4"),
+    EXAMPLE_REPLAY.replace(/3 --at/, "4 --at"),
+    EXAMPLE_REPLAY.replace(/ --at \S+$/, ""),
     `${EXAMPLE_REPLAY} --json`
   ]) {
     const cwd = await validWorkspace();
@@ -506,6 +511,243 @@ test("validate --json: a replay command that is not the seed's replay against th
     const envelope = await assertRejected(cwd, "validate_breach_replay_unpinned");
     assert.ok(envelope.error!.next.includes(EXAMPLE_REPLAY), envelope.error!.next);
   }
+});
+
+test("validate --json: the Engine's rendered markdown must survive verbatim under Engine Output", async () => {
+  const cwd = await validWorkspace();
+  const report = await readFile(assessmentFile(cwd, "assessment.md"), "utf8");
+  const softened = report.replace(/\*\*Verdict:\*\* \S+/, "**Verdict:** ready_to_send");
+  assert.notEqual(softened, report, "the fixture report carries an Engine verdict line");
+  await writeFile(assessmentFile(cwd, "assessment.md"), softened);
+  const envelope = await assertRejected(cwd, "validate_report_engine_output_edited");
+  assert.match(problemOf(envelope, "validate_report_engine_output_edited").next, /verbatim/);
+});
+
+test("validate --json: a Breach in a sweep names its coordinate over exactly the swept axes", async () => {
+  const missing = await validWorkspace();
+  await editContext(missing, (context) => delete context.breaches[0].coordinate);
+  let envelope = await assertRejected(missing, "validate_breach_coordinate_mismatch");
+  assert.match(problemOf(envelope, "validate_breach_coordinate_mismatch").message, /collateral_price_drop_bps/);
+
+  const extra = await validWorkspace();
+  await editContext(extra, (context) => (context.breaches[0].coordinate.oracle_lag_ticks = 2));
+  envelope = await assertRejected(extra, "validate_breach_coordinate_mismatch");
+  assert.match(problemOf(envelope, "validate_breach_coordinate_mismatch").message, /oracle_lag_ticks/);
+});
+
+test("validate --json: the replay command pins the Breach's coordinate", async () => {
+  const cwd = await validWorkspace();
+  await editContext(cwd, (context) => (context.breaches[0].coordinate.collateral_price_drop_bps = 0));
+  const { next } = problemOf(await assertRejected(cwd, "validate_breach_replay_unpinned"), "validate_breach_replay_unpinned");
+  assert.ok(next.includes("--at collateral_price_drop_bps=0"), next);
+});
+
+test("validate --json: the replay command runs as many flows as the run did", async () => {
+  const cwd = await validWorkspace(undefined, { flows_per_iteration: 20 });
+  const { next } = problemOf(await assertRejected(cwd, "validate_breach_replay_unpinned"), "validate_breach_replay_unpinned");
+  assert.ok(next.includes(`${EXAMPLE_REPLAY} --flows 20`), next);
+
+  const replayed = await renderedWorkspace(PINNED_INPUT, { flows_per_iteration: 20 });
+  const report = await composeReport(replayed, undefined, `${EXAMPLE_REPLAY} --flows 20`);
+  await writeFile(assessmentFile(replayed, "assessment-context.json"), await readFile(EXAMPLE_CONTEXT, "utf8"));
+  await editContext(replayed, (context) => (context.breaches[0].replay_command = `${EXAMPLE_REPLAY} --flows 20`));
+  await writeFile(assessmentFile(replayed, "assessment.md"), report);
+  const passed = await validate(replayed);
+  assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
+
+  assert.equal((await validate(await validWorkspace(undefined, { flows_per_iteration: 1 }))).exitCode, 0);
+});
+
+/** The fixture run's iterations, each transaction naming the instructions it sent. */
+function iterationsSending(sent: Array<{ instruction: string; ok: boolean }>): object[] {
+  return [0, 0, 300, 300].map((drop, index) => ({
+    iteration: index,
+    seed: index.toString(16).padStart(64, "0"),
+    status: "passed",
+    panic: false,
+    parameters: { collateral_price_drop_bps: drop },
+    metrics: { bad_debt: drop * 10 + index },
+    tx_outcomes: [
+      { label: "deposit_collateral", ok: true },
+      { label: "liquidate", ok: true },
+      ...sent.map(({ instruction, ok }) => ({ label: `step_${instruction}`, ok, instructions: [instruction] }))
+    ],
+    ...(index === 3 ? { invariant_fires: ["solvency"] } : {})
+  }));
+}
+
+test("validate --json: Coverage claims only the instructions a successful transaction sent", async () => {
+  // The example context claims deposit_collateral, borrow and liquidate exercised, withdraw_collateral not.
+  const claimed = [
+    { instruction: "deposit_collateral", ok: true },
+    { instruction: "liquidate", ok: true }
+  ];
+
+  const unevidenced = await validWorkspace(undefined, {
+    iterations: iterationsSending([...claimed, { instruction: "borrow", ok: false }])
+  });
+  const { message, next } = problemOf(
+    await assertRejected(unevidenced, "validate_coverage_unevidenced"),
+    "validate_coverage_unevidenced"
+  );
+  assert.match(message, /lists `borrow` as exercised, but no successful transaction of the run sent it \(sent: deposit_collateral, liquidate\)/);
+  assert.match(next, /coverage\.instructions\.not_exercised with a Gap/);
+
+  const understated = await validWorkspace(undefined, {
+    iterations: iterationsSending([
+      ...claimed,
+      { instruction: "borrow", ok: true },
+      { instruction: "withdraw_collateral", ok: true }
+    ])
+  });
+  assert.match(
+    problemOf(await assertRejected(understated, "validate_coverage_understated"), "validate_coverage_understated").message,
+    /`withdraw_collateral` as not exercised, but a successful transaction of the run sent it/
+  );
+
+  const honest = await validWorkspace(undefined, {
+    iterations: iterationsSending([...claimed, { instruction: "borrow", ok: true }])
+  });
+  const passed = await validate(honest);
+  assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
+});
+
+test("validate --json: Coverage claims only the actors a successful transaction was sent as", async () => {
+  // The example context claims borrower and keeper exercised, admin not.
+  const sentAs = (actors: Array<{ actor: string; ok: boolean }>) =>
+    iterationsSending([]).map((iteration) => ({
+      ...iteration,
+      tx_outcomes: [
+        ...(iteration as { tx_outcomes: object[] }).tx_outcomes,
+        ...actors.map(({ actor, ok }) => ({ label: "step", ok, actor }))
+      ]
+    }));
+
+  const keeperNeverLanded = await validWorkspace(undefined, {
+    iterations: sentAs([
+      { actor: "borrower", ok: true },
+      { actor: "keeper", ok: false }
+    ])
+  });
+  const { message, next } = problemOf(
+    await assertRejected(keeperNeverLanded, "validate_coverage_unevidenced"),
+    "validate_coverage_unevidenced"
+  );
+  assert.match(message, /lists `keeper` as exercised, but no successful transaction of the run was sent as it \(sent as: borrower\)/);
+  assert.match(next, /coverage\.actors\.not_exercised/);
+  assert.match(next, /\.actor\("<name>"\)/);
+
+  const adminActed = await validWorkspace(undefined, {
+    iterations: sentAs([
+      { actor: "borrower", ok: true },
+      { actor: "keeper", ok: true },
+      { actor: "admin", ok: true }
+    ])
+  });
+  assert.match(
+    problemOf(await assertRejected(adminActed, "validate_coverage_understated"), "validate_coverage_understated").message,
+    /`admin` as not exercised, but a successful transaction of the run was sent as it/
+  );
+
+  const honest = await validWorkspace(undefined, {
+    iterations: sentAs([
+      { actor: "borrower", ok: true },
+      { actor: "keeper", ok: true }
+    ])
+  });
+  const passed = await validate(honest);
+  assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
+
+  // An actor the run sent as but the Context leaves out of both lists.
+  const unlisted = await validWorkspace(undefined, {
+    iterations: sentAs([
+      { actor: "borrower", ok: true },
+      { actor: "keeper", ok: true },
+      { actor: "liquidator", ok: true }
+    ])
+  });
+  assert.match(
+    problemOf(await assertRejected(unlisted, "validate_coverage_understated"), "validate_coverage_understated").message,
+    /leaves `liquidator` out of coverage\.actors, but a successful transaction of the run was sent as it/
+  );
+
+  // A run that records actors but sent as no one evidences that nobody acted:
+  // the claim that borrower acted is checked, not skipped.
+  const sentNothing = await validWorkspace(undefined, { evidence: { actors: true }, iterations: sentAs([]) });
+  assert.match(
+    problemOf(await assertRejected(sentNothing, "validate_coverage_unevidenced"), "validate_coverage_unevidenced").message,
+    /lists `borrower` as exercised, but no successful transaction of the run was sent as it/
+  );
+});
+
+test("an instruction the run tried but skipped every time, its account gone, must be a Gap", async () => {
+  const sent = iterationsSending([
+    { instruction: "deposit_collateral", ok: true },
+    { instruction: "liquidate", ok: true },
+    { instruction: "borrow", ok: true }
+  ]);
+  const skipping = (skipped: Record<string, number>) =>
+    sent.map((iteration) => ({ ...iteration, skipped }));
+
+  // `repay` was skipped 3 times per iteration and never succeeded; the Context leaves it out.
+  const unlisted = await validWorkspace(undefined, { iterations: skipping({ repay: 3, borrow: 1 }) });
+  const { message, next } = problemOf(
+    await assertRejected(unlisted, "validate_coverage_understated"),
+    "validate_coverage_understated"
+  );
+  assert.match(message, /leaves `repay` out of coverage\.instructions, but the run skipped 12 attempts at it because an account it reads was gone, and no transaction of it succeeded/);
+  assert.match(next, /not_exercised with a Gap/);
+
+  // `withdraw_collateral` is already a Gap, and `borrow` was skipped once but also sent: both pass.
+  const listed = await validWorkspace(undefined, { iterations: skipping({ withdraw_collateral: 2, borrow: 1 }) });
+  const passed = await validate(listed);
+  assert.equal(passed.exitCode, 0, JSON.stringify(passed.envelope.data));
+
+  // A run that recorded no instruction names still recorded the skips: `repay` must be accounted for.
+  const unnamed = iterationsSending([]).map((iteration) => ({ ...iteration, skipped: { repay: 3 } }));
+  const unnamedMessage = problemOf(
+    await assertRejected(await validWorkspace(undefined, { iterations: unnamed }), "validate_coverage_understated"),
+    "validate_coverage_understated"
+  ).message;
+  assert.match(unnamedMessage, /leaves `repay` out of coverage\.instructions, but the run skipped 12 attempts at it/);
+
+  const engine = await readFile(assessmentFile(await renderedWorkspace(undefined, { iterations: skipping({ repay: 3, borrow: 1 }) }), "assessment.md"), "utf8");
+  assert.match(engine, /\| Instruction \| Skipped \| Why \| Refused \| Ever succeeded \|\n\| --- \| --- \| --- \| --- \| --- \|\n\| `repay` \| 12 \| — \| 0 \| \*\*never\*\* \|\n\| `borrow` \| 4 \| — \| 0 \| yes \|\n/);
+
+  // `repay` also reached the program once per iteration and was refused: counted, still never succeeded.
+  const refusedToo = skipping({ repay: 3 }).map((iteration) => ({
+    ...iteration,
+    tx_outcomes: [
+      ...(iteration as unknown as { tx_outcomes: object[] }).tx_outcomes,
+      { label: "repay", ok: false, instructions: ["repay"], error_name: "Overflow" }
+    ]
+  }));
+  const refusedReport = await readFile(assessmentFile(await renderedWorkspace(undefined, { iterations: refusedToo }), "assessment.md"), "utf8");
+  assert.match(refusedReport, /\| `repay` \| 12 \| — \| 4 \| \*\*never\*\* \|\n/);
+});
+
+test("the Engine Output lists the transactions the program refused that the sim did not expect", async () => {
+  const refused = iterationsSending([]).map((iteration) => ({
+    ...iteration,
+    tx_outcomes: [
+      ...(iteration as { tx_outcomes: object[] }).tx_outcomes,
+      { label: "withdraw", ok: false, instructions: ["withdraw_liquidity"], actor: "lp", error: "InstructionError(0, Custom(3012))", error_name: "AccountNotInitialized", refusal: { kind: "account", account: "depositor_account_liquidity" } },
+      { label: "withdraw", ok: false, instructions: ["withdraw_liquidity"], actor: "whale", error: "InstructionError(0, Custom(3012))", error_name: "AccountNotInitialized", refusal: { kind: "account", account: "depositor_account_liquidity" } },
+      { label: "deposit", ok: false, instructions: ["deposit_liquidity"], actor: "lp", error: "InstructionError(0, Custom(9))" },
+      { label: "liquidate_healthy", ok: false, expected_error: true, error: "InstructionError(0, Custom(6001))", error_name: "Healthy" }
+    ]
+  }));
+  const cwd = await renderedWorkspace(undefined, { iterations: refused });
+  const engine = await readFile(assessmentFile(cwd, "assessment.md"), "utf8");
+
+  assert.match(
+    engine,
+    /\| Instruction \| Refused with \| Refused by \| Account \| Count \| Sent as \|\n\| --- \| --- \| --- \| --- \| --- \| --- \|\n\| `withdraw_liquidity` \| `AccountNotInitialized` \| an account check \| `depositor_account_liquidity` \| 8 \| `lp`, `whale` \|\n\| `deposit_liquidity` \| `InstructionError\(0, Custom\(9\)\)` \| — \| — \| 4 \| `lp` \|\n/
+  );
+  assert.doesNotMatch(engine, /Healthy/, "a refusal the sim declared as expected is not listed");
+
+  const clean = await renderedWorkspace(undefined, { iterations: iterationsSending([]) });
+  assert.doesNotMatch(await readFile(assessmentFile(clean, "assessment.md"), "utf8"), /Refused with/);
 });
 
 test("validate --json: a breached invariant needs a Breach, and a Breach needs a breached invariant", async () => {

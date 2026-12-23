@@ -43,6 +43,7 @@ flowchart TB
     subgraph Code["Guided-sim crate — project-owned Rust"]
         F["flows.rs — protocol behavior"]
         I["invariants.rs — checks"]
+        SE["semantics.rs — generated semantic and Floor Invariants"]
         V["violations.rs — Firing Check injections"]
         S["services/ — local oracle/orderbook models"]
         M["Riptide.toml — bootstrap manifest"]
@@ -62,8 +63,13 @@ flowchart TB
    `liquid-staking.toml`, `stablecoin.toml`, `resource-grinder.toml`. The
    adapter is the wiring contract and the input to codegen.
 2. **Guided-sim crate** — the Rust crate `riptide sim generate` scaffolds
-   at `.riptide/sim/`. Generated `types.rs` (typed IDL builders) and
-   `accounts.rs` (address storage) are regenerated code; `flows.rs`,
+   at `.riptide/sim/`. Generated `types.rs` (typed IDL builders),
+   `accounts.rs` (address storage) and `executor.rs` (the persona roster and
+   the executor that turns each persona action into its mapped instruction)
+   and `semantics.rs` (the adapter's `[semantics]` invariants and the
+   family's Floor Invariants, with their Firing Checks)
+   are rewritten from the adapter on every generate, so an adapter change
+   always reaches the sim; `flows.rs`,
    `invariants.rs`, `violations.rs`, `types_ext.rs`, and `services/` are
    project-owned.
    This is where protocol behavior lives: dynamic `remaining_accounts`,
@@ -98,9 +104,11 @@ the adapter and its IDL and writes the crate:
     ├── main.rs
     ├── types.rs        — generated typed builders from the adapter IDL
     ├── accounts.rs     — generated address-storage fields
-    ├── flows.rs        — project-owned protocol behavior
-    ├── invariants.rs   — project-owned checks
-    ├── violations.rs   — project-owned Firing Check violations
+    ├── executor.rs     — generated personas and instruction executor
+    ├── flows.rs        — project-owned tick-0 setup and per-flow behavior
+    ├── semantics.rs    — generated semantic and Floor Invariants, with their Firing Checks
+    ├── invariants.rs   — project-owned checks, after semantics.rs
+    ├── violations.rs   — project-owned Firing Check violations, after semantics.rs
     └── services/       — project-owned local service models
 ```
 
@@ -113,8 +121,9 @@ with only Rust and Cargo present, can be committed alongside the
 program, and survives Engine upgrades.
 
 `riptide sim refresh` replaces only the generated files (`types.rs`,
-`accounts.rs`) after an IDL or account-list change, preserving the
-project-owned files. See [guided simulations](guided-sim.md) for the
+`accounts.rs`, `executor.rs`, `semantics.rs`, `main.rs`, the manifest, the
+lockfile and the vendored runtime) after an IDL or account-list change,
+preserving the project-owned files. See [guided simulations](guided-sim.md) for the
 full ownership rules and the `Riptide.toml` schema.
 
 ## The `riptide-sim` runtime
@@ -191,7 +200,7 @@ and its JSON contract are in [Engine command contract](#engine-command-contract)
 
 | Stage | Engine commands | Output |
 | --- | --- | --- |
-| Setup | `init`, `readiness`, `sim generate`, `sim refresh`, `sim lint` | the Workspace, the adapter and the guided-sim crate |
+| Setup | `init`, `readiness`, `sim draft-recipe`, `sim generate`, `sim refresh`, `sim lint` | the Workspace, the adapter and the guided-sim crate |
 | Run | `sim run` | `guided-sim-run.json` and `rerun.sh` |
 | Firing Check | `sim run --firing-check` | which invariants fired |
 | Repair | `sim debug`, `review` | the replay log of a failing seed |
@@ -207,9 +216,36 @@ runs the simulation.
 Several commands let the Skill diagnose the Workspace before any
 simulation runs:
 
-- **`riptide readiness <path>`** inspects local protocol evidence
-  readiness (adapter, guided-sim crate, artifacts) and runs the static
-  health check for that repo. The health check probes the documented
+- **`riptide readiness <path>`** reports where the repo stands on the
+  sim pipeline and runs the static health check for that repo. The
+  `readiness.v2` levels are L0 candidate, L1 local repo, L2 build
+  artifacts, L3 a `.riptide` adapter that loads, L4 a generated sim crate
+  (`Riptide.toml`), L5 a risk surface (`risk-surface.json`) and L6 an
+  assessment (`assessment.json`); each output is found up to 12
+  directories below `.riptide/`, and `nextActions[0]` is the command for the first missing
+  stage. A stage counts only when its output is current: a sim crate older
+  than its adapter, program `.so` or IDL (the adapter named in its
+  `setup-gaps.json`); a risk surface whose summary carries no
+  `guided_sim_provenance` (built before runs recorded it), whose bytes no
+  longer match the hash its summary recorded, whose crate's inputs no
+  longer hash as they did when the run ran, or one of whose compiled
+  sources, loaded programs or account snapshots no longer hashes the same;
+  or an assessment whose
+  `reproduction.hashes.surface_sha256` and `summary_sha256` do not both
+  match a current surface and the `campaign-summary.json` beside it, is
+  reported as `sim-crate-stale`, `risk-surface-stale` or
+  `assessment-stale`, and the level drops to the last current stage.
+  Surface currency is by content, not modification time: touching a file
+  without changing it keeps the surface current. A surface's summary names the
+  sim crate whose sweep built it (`guided_sim_crate`). Each crate has its
+  own stage, counting only its own surfaces and the Assessments built from
+  them, and the workspace level is that of its least advanced crate: with
+  several crates, each needs a current crate, a surface of its own and an
+  Assessment of that surface. The next actions name that crate: its
+  `--dir` when regenerating, a sweep and surface both written to
+  `<crate>/artifacts/sweep` so two crates' surfaces never overwrite each
+  other, and the next free `.riptide/assessments/NNN`.
+  The health check probes the documented
   toolchain surface (`node`, `npm`, `rustc`, `cargo`, `solana`,
   `cargo-build-sbf`) via `execFile` without spawning a shell, and walks
   adapters under `<path>/.riptide/adapters/*.toml` and
@@ -218,14 +254,18 @@ simulation runs:
   when at least one check fails. A `--case-studies` corpus run has no
   health check.
 - **`riptide sim lint <path>`** validates the guided-sim `Riptide.toml`
-  manifest (see [Input validation](#input-validation)).
+  manifest (see [Input validation](#input-validation)), and warns where the
+  crate's authored sources read an instruction account by position
+  (`positional-account`) instead of by name.
 - **`riptide review [path]`** (default `.riptide/sim/artifacts`) reads a
   guided-sim artifact, campaign root or retained case cold, validate `rerun.sh` with
   `sh -n` without executing it, and emit reviewer markdown or `--json`
   with retained seed, flow counts, labelled transaction outcomes, the
   compact flow trace, failure reason, and rerun command.
-- **`riptide sim debug <path> --seed <hex>`** reruns one seed with
-  verbose labelled transaction logging.
+- **`riptide sim debug <path> --seed <hex> [--at <axis>=<value> ...]`**
+  reruns one iteration with verbose labelled transaction logging. A sweep
+  iteration is a seed at a coordinate, so a swept sim needs one `--at` per
+  axis.
 
 These surfaces are **simulation evidence**, not audit signoff. A run
 result describes the declared simulation run, not a security
@@ -279,7 +319,12 @@ text output without it is a debugging aid for contributors.
   `init_scaffold_failed`.
 - **`readiness`**: `data` is the readiness report with the health report
   under `data.health` (or the case-study corpus, which has no health
-  block). PASS and WARN health are a success envelope; a FAIL is
+  block). Each adapter in `data.health.adapters` lists its lint fail and
+  warn findings, fails first, under `findings` (`level`, `code`,
+  `subject`, `message`, `hint`), and a FAIL's `error.next` quotes the
+  first failing finding. A mapped instruction's first signer is the
+  persona actor whatever the IDL names it, as in the generated sim, so it
+  needs no `[accounts]` binding. PASS and WARN health are a success envelope; a FAIL is
   `health_checks_failed` with the whole report still as `data`, and a
   health report that cannot be assembled is `health_report_failed`. Other
   failures: `readiness_missing_target`, `readiness_case_studies_not_found`,
@@ -294,7 +339,11 @@ text output without it is a debugging aid for contributors.
   `review_rerun_script_missing`, `review_rerun_script_invalid`,
   `review_failed`.
 - **`assess`**: `data` is the `assess-cli.v1` result. Failures:
-  `assess_no_evidence`, `assess_input_not_found`, `assess_input_unreadable`,
+  `assess_no_evidence`, `assess_run_not_surfaced` (a single run folder without
+  its surface), `assess_sweep_needs_surface` (a workspace whose run is a sweep:
+  a sweep is assessed from its surface, never as one run), `assess_evidence_stale` (the sim crate, a program or a
+  snapshot the run used changed after it, or the adapter or IDL the crate was
+  generated from did), `assess_input_not_found`, `assess_input_unreadable`,
   `assess_input_invalid`, `assess_artifact_unreadable`, `assess_artifact_malformed`,
   `assess_artifact_schema_mismatch`, `assess_artifacts_inconsistent`,
   `assess_surface_digest_mismatch`, `assess_honesty_gates_blocked` (with
@@ -385,18 +434,31 @@ text output without it is a debugging aid for contributors.
   each of its Floor Invariants with the expression the sim checks and whether
   it is `wired`. The Floor Invariants live in `cli/src/sim/floor-invariants.ts`,
   one set per family, each reading only the derived observations the
-  family's semantic class requires. `invariants.rs` checks every wired one
+  family's semantic class requires. `semantics.rs` checks every wired one
   the adapter does not already declare (an adapter invariant with a Floor
-  Invariant's ID adapts it), and `violations.rs` declares a Firing Check for
-  every one; an unwired Floor Invariant's check cannot be applied, so it
-  reports `did-not-fire` until the adapter declares its class. A genesis with
+  Invariant's ID adapts it) and declares a Firing Check for every one;
+  `invariants.rs` and `violations.rs` call it before the Skill's own; an unwired Floor Invariant's check cannot be applied, so it
+  reports `did-not-fire` until the adapter declares its class.
+  `data.unchecked_invariants` lists each declared or wired Floor Invariant
+  the sim leaves out, with the reason: a role field it reads that neither the
+  account's decoder nor the IDL layout (`cli/src/sim/account-layout.ts`)
+  places, or a field the roles do not declare. The generated code never
+  reads a field at a guessed offset. A genesis with
   unresolved tick-0 seams in a freshly generated `src/flows.rs` is
   `sim_setup_gaps` (exit 2, with the same `data`); seams in a preserved
   `flows.rs` are not a failure. Failures: `sim_adapter_not_found`,
   `sim_adapter_invalid`, `sim_adapter_unsupported`, `sim_idl_invalid`,
-  `sim_runtime_missing`, `sim_generate_failed`.
+  `sim_runtime_missing`, `sim_generated_file_collision` (a hand-written
+  `executor.rs` or `semantics.rs` generate would overwrite), `sim_generate_failed`.
 - **`sim refresh`**: `data` names the crate, adapter and IDL. Failures: the
   `sim generate` adapter and IDL codes, and `sim_refresh_failed`.
+- **`sim draft-recipe`**: `data.recipe` is `[[genesis.*]]` TOML drafted from
+  the adapter and IDL (setup instructions in dependency order, mint fixtures,
+  derived references, exports), `data.decisions` what it could not decide,
+  each value as a `<decide: ...>` placeholder `generate` refuses, and
+  `data.has_recipe` whether the adapter already has one. It writes nothing.
+  Failures: the `sim generate` adapter and IDL codes, and
+  `sim_draft_recipe_failed`.
 - **`sim lint`**: `data` is the lint report (`verdict`, exit code, findings).
   PASS and WARN are a success envelope; FAIL is `sim_lint_failed`, whose
   `next` is the first failing finding's hint, or `sim_lint_manifest_missing`
@@ -406,11 +468,37 @@ text output without it is a debugging aid for contributors.
   captured, not streamed. `sim run`'s `data` names the crate, the `--out`
   directory, the sweep, a summary of `guided-sim-run.json` and any
   execution-honesty gate that would block at `assess`. `sim debug`'s `data`
-  is the replay: the seed, `status` (`passed` or `failed`), the runner's
-  failure and the verbose `log`; a failing seed is a successful replay.
-  Failures: `sim_crate_not_found`, `sim_build_failed` (compiler output as
+  is the replay: the seed, `status` (`passed`, `breached` when an invariant
+  fired, or `failed`), the runner's failure, the iteration's `parameters`,
+  `metrics` and `invariant_fires`, `invariant_steps` (each change in what the
+  checks after every flow step found for an invariant declared
+  `check = "every_step"`: `breached`, `held` again, or `unavailable` while an
+  account it reads does not exist, with `service` naming the service it
+  followed when the check came after one rather than the flow), its transactions grouped by tick as
+  `ticks` (`init`, each flow step with its index and flow, `between` steps,
+  `end`), and the verbose `log`; a failing seed is a successful replay.
+  With `--out`, `sim run` first removes the directory's previous run and
+  provenance, then, after the run, writes `run-provenance.json` beside
+  `guided-sim-run.json`: the run's sha256, the path to the crate, its
+  package name and a digest of the crate's inputs (manifests, lockfile,
+  toolchain, `src/` and path dependencies such as the runtime, all the way
+  down, and the `[[sim.accounts]]` snapshots), and, from the dep-info cargo
+  writes beside the release binary, every source file the compiler read,
+  with its sha256: files an `include!`, `include_str!` or `#[path]` pulls in
+  from outside `src/` among them. The run itself records the sha256 of every
+  program `.so` and account snapshot it loaded, fork caches included. A run
+  whose every iteration errored records no provenance. These check local
+  freshness and consistency, not authenticity.
+  Failures: `sim_crate_not_found`, `sim_sweep_invalid` (a `[sim.sweep]`
+  block `sim lint` rejects), `sim_build_failed` (compiler output as
   `data.diagnostics`, cargo's exit code), `sim_run_failed` (the seed to
-  replay as `data.failing_seed`), `sim_runner_failed` (the runner stopped
+  replay as `data.failing_seed`), `sim_setup_failed` (the failing iteration
+  stopped in `init`, before any flow ran), `sim_generated_stale` (the
+  adapter, the IDL or the Engine changed since `generate` or `refresh` wrote
+  the crate's `generated-from.json`), `sim_run_inputs_changed` (the crate's
+  inputs changed while it ran), `sim_run_sources_unknown` (cargo wrote no
+  dep-info for the crate's single binary, so the sources it was built from
+  cannot be recorded), `sim_runner_failed` (the runner stopped
   before any iteration failed), `sim_cargo_unavailable`.
 - **`sim run --firing-check`**: instead of the simulation, runs init and
   the flows on one seed, then, per invariant the sim's `#[violations]`
@@ -424,9 +512,20 @@ text output without it is a debugging aid for contributors.
   the build and cargo codes of `sim run`.
 - **`sim surface`**: `data` names the output directory, the campaign ID,
   the files written and the execution-honesty gate report. The files are
-  byte-identical to the ones the human path writes. Failures:
+  byte-identical to the ones the human path writes. The run must carry the
+  `run-provenance.json` `sim run --out` wrote: the surface is attributed to
+  the crate it names (`--sim` is optional and, when given, must be that
+  crate), only while the run file, the crate's inputs, every source the
+  sim was compiled from and every program and snapshot the run loaded still
+  hash as recorded. The summary carries that provenance as
+  `guided_sim_provenance` (the inputs digest, the run's sha256, the compiled
+  sources, and the programs and snapshots it loaded). Failures:
   `sim_surface_run_not_found`, `sim_surface_run_malformed`,
-  `sim_surface_sweep_missing`, `sim_surface_failed`.
+  `sim_surface_run_unverified` (no provenance, or the run changed after it
+  was written), `sim_surface_crate_mismatch`, `sim_surface_sweep_missing`,
+  `sim_sweep_invalid`, `sim_surface_run_stale` (the crate changed since the
+  run), `sim_surface_axes_mismatch` (the run swept other axes than the
+  manifest declares), `sim_surface_failed`.
 - **`sim fork`**: `data` names the address, cluster, snapshot path and
   whether the cache was reused. Failures: `sim_fork_cache_invalid`,
   `sim_fork_fetch_failed`, `sim_fork_account_not_found`, `sim_fork_failed`.

@@ -30,7 +30,7 @@ import { promisify } from "node:util";
 
 import { monorepoRootFromModule } from "../orchestrator/index.js";
 import { loadAdapter } from "../adapter/resolve.js";
-import { lintAdapter, deriveRepoRoot } from "../lint/index.js";
+import { lintAdapter, deriveRepoRoot, type LintFinding } from "../lint/index.js";
 import { resolveAdapterRuntime, type Adapter } from "../schemas/adapter.js";
 
 const execFileAsync = promisify(execFile);
@@ -66,6 +66,16 @@ export interface HealthAdapter {
   note?: string;
   /** One-line next-step hint when not pass. */
   hint?: string;
+  /** The lint's fail and warn findings, fails first: what to fix, not a count. */
+  findings?: HealthLintFinding[];
+}
+
+export interface HealthLintFinding {
+  level: "fail" | "warn";
+  code: string;
+  subject: string;
+  message: string;
+  hint?: string;
 }
 
 export type AdapterDiscoverySource = "monorepo-fixtures" | "user-repo-riptide-dir";
@@ -89,11 +99,11 @@ export interface AdapterDiscoveryOptions {
 // is WARN, not FAIL — the health check is a hint, not a gate.
 //
 // Off-chain band:
-//   - rust 1.91.1, cargo 1.91.1, node 24.11.1, npm 11.6.2
+//   - rust 1.97.1, cargo 1.97.1, node 24.11.1, npm 11.6.2
 // On-chain band:
 //   - solana 3.0.13, cargo-build-sbf 3.0.13
 //
-// Practical compatibility window kept loose so users on 1.91.x / 24.x
+// Practical compatibility window kept loose so users on 1.97.x / 24.x
 // stay PASS without TOOLCHAIN.md edits whenever a patch lands.
 interface ToolSpec {
   id: string;
@@ -160,33 +170,33 @@ const TOOL_SPECS: ToolSpec[] = [
     id: "rustc",
     bin: "rustc",
     versionArgs: ["--version"],
-    expected: "TOOLCHAIN.md pin: 1.91.1",
+    expected: "TOOLCHAIN.md pin: 1.97.1",
     inBand: (raw) => {
       const parsed = parseMajorMinor(raw);
       if (!parsed) return true; // unknown shape — don't false-fail
-      // Off-chain workspace builds on rustc 1.91.x; warn outside [1.85, 1.99].
-      return parsed.major === 1 && parsed.minor >= 85 && parsed.minor <= 99;
+      // riptide-sim (LiteSVM 0.18.3) declares rust-version 1.97.1; warn below it.
+      return parsed.major === 1 && parsed.minor >= 97;
     },
     missingHint:
-      "install Rust via https://rustup.rs/ — TOOLCHAIN.md pins 1.91.1",
+      "install Rust via https://rustup.rs/ — TOOLCHAIN.md pins 1.97.1",
     driftHint:
-      "off-chain workspace expects rustc ~1.91; older toolchains may fail to build the engine",
+      "riptide-sim needs rustc 1.97.1 or newer (`rustup toolchain install 1.97.1`); generated sim crates pin it in rust-toolchain.toml",
   },
   {
     id: "cargo",
     bin: "cargo",
     versionArgs: ["--version"],
-    expected: "TOOLCHAIN.md pin: 1.91.1",
+    expected: "TOOLCHAIN.md pin: 1.97.1",
     inBand: (raw) => {
       const parsed = parseMajorMinor(raw);
       if (!parsed) return true;
-      // Cargo tracks rustc — accept the same 1.85..=1.99 window.
-      return parsed.major === 1 && parsed.minor >= 85 && parsed.minor <= 99;
+      // Cargo tracks rustc — accept the same window.
+      return parsed.major === 1 && parsed.minor >= 97;
     },
     missingHint:
       "cargo ships with Rust — reinstall Rust via rustup if `cargo` is missing",
     driftHint:
-      "TOOLCHAIN.md pins cargo 1.91.1; cargo tracks rustc, so drift here usually means rustc drift too",
+      "TOOLCHAIN.md pins cargo 1.97.1; cargo tracks rustc, so drift here usually means rustc drift too",
   },
   {
     id: "solana",
@@ -399,7 +409,7 @@ async function checkAdapter(d: DiscoveredAdapter): Promise<HealthAdapter> {
   if (failCount > 0) {
     lintStatus = "fail";
     note = `${lintReport.sourceKind}: ${failCount} fail / ${warnCount} warn`;
-    hint = `run \`riptide readiness .\` for the full diagnostic on ${d.name}`;
+    hint = "fix the FAIL findings listed under this adapter, then rerun `riptide readiness .`";
   } else if (warnCount > 0) {
     lintStatus = "warn";
     if (lintReport.sourceKind === "non-json") {
@@ -407,7 +417,7 @@ async function checkAdapter(d: DiscoveredAdapter): Promise<HealthAdapter> {
       hint = `run \`riptide readiness .\` for the reviewer-readable inspection surface on ${d.name}`;
     } else {
       note = `${lintReport.sourceKind}: ${warnCount} warn (uncovered surface)`;
-      hint = `run \`riptide readiness .\` to see uncovered fields on ${d.name}`;
+      hint = "map each listed field or instruction, or name it in `[lineage].unsupported_fields`";
     }
   } else if (skipCount > 0 && passCount === 0) {
     // Pure SKIP — no [lineage] block at all. Skipped machine validation
@@ -431,7 +441,19 @@ async function checkAdapter(d: DiscoveredAdapter): Promise<HealthAdapter> {
     lint: lintStatus,
     note,
     hint,
+    ...(failCount + warnCount > 0 ? { findings: healthFindings(lintReport.findings) } : {}),
   };
+}
+
+function healthFindings(findings: LintFinding[]): HealthLintFinding[] {
+  const listed: HealthLintFinding[] = [];
+  for (const level of ["fail", "warn"] as const) {
+    for (const f of findings) {
+      if (f.level !== level) continue;
+      listed.push({ level, code: f.code, subject: f.subject, message: f.message, ...(f.hint ? { hint: f.hint } : {}) });
+    }
+  }
+  return listed;
 }
 
 // ---------- runtime-path existence (mirrors engine/src/adapter/loader.rs) ----------

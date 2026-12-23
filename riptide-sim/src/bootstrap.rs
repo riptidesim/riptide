@@ -37,6 +37,10 @@ pub struct ForkSnapshotReport {
     pub fetched_slot: Option<u64>,
     pub loader_type: String,
     pub paired_programdata_address: Option<Pubkey>,
+    /// sha256 of the snapshot file's bytes, as read from the cache or written after a fetch.
+    pub file_sha256: String,
+    /// True when this load fetched the account rather than read a cache.
+    pub fetched: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -95,6 +99,10 @@ pub enum SweepManifest {
 #[serde(deny_unknown_fields)]
 pub struct SingleAxisSweepManifest {
     pub name: String,
+    /// Who sets the axis (`protocol`, `market`, `adversary`). Read by
+    /// `riptide sim surface` to decide the verdict; the runner ignores it.
+    #[serde(default)]
+    pub control: Option<String>,
     pub values: Vec<f64>,
     #[serde(default = "default_seeds_per_value")]
     pub seeds_per_value: u64,
@@ -112,6 +120,9 @@ pub struct MultiAxisSweepManifest {
 #[serde(deny_unknown_fields)]
 pub struct SweepAxisManifest {
     pub name: String,
+    /// Who sets the axis; see [`SingleAxisSweepManifest::control`].
+    #[serde(default)]
+    pub control: Option<String>,
     pub values: Vec<f64>,
 }
 
@@ -294,11 +305,17 @@ pub fn apply_bootstrap(
                 )
             })?;
             world.set_account(programdata_address, programdata_account)?;
+            world.record_snapshot(
+                &programdata_cache_path,
+                programdata_snapshot.file_sha256.clone(),
+                programdata_snapshot.fetched,
+            );
             snapshot.paired_programdata_address = Some(programdata_address);
             report.accounts_forked += 1;
             report.forked_snapshots.push(programdata_snapshot);
         }
         world.set_account(address, account)?;
+        world.record_snapshot(&cache_path, snapshot.file_sha256.clone(), snapshot.fetched);
         report.accounts_forked += 1;
         report.forked_snapshots.push(snapshot);
     }
@@ -307,14 +324,23 @@ pub fn apply_bootstrap(
 }
 
 pub fn read_account_snapshot(path: impl AsRef<Path>) -> Result<Account> {
-    read_account_snapshot_inner(path).map(|(_, account)| account)
+    read_account_snapshot_inner(path).map(|(_, account, _)| account)
 }
 
 pub fn read_account_snapshot_for_pubkey(
     path: impl AsRef<Path>,
     expected_pubkey: &Pubkey,
 ) -> Result<Account> {
-    let (declared_pubkey, account) = read_account_snapshot_inner(path)?;
+    read_account_snapshot_hashed(path.as_ref(), expected_pubkey).map(|(account, _)| account)
+}
+
+/// The account in a snapshot file and the sha256 of the bytes it was decoded
+/// from: one read, so the hash describes exactly what was loaded.
+pub(crate) fn read_account_snapshot_hashed(
+    path: &Path,
+    expected_pubkey: &Pubkey,
+) -> Result<(Account, String)> {
+    let (declared_pubkey, account, sha256) = read_account_snapshot_inner(path)?;
     if let Some(declared_pubkey) = declared_pubkey {
         if declared_pubkey != *expected_pubkey {
             bail!(
@@ -322,13 +348,16 @@ pub fn read_account_snapshot_for_pubkey(
             );
         }
     }
-    Ok(account)
+    Ok((account, sha256))
 }
 
-fn read_account_snapshot_inner(path: impl AsRef<Path>) -> Result<(Option<Pubkey>, Account)> {
+fn read_account_snapshot_inner(
+    path: impl AsRef<Path>,
+) -> Result<(Option<Pubkey>, Account, String)> {
     let path = path.as_ref();
     let raw = fs::read_to_string(path)
         .with_context(|| format!("read account snapshot {}", path.display()))?;
+    let sha256 = sha256_hex(raw.as_bytes());
     let value: Value = serde_json::from_str(&raw)
         .with_context(|| format!("parse account snapshot {}", path.display()))?;
     let declared_pubkey = value
@@ -339,7 +368,7 @@ fn read_account_snapshot_inner(path: impl AsRef<Path>) -> Result<(Option<Pubkey>
         .with_context(|| format!("decode account snapshot pubkey {}", path.display()))?;
     let account = parse_account_from_json(&value)
         .with_context(|| format!("decode account snapshot {}", path.display()))?;
-    Ok((declared_pubkey, account))
+    Ok((declared_pubkey, account, sha256))
 }
 
 pub fn write_account_snapshot(
@@ -357,7 +386,17 @@ pub fn write_account_snapshot_with_provenance(
     cluster: Option<&str>,
     fetched_slot: Option<u64>,
 ) -> Result<()> {
-    let path = path.as_ref();
+    write_account_snapshot_hashed(pubkey, account, path.as_ref(), cluster, fetched_slot).map(|_| ())
+}
+
+/// Write a snapshot and return the sha256 of the bytes written.
+fn write_account_snapshot_hashed(
+    pubkey: &Pubkey,
+    account: &Account,
+    path: &Path,
+    cluster: Option<&str>,
+    fetched_slot: Option<u64>,
+) -> Result<String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create account snapshot dir {}", parent.display()))?;
@@ -383,11 +422,10 @@ pub fn write_account_snapshot_with_provenance(
             "filename": path.display().to_string(),
         });
     }
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(&value).expect("account snapshot serializes"),
-    )
-    .with_context(|| format!("write account snapshot {}", path.display()))
+    let bytes = serde_json::to_vec_pretty(&value).expect("account snapshot serializes");
+    fs::write(path, &bytes)
+        .with_context(|| format!("write account snapshot {}", path.display()))?;
+    Ok(sha256_hex(&bytes))
 }
 
 pub fn load_or_fetch_account(
@@ -408,21 +446,39 @@ pub fn load_or_fetch_account_with_report(
 ) -> Result<(Account, ForkSnapshotReport)> {
     let cache_path = cache_path.as_ref();
     if cache_path.exists() && !overwrite {
-        let account = read_account_snapshot_for_pubkey(cache_path, address)?;
-        let report = fork_snapshot_report(address, &account, cluster, cache_path, None)?;
-        return Ok((account, report));
+        let (account, file_sha256) = read_account_snapshot_hashed(cache_path, address)?;
+        let report =
+            fork_snapshot_report(address, &account, cluster, cache_path, None, file_sha256)?;
+        return Ok((
+            account,
+            ForkSnapshotReport {
+                fetched: false,
+                ..report
+            },
+        ));
     }
 
     let fetched = fetch_account_with_context(address, cluster)?;
-    write_account_snapshot_with_provenance(
+    let file_sha256 = write_account_snapshot_hashed(
         address,
         &fetched.account,
         cache_path,
         Some(cluster),
         fetched.slot,
     )?;
-    let report =
-        fork_snapshot_report(address, &fetched.account, cluster, cache_path, fetched.slot)?;
+    let report = fork_snapshot_report(
+        address,
+        &fetched.account,
+        cluster,
+        cache_path,
+        fetched.slot,
+        file_sha256,
+    )?;
+    // Fetched even when the RPC reported no slot.
+    let report = ForkSnapshotReport {
+        fetched: true,
+        ..report
+    };
     Ok((fetched.account, report))
 }
 
@@ -559,7 +615,7 @@ fn parse_account_data(value: &Value) -> Result<Vec<u8>> {
     bail!("account data must be a base64 string or [base64, encoding] array")
 }
 
-fn required_u64<'a>(value: &'a Value, field: &str) -> Result<u64> {
+fn required_u64(value: &Value, field: &str) -> Result<u64> {
     value
         .get(field)
         .and_then(Value::as_u64)
@@ -605,6 +661,7 @@ fn fork_snapshot_report(
     cluster: &str,
     filename: &Path,
     fetched_slot: Option<u64>,
+    file_sha256: String,
 ) -> Result<ForkSnapshotReport> {
     Ok(ForkSnapshotReport {
         address: *address,
@@ -616,6 +673,8 @@ fn fork_snapshot_report(
         fetched_slot,
         loader_type: loader_type(account)?,
         paired_programdata_address: None,
+        file_sha256,
+        fetched: fetched_slot.is_some(),
     })
 }
 
@@ -818,6 +877,56 @@ required_flows = ["deposit_liquidity", "open_swap"]
     }
 
     #[test]
+    fn manifest_parses_every_key_the_cli_lint_accepts() {
+        // The CLI test sim-manifest-keys.test.ts keeps these fixtures listing
+        // every key `riptide sim lint` accepts.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/sim-manifest");
+        for name in ["every-key.toml", "every-key-multi-axis.toml"] {
+            let raw = std::fs::read_to_string(dir.join(name)).unwrap();
+            if let Err(error) = toml::from_str::<SimManifest>(&raw) {
+                panic!("{name}: the CLI lint accepts a key the runtime rejects: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_accepts_axis_control_on_both_sweep_shapes() {
+        let single: SimManifest = toml::from_str(
+            r#"
+[sim.sweep]
+name = "donation_multiple"
+control = "adversary"
+values = [0, 1, 10]
+"#,
+        )
+        .unwrap();
+        let SweepManifest::SingleAxis(sweep) = single.sim.sweep.unwrap() else {
+            panic!("expected single-axis sweep manifest")
+        };
+        assert_eq!(sweep.control.as_deref(), Some("adversary"));
+
+        let multi: SimManifest = toml::from_str(
+            r#"
+[[sim.sweep.axes]]
+name = "fee_bps"
+control = "protocol"
+values = [10, 30]
+
+[[sim.sweep.axes]]
+name = "donation_multiple"
+control = "adversary"
+values = [0, 1000]
+"#,
+        )
+        .unwrap();
+        let SweepManifest::MultiAxis(sweep) = multi.sim.sweep.unwrap() else {
+            panic!("expected multi-axis sweep manifest")
+        };
+        assert_eq!(sweep.axes[0].control.as_deref(), Some("protocol"));
+        assert_eq!(sweep.axes[1].control.as_deref(), Some("adversary"));
+    }
+
+    #[test]
     fn manifest_accepts_multi_axis_sweep_shape() {
         let manifest: SimManifest = toml::from_str(
             r#"
@@ -903,6 +1012,50 @@ values = [1.2, 1.5, 2.0]
         assert_eq!(account.lamports, 7);
         assert_eq!(account.owner, owner);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn every_loaded_snapshot_is_recorded_with_the_hash_of_its_bytes() {
+        let root = unique_temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let account = Account {
+            lamports: 7,
+            data: vec![9],
+            owner: Pubkey::new_unique(),
+            executable: false,
+            rent_epoch: 0,
+        };
+        let (local, forked) = (Pubkey::new_unique(), Pubkey::new_unique());
+        write_account_snapshot(&local, &account, root.join("accounts/oracle.json")).unwrap();
+        write_account_snapshot(&forked, &account, root.join("snap/pool.bin")).unwrap();
+        let bootstrap = SimBootstrap {
+            accounts: vec![AccountEntry {
+                address: local.to_string(),
+                filename: "accounts/oracle.json".to_owned(),
+            }],
+            fork: vec![ForkEntry {
+                address: forked.to_string(),
+                cluster: "http://127.0.0.1:9".to_owned(),
+                filename: Some("snap/pool.bin".to_owned()),
+                overwrite: false,
+            }],
+            ..SimBootstrap::default()
+        };
+        let mut world = World::default();
+        apply_bootstrap(&mut world, &bootstrap, &root).unwrap();
+
+        let recorded: Vec<_> = world.loaded_snapshots().values().collect();
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        for (name, snapshot) in ["accounts/oracle.json", "snap/pool.bin"]
+            .iter()
+            .zip(&recorded)
+        {
+            assert!(snapshot.path.ends_with(name), "{snapshot:?}");
+            let bytes = fs::read(root.join(name)).unwrap();
+            assert_eq!(snapshot.sha256, sha256_hex(&bytes));
+            assert!(!snapshot.fetched);
+        }
         let _ = fs::remove_dir_all(root);
     }
 

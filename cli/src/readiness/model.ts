@@ -1,6 +1,6 @@
-import type { SemanticClass } from "../schemas/adapter.js";
+import { compareCodePoints } from "../compare.js";
 
-export const READINESS_SCHEMA_VERSION = "readiness.v1" as const;
+export const READINESS_SCHEMA_VERSION = "readiness.v2" as const;
 
 export const SUPPORT_LEVEL_IDS = [
   "L0",
@@ -10,7 +10,6 @@ export const SUPPORT_LEVEL_IDS = [
   "L4",
   "L5",
   "L6",
-  "L7",
 ] as const;
 export type SupportLevelId = (typeof SUPPORT_LEVEL_IDS)[number];
 
@@ -19,15 +18,13 @@ export const SUPPORT_EVIDENCE_KEYS = [
   "local_repo",
   "build_or_program_artifacts",
   "riptide_workspace",
-  "generic_e2e_run",
-  "semantic_e2e_run",
-  "risk_slice_e2e_run",
-  "campaign_ready_inputs",
+  "sim_crate",
+  "risk_surface",
+  "assessment",
 ] as const;
 export type SupportEvidenceKey = (typeof SUPPORT_EVIDENCE_KEYS)[number];
 
-export type SupportScope = "candidate" | "repo" | "workspace" | "slice" | "campaign";
-export type E2eSupportKind = "none" | "generic" | "semantic" | "risk-slice";
+export type SupportScope = "candidate" | "repo" | "workspace";
 
 export interface SupportLevelDefinition {
   id: SupportLevelId;
@@ -35,7 +32,6 @@ export interface SupportLevelDefinition {
   name: string;
   summary: string;
   scope: SupportScope;
-  e2eKind: E2eSupportKind;
   requiredEvidence: readonly SupportEvidenceKey[];
 }
 
@@ -46,7 +42,6 @@ export const SUPPORT_LEVELS = [
     name: "known candidate",
     summary: "A protocol candidate is known, but no local repository has been discovered.",
     scope: "candidate",
-    e2eKind: "none",
     requiredEvidence: ["candidate_record"],
   },
   {
@@ -55,25 +50,22 @@ export const SUPPORT_LEVELS = [
     name: "local repo discovered",
     summary: "A local repository exists and can be addressed by readiness tooling.",
     scope: "repo",
-    e2eKind: "none",
     requiredEvidence: ["candidate_record", "local_repo"],
   },
   {
     id: "L2",
     rank: 2,
-    name: "build artifacts discovered",
-    summary: "Build, IDL, or program artifacts are present enough for adapter work to begin.",
+    name: "program found",
+    summary: "Anchor or Rust program source, an IDL, or a compiled program is present.",
     scope: "repo",
-    e2eKind: "none",
     requiredEvidence: ["candidate_record", "local_repo", "build_or_program_artifacts"],
   },
   {
     id: "L3",
     rank: 3,
-    name: "Riptide workspace initialized",
-    summary: "A .riptide workspace exists with local support artifacts.",
+    name: "Riptide workspace with a valid adapter",
+    summary: "A .riptide workspace holds an adapter that loads, so the sim crate can be generated.",
     scope: "workspace",
-    e2eKind: "none",
     requiredEvidence: [
       "candidate_record",
       "local_repo",
@@ -84,67 +76,46 @@ export const SUPPORT_LEVELS = [
   {
     id: "L4",
     rank: 4,
-    name: "generic E2E observed",
-    summary: "A smoke or generic E2E Riptide run has been observed.",
+    name: "sim crate generated",
+    summary: "`riptide sim generate` has written a sim crate (Riptide.toml) under .riptide.",
     scope: "workspace",
-    e2eKind: "generic",
     requiredEvidence: [
       "candidate_record",
       "local_repo",
       "build_or_program_artifacts",
       "riptide_workspace",
-      "generic_e2e_run",
+      "sim_crate",
     ],
   },
   {
     id: "L5",
     rank: 5,
-    name: "semantic E2E observed",
-    summary: "A run with a supported economic semantic class has been observed.",
+    name: "risk surface built",
+    summary: "A sweep ran and `riptide sim surface` wrote a risk-surface.json under .riptide.",
     scope: "workspace",
-    e2eKind: "semantic",
     requiredEvidence: [
       "candidate_record",
       "local_repo",
       "build_or_program_artifacts",
       "riptide_workspace",
-      "generic_e2e_run",
-      "semantic_e2e_run",
+      "sim_crate",
+      "risk_surface",
     ],
   },
   {
     id: "L6",
     rank: 6,
-    name: "risk-slice E2E observed",
-    summary: "A declared risk slice has E2E run evidence for its covered economic path.",
-    scope: "slice",
-    e2eKind: "risk-slice",
+    name: "assessment produced",
+    summary: "`riptide assess` wrote an assessment.json under .riptide.",
+    scope: "workspace",
     requiredEvidence: [
       "candidate_record",
       "local_repo",
       "build_or_program_artifacts",
       "riptide_workspace",
-      "generic_e2e_run",
-      "semantic_e2e_run",
-      "risk_slice_e2e_run",
-    ],
-  },
-  {
-    id: "L7",
-    rank: 7,
-    name: "campaign-ready inputs present",
-    summary: "Campaign-ready inputs are present; this is an input check, not campaign execution.",
-    scope: "campaign",
-    e2eKind: "risk-slice",
-    requiredEvidence: [
-      "candidate_record",
-      "local_repo",
-      "build_or_program_artifacts",
-      "riptide_workspace",
-      "generic_e2e_run",
-      "semantic_e2e_run",
-      "risk_slice_e2e_run",
-      "campaign_ready_inputs",
+      "sim_crate",
+      "risk_surface",
+      "assessment",
     ],
   },
 ] as const satisfies readonly SupportLevelDefinition[];
@@ -156,7 +127,6 @@ export interface SupportLevelEvaluation {
   currentRank: number;
   currentName: string;
   currentScope: SupportScope;
-  e2eKind: E2eSupportKind;
   next: SupportLevelId | null;
   missingEvidenceForNextLevel: SupportEvidenceKey[];
 }
@@ -168,14 +138,11 @@ export type ReadinessLayer =
   | "idl"
   | "program"
   | "adapter"
-  | "harness"
-  | "scenario"
   | "semantics"
   | "invariants"
-  | "run-evidence"
-  | "slice"
-  | "campaign"
-  | "documentation";
+  | "sim"
+  | "surface"
+  | "assessment";
 
 export interface ReadinessReason {
   code: string;
@@ -198,7 +165,7 @@ export interface ReadinessNextAction {
 }
 
 export interface ReadinessBoundary {
-  scope: "repo" | "slice" | "semantic" | "campaign";
+  scope: "repo" | "semantic" | "pipeline";
   description: string;
 }
 
@@ -211,21 +178,12 @@ export interface ReadinessRepoRef {
   dirty?: boolean;
 }
 
-export interface ReadinessSliceRef {
-  name: string;
-  class: SemanticClass;
-  supportLevelTarget: SupportLevelId;
-  currentLevel: SupportLevelId;
-  evidence: ReadinessEvidence[];
-  boundaries: string[];
-}
-
 export interface ReadinessSemanticHygieneFinding {
   concept: string;
-  classification: "core" | "adapter" | "custom_observation" | "slice_manifest" | "extension_candidate";
+  classification: "core" | "adapter" | "custom_observation" | "extension_candidate";
   severity: "info" | "warn" | "error";
   message: string;
-  recommendedLocation: "core_semantics" | "adapter" | "custom_observations" | "slice_manifest" | "extension_candidates";
+  recommendedLocation: "core_semantics" | "adapter" | "custom_observations" | "extension_candidates";
 }
 
 export interface ReadinessReport {
@@ -242,7 +200,6 @@ export interface ReadinessReport {
   nextActions: ReadinessNextAction[];
   warnings: string[];
   boundaries: ReadinessBoundary[];
-  slices: ReadinessSliceRef[];
   semanticHygiene: {
     findings: ReadinessSemanticHygieneFinding[];
   };
@@ -259,7 +216,6 @@ export interface CreateReadinessReportInput {
   nextActions?: ReadinessNextAction[];
   warnings?: string[];
   boundaries?: ReadinessBoundary[];
-  slices?: ReadinessSliceRef[];
   semanticHygieneFindings?: ReadinessSemanticHygieneFinding[];
 }
 
@@ -295,7 +251,6 @@ export function evaluateSupportLevel(evidence: SupportEvidenceSnapshot): Support
     currentRank: current.rank,
     currentName: current.name,
     currentScope: current.scope,
-    e2eKind: current.e2eKind,
     next: next?.id ?? null,
     missingEvidenceForNextLevel: next
       ? next.requiredEvidence.filter((key) => evidence[key] !== true)
@@ -325,7 +280,6 @@ export function createReadinessReport(input: CreateReadinessReportInput): Readin
     nextActions: sortNextActions(input.nextActions ?? []),
     warnings: [...(input.warnings ?? [])].sort(),
     boundaries: sortBoundaries(input.boundaries ?? []),
-    slices: sortSlices(input.slices ?? []),
     semanticHygiene: {
       findings: sortHygieneFindings(input.semanticHygieneFindings ?? []),
     },
@@ -368,7 +322,7 @@ function sortEvidence(values: ReadinessEvidence[]): ReadinessEvidence[] {
       paths: [...entry.paths].sort(),
       notes: [...entry.notes].sort(),
     }))
-    .sort((left, right) => compareStrings(evidenceSortKey(left), evidenceSortKey(right)));
+    .sort((left, right) => compareCodePoints(evidenceSortKey(left), evidenceSortKey(right)));
 }
 
 function sortReasons(values: ReadinessReason[]): ReadinessReason[] {
@@ -377,36 +331,25 @@ function sortReasons(values: ReadinessReason[]): ReadinessReason[] {
       ...entry,
       evidence: entry.evidence ? [...entry.evidence].sort() : undefined,
     }))
-    .sort((left, right) => compareStrings(reasonSortKey(left), reasonSortKey(right)));
+    .sort((left, right) => compareCodePoints(reasonSortKey(left), reasonSortKey(right)));
 }
 
 function sortNextActions(values: ReadinessNextAction[]): ReadinessNextAction[] {
-  return [...values].sort((left, right) =>
-    compareStrings(`${left.layer}\u0000${left.action}`, `${right.layer}\u0000${right.action}`)
-  );
+  // Priority order, as the analyzer built it: the first action is the step to take now.
+  return [...values];
 }
 
 function sortBoundaries(values: ReadinessBoundary[]): ReadinessBoundary[] {
   return [...values].sort((left, right) =>
-    compareStrings(`${left.scope}\u0000${left.description}`, `${right.scope}\u0000${right.description}`)
+    compareCodePoints(`${left.scope}\u0000${left.description}`, `${right.scope}\u0000${right.description}`)
   );
-}
-
-function sortSlices(values: ReadinessSliceRef[]): ReadinessSliceRef[] {
-  return values
-    .map((entry) => ({
-      ...entry,
-      evidence: sortEvidence(entry.evidence),
-      boundaries: [...entry.boundaries].sort(),
-    }))
-    .sort((left, right) => compareStrings(left.name, right.name));
 }
 
 function sortHygieneFindings(
   values: ReadinessSemanticHygieneFinding[]
 ): ReadinessSemanticHygieneFinding[] {
   return [...values].sort((left, right) =>
-    compareStrings(
+    compareCodePoints(
       `${left.severity}\u0000${left.concept}\u0000${left.classification}`,
       `${right.severity}\u0000${right.concept}\u0000${right.classification}`
     )
@@ -421,9 +364,6 @@ function reasonSortKey(entry: ReadinessReason): string {
   return `${entry.layer}\u0000${entry.code}\u0000${entry.message}`;
 }
 
-function compareStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
 
 function sortJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortJsonValue);

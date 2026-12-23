@@ -123,6 +123,11 @@ Engine cannot run without it; deliver it with the failed check and the missing
 piece named. Every output's `engine_version` must be the Engine running the
 gate (`validate_engine_version_mismatch`).
 
+Before delivering an Assessment, `riptide readiness . --json` must report
+`data.support.current` `L6` with no `sim-crate-stale`, `risk-surface-stale` or
+`assessment-stale` reason: a stale stage means the Assessment describes a sim or
+adapter that has since changed. Rerun the stage `data.nextActions[0]` names.
+
 Deliver an Out-of-Scope Note or a Blocker Report as its composed report,
 verbatim.
 
@@ -138,7 +143,9 @@ row per P0 flow (`priority`, `flow`, `status`, `evidence_tier`, `commands`,
 `artifacts`, `notes`) with an accepted `status`: `covered`,
 `covered by guided sim`, `blocked`, `out of scope` or `not assessed`. The
 `verdict` value is one of `ready_to_send`, `needs_guided_sim`,
-`needs_campaign_tuning`, `blocked` or `unsupported`. Every line must be backed
+`needs_campaign_tuning`, `needs_fix`, `blocked` or `unsupported`; leave it
+out to let the Engine derive it. `needs_fix` means an adversary can reach the
+region where an invariant fires, so no parameter keeps the protocol out of it. Every line must be backed
 by what ran; the input adds protocol nouns and figures, never new Breaches.
 See [`./examples/assessment-input.json`](./examples/assessment-input.json).
 
@@ -212,7 +219,8 @@ shape is versioned by `schema_version`; every string is non-empty:
     {
       "invariant_id": "...",
       "seed": "<hex>",
-      "replay_command": "npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>",
+      "coordinate": { "<axis>": 0 },
+      "replay_command": "npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex> --at <axis>=<value>",
       "causal_trace": "..."
     }
   ]
@@ -225,7 +233,11 @@ shape is versioned by `schema_version`; every string is non-empty:
 - `scope_declaration` holds every assumption made in place of user input,
   each with its reason and the overriding Steering Hint.
 - `coverage` names the instructions and actors the simulation exercised and
-  those it did not. A name is never in both lists.
+  those it did not. A name is never in both lists. An instruction is
+  exercised when a successful transaction sent it; an actor when a successful
+  transaction was sent as it: a persona's id for its actions, the name given
+  with `.actor("<name>")` for your own. The Engine Output lists both under
+  Scope, and the gate holds the lists to them.
 - Every instruction or actor under `not_exercised` has a Gap whose `subject`
   is that exact name. Other Gaps (an invariant with no Firing Check, a sweep
   axis left out) sit beside them.
@@ -241,14 +253,25 @@ shape is versioned by `schema_version`; every string is non-empty:
   `held` or `breached`; any other is `gap`, with a Gap whose `subject` is
   its ID.
 - `breaches` holds one entry per **Breach**: a `fired` invariant that failed
-  during the run, at the seed the run reported for it (`sim_run_failed` names
-  it, and so does `retained_failing_seed` in `guided-sim-run.json`). Every
+  during the run, at the iteration the run reported for it. In a sweep a
+  failing iteration does not stop the run: the Breach is an entry of
+  `iterations` in `guided-sim-run.json` whose `invariant_fires` names the
+  invariant, and `seed` and `coordinate` are that entry's `seed` and
+  `parameters`. Without a sweep, `sim_run_failed` names the seed and there
+  is no `coordinate`. Every
   `breached` invariant has at least one Breach, and every Breach names a
   `breached` invariant. Empty when nothing breached.
+- `coordinate` is required when the run swept, over exactly the swept axes:
+  a seed alone replays the flows at no sweep value, which is a different
+  iteration.
 - `replay_command` is exactly
-  `npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>`,
-  with this file's `engine_version` and the Breach's `seed`, so the replay
-  runs the pinned Engine rather than whatever is installed.
+  `npx --yes @riptidesim/cli@<engine_version> sim debug .riptide/sim --seed <hex>`
+  followed by ` --at <axis>=<value>` for each `coordinate` entry in the order
+  written and, when the run's `flows_per_iteration` is above 1,
+  ` --flows <flows_per_iteration>`, with this file's `engine_version`, so the
+  replay runs the pinned Engine, at the iteration's coordinate, for as many
+  flows as the iteration ran. `riptide validate` names the exact command when
+  it differs.
 - `causal_trace` is the Causal Trace, written from the replay log and citing
   ticks as `**T<n>**` and the transactions of exercised instructions (see
   [causal-trace.md](./causal-trace.md)).
@@ -269,7 +292,25 @@ Replace the Engine's `assessment.md` with the composed report, in this order:
 1. `## Scope Declaration` — the Depth that ran, then each assumption with its
    reason and override.
 2. `## Coverage` — the Coverage grade and the exercised and unexercised
-   instructions and actors.
+   instructions and actors. When the Engine Output lists transactions the
+   program refused, say for each row whether it is the program working as
+   designed (a persona withdrawing before it deposited, refused with
+   `AccountNotInitialized`) or a defect. Read the program's check that raised
+   the error before deciding, and when it depends on state, record that state
+   as metrics in `guided_flow` (reserves, the actor's balances) and replay the
+   seed with `riptide sim debug ... --json`: each flow tick carries the actor
+   and `error_name` of its transactions and, as `metrics_after`, the metrics
+   recorded by its end. A refusal you cannot explain is a Gap. One that
+   blocks an action a user is entitled to needs an invariant that fires on it
+   (the action's outcome recorded as a metric), so the rerun reports it as a
+   Breach. When it lists persona actions skipped before sending, an
+   instruction marked **never** sent was never tested: an account it reads
+   was gone every time, often because init created the account at another
+   address or another flow consumed it first. Its Why column names the
+   account that was gone and the persona that tried: an offer gone after
+   another taker closed it is the program working; an account gone for every
+   persona from the first step is a setup mistake. Fix that and rerun, or list
+   it as not exercised with a Gap saying why.
 3. `## Gaps` — each Gap with its reason and unblock.
 4. `## Invariants` — every invariant by its ID, labelled Floor Invariant or
    agent-authored, with its Firing Check result and outcome.
@@ -303,7 +344,11 @@ riptide validate .riptide/assessments/001 --json
 
 It checks that `assessment.json` still matches its digest, that
 `assessment-context.json` is schema-valid with a Gap for every unexercised
-instruction and actor, that it reports every Floor Invariant of its family
+instruction and actor, that the instructions it lists as exercised are exactly
+those a successful transaction of the run sent (the runtime names each
+instruction a transaction sends from its discriminator, whatever its label,
+and the Engine Output lists them under Scope), and likewise the actors those
+transactions were sent as, that it reports every Floor Invariant of its family
 with `floor` provenance and no other invariant as `floor`, that no invariant
 is `held` or `breached` without a `fired` Firing Check, that every
 `breached` invariant has a Breach carrying its exact pinned replay command and

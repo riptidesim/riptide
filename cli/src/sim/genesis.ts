@@ -15,7 +15,12 @@
 // program expects.
 
 import type { AccountDefinition, Adapter, PdaDefinition } from "../schemas/adapter.js";
+import { NO_ANCHOR_FACTS, accountsCreatedByInstruction, type AnchorProgramFacts, type AnchorTokenFacts } from "./anchor-source.js";
+import { actorFillsSignerSeat } from "./signer-seats.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount } from "./idl.js";
+import { pascalCase, snakeCase } from "./render-types.js";
+import { planInstructionResolution } from "./resolve-plan.js";
+import { isWellKnownAddress, wellKnownPubkey } from "./well-known.js";
 
 /** Stable seam identifiers consumed by the agent tier; do not rename in place. */
 export type GenesisGapKind =
@@ -81,11 +86,13 @@ export interface GenesisPlan {
 }
 
 const FLOWS_FILE = "src/flows.rs";
+/** Generated from the adapter on every generate: fixed in the adapter, not here. */
+const EXECUTOR_FILE = "src/executor.rs";
 
 /** Every marker below is a literal string the generated `flows.rs` contains. */
 const GENESIS_MARKER = "pub fn init";
 
-export function planGenesis(adapter: Adapter, idl: GenericIdl): GenesisPlan {
+export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorProgramFacts = NO_ANCHOR_FACTS): GenesisPlan {
   const mapped = mappedInstructions(adapter, idl);
   if (Object.keys(adapter.personas).length === 0 || mapped.length === 0) {
     return {
@@ -105,8 +112,29 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl): GenesisPlan {
     };
   }
 
+  // From the program source: a data account a mapped instruction creates is
+  // the program's to create (pre-creating it would make that create fail on the
+  // discriminator); one only an unmapped instruction creates is set up by
+  // calling it. A token account is the exception: the program creates it
+  // empty, an existing one passes `init_if_needed`, and a persona that spends
+  // from it needs a funded one, so it stays a gap.
+  const mappedNames = new Set(mapped.map((entry) => normalizeIdlName(entry.idl.name)));
+  const createdByMapped = new Map<string, string[]>();
+  const creators = new Map<string, string[]>();
+  for (const [instruction, accounts] of accountsCreatedByInstruction(anchor)) {
+    const into = mappedNames.has(normalizeIdlName(instruction)) ? createdByMapped : creators;
+    for (const account of accounts) into.set(account, [...(into.get(account) ?? []), instruction].sort());
+  }
+
   const gaps = new Map<string, GenesisGap>();
-  const addGap = (gap: Omit<GenesisGap, "instructions">, instruction?: string): void => {
+  const tokens = new Map<string, AnchorTokenFacts>();
+  for (const fields of anchor.instructions.values()) {
+    for (const field of fields) if (field.token && !tokens.has(field.name)) tokens.set(field.name, field.token);
+  }
+  const signers = new Set(mapped.flatMap((entry) => entry.idl.accounts.filter((account) => account.signer).map((account) => account.name)));
+
+  const addGap = (raw: Omit<GenesisGap, "instructions">, instruction?: string): void => {
+    const gap = withSourceFacts(raw, { creators, createdByMapped, tokens, signers });
     const existing = gaps.get(gap.seam);
     if (!existing) {
       gaps.set(gap.seam, { ...gap, instructions: instruction ? [instruction] : [] });
@@ -125,11 +153,18 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl): GenesisPlan {
 
   for (const entry of mapped) {
     let signerSeen = false;
+    // Accounts the generated executor derives through `resolve`: their address
+    // is settled, so only their tick-0 existence is a setup question.
+    const plan = planInstructionResolution(entry.idl, idl);
+    const derived = new Set(
+      plan ? entry.idl.accounts.map((account) => account.name).filter((name) => !plan.free.includes(name)) : []
+    );
     for (const account of entry.idl.accounts) {
-      const classification = classifyInstructionAccount(account, adapter, signerSeen);
+      if (account.signer !== true && createdByMapped.has(account.name) && !tokens.has(account.name)) continue;
+      const classification = classifyInstructionAccount(account, adapter, signerSeen, derived.has(account.name));
       if (classification.consumedSigner) signerSeen = true;
       if (classification.gap) {
-        addGap(classification.gap, entry.ixName);
+        addGap(withResolveRoute(classification.gap, idl), entry.ixName);
         continue;
       }
       const name = classification.adapterAccount;
@@ -169,6 +204,92 @@ interface MappedInstruction {
   idl: GenericInstruction;
 }
 
+/** The IDL instruction whose generated `resolve` derives `account` from the fewest free accounts. */
+export function resolveRouteFor(
+  account: string,
+  idl: GenericIdl
+): { instruction: string; free: string[] } | undefined {
+  let best: { instruction: string; free: string[] } | undefined;
+  for (const instruction of idl.instructions) {
+    const plan = planInstructionResolution(instruction, idl);
+    if (!plan?.steps.some((step) => step.account === account)) continue;
+    if (!best || plan.free.length < best.free.length) best = { instruction: instruction.name, free: plan.free };
+  }
+  return best;
+}
+
+/**
+ * A program-derived account some instruction's generated `resolve` derives
+ * from the IDL: say which, so the agent authors setup with it instead of
+ * copying the seeds into the adapter.
+ */
+// What the program source adds to a gap: the instruction that creates the
+// account, else the runtime helper that creates a mint or token account.
+function withSourceFacts(
+  gap: Omit<GenesisGap, "instructions">,
+  source: {
+    creators: ReadonlyMap<string, string[]>;
+    createdByMapped: ReadonlyMap<string, string[]>;
+    tokens: ReadonlyMap<string, AnchorTokenFacts>;
+    signers: ReadonlySet<string>;
+  }
+): Omit<GenesisGap, "instructions"> {
+  const account = gap.account;
+  if (account === undefined || gap.kind === "additional_signer") return gap;
+  const by = source.creators.get(account);
+  if (by) {
+    const names = by.map((name) => `\`${name}\``).join(" or ");
+    return {
+      ...gap,
+      reason: `${names} creates it (the adapter does not map ${by.length > 1 ? "them" : "it"}): call ${names} in \`init\` at tick 0 so the program writes its own data, rather than allocating the account by hand. Otherwise: ${gap.reason}`
+    };
+  }
+  const token = source.tokens.get(account);
+  if (!token) return gap;
+  if (token.kind === "mint") {
+    return {
+      ...gap,
+      reason: `\`${account}\` is an SPL token mint the program never creates: create it in \`init\` with \`sim.world.spl_mint(address, mint_authority, supply, decimals)\` at a fresh address, and use that address wherever an instruction takes \`${account}\``
+    };
+  }
+  const owner = token.authority ? `\`${token.authority}\`'s` : "an";
+  const ofMint = token.mint ? ` for \`${token.mint}\`` : "";
+  const emptyBy = source.createdByMapped.get(account);
+  const origin = emptyBy
+    ? `${emptyBy.map((name) => `\`${name}\``).join(" or ")} creates it empty when missing, so for a balance to move`
+    : "the program never creates it";
+  if (token.associated) {
+    const forWhom =
+      token.authority && source.signers.has(token.authority)
+        ? `give each persona actor one (\`${token.authority}\` is the signer)`
+        : `create it for \`${token.authority ?? "its owner"}\``;
+    return {
+      ...gap,
+      reason: `\`${account}\` is ${owner} associated token account${ofMint}; ${origin}: in \`init\`, ${forWhom} with \`sim.world.spl_associated_token_account(owner, mint, amount)\`, holding what the persona will move; it lands at the address \`resolve\` derives`
+    };
+  }
+  return {
+    ...gap,
+    reason: `\`${account}\` is ${owner} SPL token account${ofMint}; ${origin}: create it in \`init\` with \`sim.world.spl_token_account(address, mint, authority, amount)\``
+  };
+}
+
+function withResolveRoute(gap: Omit<GenesisGap, "instructions">, idl: GenericIdl): Omit<GenesisGap, "instructions"> {
+  if (gap.kind !== "program_constrained_address" || gap.account === undefined) return gap;
+  const route = resolveRouteFor(gap.account, idl);
+  if (!route) return gap;
+  const free = route.free.length > 0 ? route.free.map((name) => `\`${name}\``).join(", ") : "nothing";
+  return {
+    ...gap,
+    reason:
+      `the IDL constrains \`${gap.account}\` (PDA seeds or a \`has_one\` relation), and ` +
+      `\`types::${snakeCase(route.instruction)}(program_id).resolve(&sim.world, ${pascalCase(route.instruction)}Free { ... })\` derives it from the IDL ` +
+      `given ${free}; author the tick-0 setup with it and read it back with \`resolved_accounts()?.${snakeCase(gap.account)}.pubkey\`, ` +
+      `or declare \`[accounts.${gap.account}].pda\` seeds`
+  };
+}
+
+
 function mappedInstructions(adapter: Adapter, idl: GenericIdl): MappedInstruction[] {
   const mapped: MappedInstruction[] = [];
   for (const ixName of Object.keys(adapter.instructions).sort()) {
@@ -195,21 +316,26 @@ interface AccountClassification {
 function classifyInstructionAccount(
   account: GenericInstructionAccount,
   adapter: Adapter,
-  signerSeen: boolean
+  signerSeen: boolean,
+  derivedByResolve: boolean
 ): AccountClassification {
   if (account.signer) {
-    // The first signer seat is the persona's actor: created and funded by the
-    // derived genesis. Any further signer would need a keypair genesis cannot
-    // invent, and the transaction is signed by the actor alone.
-    if (!signerSeen) return { consumedSigner: true };
+    // The actor (created and funded by genesis) fills every seat it can sign;
+    // see signer-seats.ts. Any other seat needs a key genesis cannot invent.
+    if (actorFillsSignerSeat(account, { firstSignerSeen: signerSeen, declaredByAdapter: account.name in adapter.accounts })) {
+      return { consumedSigner: true };
+    }
+    const why = (account.relations ?? []).length > 0
+      ? `the IDL ties it to stored state (\`has_one\` relation to ${account.relations!.map((name) => `\`${name}\``).join(", ")}), so it must be the key the program stored`
+      : "the adapter declares it as an account, which has no keypair to sign with";
     return {
       consumedSigner: false,
       gap: {
         seam: `accounts.${account.name}`,
         kind: "additional_signer",
         account: account.name,
-        reason: `IDL account \`${account.name}\` is a second signer seat; the generated executor signs as the persona actor only, so this instruction needs a hand-authored signer set`,
-        file: FLOWS_FILE,
+        reason: `IDL account \`${account.name}\` is a signer seat the persona actor cannot fill: ${why}; register that keypair in tick-0 setup and sign this instruction with it in a hand-authored flow`,
+        file: EXECUTOR_FILE,
         marker: "fn execute"
       }
     };
@@ -218,7 +344,7 @@ function classifyInstructionAccount(
   const definition = adapter.accounts[account.name];
   if (definition) {
     if (definition.address !== undefined) {
-      if (wellKnownPubkey(definition.address) !== undefined) return { consumedSigner: false };
+      if (isWellKnownAddress(definition.address)) return { consumedSigner: false };
       return {
         consumedSigner: false,
         gap: literalAddressGap(account.name, definition.address)
@@ -241,11 +367,25 @@ function classifyInstructionAccount(
   }
 
   if (account.address !== undefined) {
-    if (wellKnownPubkey(account.address) !== undefined) return { consumedSigner: false };
+    if (isWellKnownAddress(account.address)) return { consumedSigner: false };
     return { consumedSigner: false, gap: literalAddressGap(account.name, account.address) };
   }
 
   if (wellKnownPubkey(account.name) !== undefined) return { consumedSigner: false };
+
+  if (derivedByResolve) {
+    return {
+      consumedSigner: false,
+      gap: {
+        seam: `accounts.${account.name}`,
+        kind: "program_constrained_address",
+        account: account.name,
+        reason: `the generated executor derives \`${account.name}\` through \`resolve\` from the IDL, but nothing creates it at tick 0`,
+        file: FLOWS_FILE,
+        marker: GENESIS_MARKER
+      }
+    };
+  }
 
   return {
     consumedSigner: false,
@@ -253,8 +393,8 @@ function classifyInstructionAccount(
       seam: `accounts.${account.name}`,
       kind: "unresolved_account",
       account: account.name,
-      reason: `IDL account \`${account.name}\` is not declared under \`[accounts]\`, is not the persona signer seat, and is not a well-known program or sysvar`,
-      file: FLOWS_FILE,
+      reason: `IDL account \`${account.name}\` is not declared under \`[accounts]\`, is not the persona signer seat, and is not a well-known program or sysvar; declare it under \`[accounts]\` in the adapter and rerun \`riptide sim generate\``,
+      file: EXECUTOR_FILE,
       marker: `TODO(account): \`${account.name}\``
     }
   };
@@ -533,38 +673,7 @@ function normalizeIdlName(value: string): string {
   return value.replace(/-/g, "_").toLowerCase();
 }
 
-// Mirrors `render-flows.ts::WELL_KNOWN_PUBKEYS`.
-const WELL_KNOWN_PUBKEYS: Record<string, string> = {
-  system: "11111111111111111111111111111111",
-  system_program: "11111111111111111111111111111111",
-  spl_token: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  token: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  token_program: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-  spl_token_2022: "TokenzQdBNbLqP5VEhdkAS6EPFNH4QFMM8erqD8J1x",
-  token_2022: "TokenzQdBNbLqP5VEhdkAS6EPFNH4QFMM8erqD8J1x",
-  token_2022_program: "TokenzQdBNbLqP5VEhdkAS6EPFNH4QFMM8erqD8J1x",
-  associated_token: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-  associated_token_program: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-  ata: "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-  rent: "SysvarRent111111111111111111111111111111111",
-  rent_sysvar: "SysvarRent111111111111111111111111111111111",
-  sysvar_rent: "SysvarRent111111111111111111111111111111111",
-  clock: "SysvarC1ock11111111111111111111111111111111",
-  clock_sysvar: "SysvarC1ock11111111111111111111111111111111",
-  sysvar_clock: "SysvarC1ock11111111111111111111111111111111",
-  instructions_sysvar: "Sysvar1nstructions1111111111111111111111111",
-  sysvar_instructions: "Sysvar1nstructions1111111111111111111111111",
-  slot_hashes: "SysvarS1otHashes111111111111111111111111111",
-  slot_hashes_sysvar: "SysvarS1otHashes111111111111111111111111111",
-  sysvar_slot_hashes: "SysvarS1otHashes111111111111111111111111111",
-  stake_history: "SysvarStakeHistory1111111111111111111111111",
-  stake_history_sysvar: "SysvarStakeHistory1111111111111111111111111",
-  sysvar_stake_history: "SysvarStakeHistory1111111111111111111111111"
-};
 
-function wellKnownPubkey(value: string): string | undefined {
-  return WELL_KNOWN_PUBKEYS[value];
-}
 
 function rustIdent(value: string): string {
   const ident = value

@@ -12,7 +12,7 @@ invariant the code cannot support.
 How each entry maps onto the guided-sim contract:
 
 - **Known personas** → adapter `[personas]`. Each is an actor archetype with an
-  action vocabulary; codegen renders them into `flows.rs`. Seed the ones whose
+  action vocabulary; codegen renders them into `executor.rs` on every generate. Seed the ones whose
   actions the program actually exposes; edit `action_weights` to match.
 - **Floor Invariants** → required in every Assessment of the family, with
   `floor` provenance. `riptide sim generate` wires them into the sim from the
@@ -72,7 +72,10 @@ size concentration matters), then re-weight their actions to the real vocab.
 
 - **Known personas:** `swapper` (vanilla A→B), `arbitrageur` (one-sided
   swapper), `lp-provider`, `sandwich-attacker` (approximate), `rug-puller`
-  (opportunistic LP exit).
+  (opportunistic LP exit), `first-depositor` (seeds an empty pool with the
+  smallest accepted deposit, then transfers tokens straight into a pool vault
+  to inflate the value of each LP share), `late-depositor` (the next LP, whose
+  share count rounds against them).
 - **Floor Invariants** (`amm.v1`):
   - `constant_product_positive` — `liquidity_value == 0 || constant_product > 0`:
     a pool holding liquidity never drains either reserve to zero.
@@ -80,6 +83,17 @@ size concentration matters), then re-weight their actions to the real vocab.
   - `k_invariant` — the constant product `k` does not decrease after fees
     (template; wire a reserve-product observation first). Value leaking below
     `k` net of fees is a real defect, distinct from LP impermanent loss.
+  - `inflation_attack_unprofitable` — the `first-depositor` ends holding no
+    more than it started with. Record its starting holdings as a metric in the
+    flow and compare in the end-of-run check, so the Firing Check can fire it
+    ([firing-check.md](./firing-check.md)).
+  - `late_depositor_rounding_loss_below_10_bps` — the `late-depositor`'s
+    redeemable value right after depositing is within 10 bps of what it put in.
+  - `late_deposit_accepted` — an ordinary-size deposit after the seed is not
+    rejected and mints at least one share. A donation that makes every later
+    deposit round to zero shares is a denial of service, not a safe outcome.
+  - `lp_round_trip_no_profit` — deposit then immediate withdraw returns no more
+    than was deposited, in each token.
 - **Known stress scenarios:**
   - **Baseline smoke** — normal price noise, no perturbation; the wiring smoke
     test every family shares.
@@ -87,6 +101,13 @@ size concentration matters), then re-weight their actions to the real vocab.
     price and let an `arbitrageur` rebalance the pool toward it; the swept axis
     is `price_divergence_bps`. AMMs frequently classify as `baseline-sim`; the
     interesting signal is LP redeemable value versus hold, not the spot price.
+  - **First-depositor donation** — the `first-depositor` seeds the pool, donates
+    `donation_multiple` times its seed straight into a vault, then the
+    `late-depositor` deposits. Swept as `donation_multiple ∈ {0, 1, 10, 100,
+    1000}` with `control = "adversary"`; `0` is the positive control. Expect
+    two failure regions: small multiples where the late deposit rounds down and
+    the attacker redeems the difference, large ones where the late deposit is
+    rejected or mints nothing. See the playbook entry for what to measure.
 
 ## perps
 

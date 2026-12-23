@@ -11,6 +11,7 @@ import path from "node:path";
 import type { Protocol } from "./personas-catalog.js";
 import { planDefaultAdapter, renderDefaultAdapter } from "./defaults.js";
 import { readIdlFacts } from "./idl-facts.js";
+import { compareCodePoints } from "../compare.js";
 
 export interface ScaffoldOptions {
   cwd: string;
@@ -103,12 +104,14 @@ export function detectPrograms(cwd: string): ProgramDetection[] {
   if (existsSync(anchorPath)) {
     const programNames = inferProgramNames(cwd);
     if (programNames.length === 0) {
+      const fromArtifacts = detectProgramsFromArtifacts(cwd);
+      if (fromArtifacts.length > 0) return fromArtifacts;
       throw new ProgramDetectionError(
-        "Anchor.toml found, but Riptide could not read any program name from it.\n" +
-          "Expected [programs.localnet] entries, [programs.mainnet] entries, or a top-level name = \"...\".\n" +
+        "Anchor.toml found, but Riptide could not read any program name from it and found no built target/deploy/<program>.so + target/idl/<program>.json pair.\n" +
+          "Expected a [programs.<cluster>] table or a top-level name = \"...\".\n" +
           "Use `riptide init --blank --name <program-name>` if you want to scaffold manually.",
         "init_anchor_toml_unreadable",
-        "add a [programs.localnet] entry naming the program to Anchor.toml, or rerun `riptide init --blank --name <program-name> --json`"
+        "build the program and its IDL so target/deploy/<program>.so and target/idl/<program>.json exist, then rerun `riptide init --json`; or rerun `riptide init --blank --name <program-name> --json`"
       );
     }
     return programNames.map((programName) => ({
@@ -181,7 +184,7 @@ function detectProgramsFromArtifacts(cwd: string): ProgramDetection[] {
       source: "artifacts" as const,
       warnings: [] as string[]
     }))
-    .sort((a, b) => a.programName.localeCompare(b.programName, "en-US"));
+    .sort((a, b) => compareCodePoints(a.programName, b.programName));
 }
 
 function safeReaddir(dir: string): string[] {
@@ -228,15 +231,25 @@ function normalizeProgramName(value: string): string {
 // full-parse path would throw on the first stray character. Regex-based
 // extraction gives us the same "best-effort infer, fall through
 // cleanly" behavior the task contract demands.
-// Program keys come from the first `[programs.*]` table that declares
-// any, falling back to a top-level `name = "..."`. Localnet wins over
-// mainnet because that is the artifact set a local sim runs against.
-function parseAnchorTomlForProgramNames(raw: string): string[] {
-  const localnetKeys = extractProgramKeys(raw, "programs.localnet");
-  if (localnetKeys.length > 0) return toProgramNames(localnetKeys);
+// Program keys come from the first `[programs.<cluster>]` table that
+// declares any, falling back to a top-level `name = "..."`. Localnet wins
+// because that is the artifact set a local sim runs against; after it,
+// mainnet, devnet and testnet, then any other cluster in file order. Many
+// repos list only the cluster they deploy to.
+const CLUSTER_PRECEDENCE = ["localnet", "mainnet", "devnet", "testnet"];
 
-  const mainnetKeys = extractProgramKeys(raw, "programs.mainnet");
-  if (mainnetKeys.length > 0) return toProgramNames(mainnetKeys);
+function parseAnchorTomlForProgramNames(raw: string): string[] {
+  const declared = [...raw.matchAll(/^\s*\[programs\.([A-Za-z0-9_-]+)\]\s*$/gm)].map(
+    (match) => match[1] as string
+  );
+  const clusters = [
+    ...CLUSTER_PRECEDENCE.filter((cluster) => declared.includes(cluster)),
+    ...declared.filter((cluster) => !CLUSTER_PRECEDENCE.includes(cluster))
+  ];
+  for (const cluster of clusters) {
+    const keys = extractProgramKeys(raw, `programs.${cluster}`);
+    if (keys.length > 0) return toProgramNames(keys);
+  }
 
   const nameMatch = raw.match(/^\s*name\s*=\s*"([a-z][a-z0-9_-]*)"\s*$/m);
   if (nameMatch && nameMatch[1]) {
@@ -247,7 +260,7 @@ function parseAnchorTomlForProgramNames(raw: string): string[] {
 
 function toProgramNames(keys: string[]): string[] {
   return uniqueStrings(keys.map((key) => key.replace(/_/g, "-"))).sort((a, b) =>
-    a.localeCompare(b, "en-US")
+    compareCodePoints(a, b)
   );
 }
 
@@ -333,7 +346,9 @@ idl_path = "target/idl/${soName}.json"
 
 # TODO: declare personas intentionally. For generic adapters, personas
 # live inline here and scenario run-configs usually leave their
-# \`personas\` array empty so the engine reads this roster.
+# \`personas\` array empty so the engine reads this roster. Each flow a
+# persona draws one action in proportion to its action_weights, where
+# \`no_op\` weighs doing nothing; a fired trigger's response is taken outright.
 [personas]
 # [personas.example]
 # label = "Example persona"
@@ -455,9 +470,10 @@ function renderDefaultedAdapterFor(
   }
 
   const plan = planDefaultAdapter(facts);
-  if (!plan) {
+  if ("unmapped" in plan) {
     warnings.push(
-      `${idlRelPath} declares no instructions Riptide can map by itself; wrote the thin bootstrap adapter for ${programName} instead.`
+      `${idlRelPath} declares no instructions Riptide can map by itself; wrote the thin bootstrap adapter for ${programName} instead.` +
+        plan.unmapped.map((reason) => `\n    - ${reason}`).join("")
     );
     return undefined;
   }

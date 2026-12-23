@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 
 import { Command } from "commander";
 
+import { GUIDED_SIM_ADAPTER } from "../assess/model.js";
 import { canonicalRetainedCaseDigestPayload } from "../campaign/aggregation.js";
 import {
   pickColorizer,
@@ -26,6 +27,7 @@ import {
   type CommandIO
 } from "../contract/index.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
+import { compareCodePoints } from "../compare.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -113,7 +115,7 @@ export function createReviewCommand(deps: ReviewCommandDeps = {}): Command {
     .option("--json", "Emit the review as a command envelope", false)
     .action(async (pack: string, options: ReviewOptions) => {
       const exitCode = await runReview(pack, options, deps);
-      process.exit(exitCode);
+      process.exitCode = exitCode;
     });
 }
 
@@ -226,7 +228,7 @@ async function runGuidedSimReview(
     stdout(
       renderEnvelope(
         successEnvelope("review", {
-          schema_version: "guided-sim-review.v1",
+          schema_version: "guided-sim-review.v2",
           artifact_root: artifactRoot,
           artifact_path: artifactPath,
           status: stringValue(artifact.status) ?? "unknown",
@@ -239,7 +241,9 @@ async function runGuidedSimReview(
           tx_outcomes: guidedSimTxOutcomes(artifact),
           rerun_command: rerunCommand,
           validation: validationResults,
-          artifact
+          // The run itself stays in its file (artifact_path): a sweep's run
+          // document is megabytes an agent reading this envelope never needs.
+          totals: objectValue(artifact.totals) ?? {}
         })
       )
     );
@@ -768,7 +772,7 @@ function aggregateGuidedSimFlows(artifact: JsonRecord): Record<string, number> {
       totals[name] = (totals[name] ?? 0) + count;
     }
   }
-  return Object.fromEntries(Object.entries(totals).sort(([a], [b]) => a.localeCompare(b)));
+  return Object.fromEntries(Object.entries(totals).sort(([a], [b]) => compareCodePoints(a, b)));
 }
 
 function guidedSimTxOutcomes(artifact: JsonRecord): Array<{
@@ -851,7 +855,10 @@ async function runCampaignReview(
   );
   const entries = retentionEntries(manifest);
   const selected = entries.filter((entry) => entry.status === "selected");
-  if (selected.length === 0) {
+  // A surfaced guided-sim sweep retains no cases: its evidence is the run's
+  // iterations, and a Breach replays by seed with `sim debug`.
+  const guidedSim = objectValue(summary.campaign)?.adapter === GUIDED_SIM_ADAPTER;
+  if (selected.length === 0 && !guidedSim) {
     throw new ReviewValidationError(
       `campaign has no retained cases\n  path: ${campaignRoot}\n  next: rerun the campaign with at least one retention label that selects evidence`,
       "review_no_retained_cases"
@@ -897,7 +904,16 @@ async function runCampaignReview(
           totals: objectValue(summary.totals) ?? {},
           retained_cases: selected,
           validation: validationResults,
-          warnings: Array.isArray(manifest.warnings) ? manifest.warnings : []
+          warnings: Array.isArray(manifest.warnings) ? manifest.warnings : [],
+          ...(guidedSim
+            ? {
+                execution_honesty: summary.execution_honesty ?? null,
+                next:
+                  "a guided-sim surface retains no cases: its Breaches are the iterations of the run's guided-sim-run.json " +
+                  "with a non-empty invariant_fires; replay each with " +
+                  "`riptide sim debug .riptide/sim --seed <seed> --at <axis>=<value> --flows <flows_per_iteration> --json`"
+              }
+            : {})
         })
       )
     );
@@ -1208,7 +1224,7 @@ function renderRetainedCaseReviewMarkdown(
     "| Parameter | Value |",
     "|---|---|"
   ];
-  const parameterEntries = sampledParameters ? Object.entries(sampledParameters).sort(([a], [b]) => a.localeCompare(b)) : [];
+  const parameterEntries = sampledParameters ? Object.entries(sampledParameters).sort(([a], [b]) => compareCodePoints(a, b)) : [];
   if (parameterEntries.length === 0) {
     lines.push("| (none recorded) | - |");
   } else {
@@ -1396,7 +1412,7 @@ function campaignParameterRows(summary: JsonRecord): CampaignParameterRow[] {
   const parameters = objectValue(summary.parameters);
   if (!parameters) return [];
   return Object.entries(parameters)
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => compareCodePoints(a, b))
     .map(([name, raw]) => {
       const row = objectValue(raw) ?? {};
       return {
@@ -1519,7 +1535,7 @@ function stripCampaignRootPrefix(campaignRoot: string, raw: string): string | nu
 function sampledParametersDisplay(value: JsonRecord | null): string {
   if (!value || Object.keys(value).length === 0) return "(none)";
   return Object.entries(value)
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => compareCodePoints(a, b))
     .map(([key, raw]) => `${key}=${String(raw)}`)
     .join(", ");
 }

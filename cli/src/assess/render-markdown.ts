@@ -125,6 +125,116 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
   lines.push("## Scope", "");
   lines.push("### In scope", "");
   pushBullets(model.scope.in_scope, "No in-scope surfaces were declared.", lines);
+  if (model.scope.instructions_exercised) {
+    const named = model.scope.instructions_exercised.map((name) => `\`${name}\``).join(", ");
+    lines.push(
+      `Instructions a successful transaction sent: ${named || "none"}.`,
+      ""
+    );
+  }
+  if (model.scope.actors_exercised) {
+    const named = model.scope.actors_exercised.map((name) => `\`${name}\``).join(", ");
+    lines.push(`Actors a successful transaction was sent as: ${named || "none"}.`, "");
+  }
+  if (model.scope.refusals) {
+    const refusedBy: Record<string, string> = {
+      account: "an account check",
+      program: "the program's logic",
+      framework: "Anchor",
+      token: "the token program",
+      runtime: "the runtime"
+    };
+    lines.push(
+      "Transactions the program refused that the sim did not declare as expected. Each is the program working as designed or a defect; the Assessment says which. " +
+        "A refusal by an account check happened before the program's logic ran: the account was not in the state the instruction requires, so it says something about the setup or the order of actions, not about the program's economics:",
+      "",
+      "| Instruction | Refused with | Refused by | Account | Count | Sent as |",
+      "| --- | --- | --- | --- | --- | --- |"
+    );
+    for (const refusal of model.scope.refusals) {
+      const actors = refusal.actors.map((actor) => `\`${actor}\``).join(", ") || "—";
+      const by = refusal.kind ? (refusedBy[refusal.kind] ?? refusal.kind) : "—";
+      const account = refusal.account ? `\`${refusal.account}\`` : "—";
+      lines.push(
+        `| \`${refusal.instruction}\` | \`${refusal.error}\` | ${by} | ${account} | ${refusal.count} | ${actors} |`
+      );
+    }
+    lines.push("");
+  }
+  if (model.scope.skips) {
+    const succeeded = new Set(model.scope.instructions_exercised ?? []);
+    const refused = (instruction: string) =>
+      (model.scope.refusals ?? [])
+        .filter((refusal) => refusal.instruction.split(" + ").includes(instruction))
+        .reduce((total, refusal) => total + refusal.count, 0);
+    lines.push(
+      "Persona actions skipped before sending, because an account they read was gone (an offer already taken, a position closed):",
+      "",
+      "| Instruction | Skipped | Why | Refused | Ever succeeded |",
+      "| --- | --- | --- | --- | --- |"
+    );
+    for (const skip of model.scope.skips) {
+      const ever = model.scope.instructions_exercised ? (succeeded.has(skip.instruction) ? "yes" : "**never**") : "—";
+      const why = skip.reasons
+        ? skip.reasons
+            .map((reason) =>
+              reason.unassigned
+                ? `\`${reason.missing}\` never given to the actor: no export or binding (\`${reason.persona}\`, ${reason.count})`
+                : reason.missing === reason.needed_for
+                ? `\`${reason.missing}\` absent, which the adapter requires (\`${reason.persona}\`, ${reason.count})`
+                : `\`${reason.missing}\` gone, needed for \`${reason.needed_for}\` (\`${reason.persona}\`, ${reason.count})`
+            )
+            .join("; ")
+        : "—";
+      lines.push(`| \`${skip.instruction}\` | ${skip.count} | ${why} | ${refused(skip.instruction)} | ${ever} |`);
+    }
+    lines.push("");
+  }
+  if (model.scope.step_checks) {
+    lines.push(
+      "Invariants checked after every flow step as well as at the end. A break between flows counts as a failed run even when a later flow repaired it:",
+      "",
+      "| Invariant | Runs checked | Broke in | First broke after step | Recovered by the last step | Never checkable |",
+      "| --- | --- | --- | --- | --- | --- |"
+    );
+    for (const check of model.scope.step_checks) {
+      const first = check.first_breach_step;
+      const at = first ? (first.min === first.max ? `${first.min}` : `${first.min}–${first.max} (median ${first.median})`) : "—";
+      lines.push(
+        `| \`${check.invariant}\` | ${check.runs} | ${check.breached_runs} | ${at} | ${check.recovered_runs} | ${check.unjudged_runs} |`
+      );
+    }
+    lines.push("");
+    for (const check of model.scope.step_checks) {
+      const services = Object.entries(check.first_breach_after_service ?? {});
+      if (services.length === 0) continue;
+      const total = services.reduce((sum, [, runs]) => sum + runs, 0);
+      lines.push(
+        `\`${check.invariant}\` first broke right after a service rather than a flow in ${total} of its ${check.breached_runs} breaking run(s): ` +
+          services.map(([service, runs]) => `\`${service}\` (${runs})`).join(", ") +
+          ".",
+        ""
+      );
+    }
+  }
+  if (model.scope.stopped_after_breach) {
+    const stopped = model.scope.stopped_after_breach;
+    lines.push(
+      `${stopped.length} run(s) broke an invariant and then stopped with an error. They count as failures; their metrics are left out because the run did not finish:`,
+      ""
+    );
+    const shown = stopped.slice(0, 10);
+    for (const run of shown) {
+      const at = Object.entries(run.parameters)
+        .map(([name, value]) => `\`${name}\` = ${value}`)
+        .join(", ");
+      lines.push(
+        `- Run ${run.iteration}${at ? ` at ${at}` : ""}: broke ${run.invariants.map((name) => `\`${name}\``).join(", ")}, then stopped: ${run.error}`
+      );
+    }
+    if (stopped.length > shown.length) lines.push(`- …and ${stopped.length - shown.length} more, listed in \`campaign-summary.json\``);
+    lines.push("");
+  }
   lines.push("### Out of scope", "");
   pushBullets(model.scope.out_of_scope, "No out-of-scope surfaces were declared.", lines);
   lines.push("### Claim boundary", "");

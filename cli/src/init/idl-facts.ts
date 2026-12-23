@@ -11,9 +11,12 @@
 
 import { readFileSync } from "node:fs";
 
+import { derivedAccountsFromRawIdl, type DerivedAccounts } from "../sim/account-coverage.js";
+
 export interface IdlAccountSlot {
   name: string;
   signer: boolean;
+  writable: boolean;
   optional: boolean;
   address?: string;
 }
@@ -48,6 +51,8 @@ export interface IdlFacts {
   accounts: IdlAccountFacts[];
   /** Struct field layouts by normalized type name, for size resolution. */
   typeFields: Map<string, IdlFieldFacts[]>;
+  /** Per instruction, the accounts the generated `resolve` derives. */
+  derivedAccounts: DerivedAccounts;
 }
 
 /** Anchor's default account discriminator width, used when the IDL omits one. */
@@ -88,7 +93,8 @@ export function collectIdlFacts(parsed: unknown): IdlFacts | undefined {
     accounts.push({
       name,
       declaredSize: positiveInteger(account.size),
-      discriminatorLength: array(account.discriminator).length || undefined,
+      // `[]` declares no discriminator (a native program's raw struct); only an absent one is Anchor's default.
+      discriminatorLength: Array.isArray(account.discriminator) ? account.discriminator.length : undefined,
       fields: inline.length > 0 ? inline : (typeFields.get(normalizeIdlName(name)) ?? [])
     });
   }
@@ -114,7 +120,7 @@ export function collectIdlFacts(parsed: unknown): IdlFacts | undefined {
   }
 
   return accounts.length > 0 || instructions.length > 0
-    ? { instructions, accounts, typeFields }
+    ? { instructions, accounts, typeFields, derivedAccounts: derivedAccountsFromRawIdl(parsed) }
     : undefined;
 }
 
@@ -136,6 +142,7 @@ function accountSlots(entries: unknown[]): IdlAccountSlot[] {
       slots.push({
         name,
         signer: entry.signer === true || entry.isSigner === true,
+        writable: entry.writable === true || entry.isMut === true,
         optional: entry.optional === true,
         address: nonEmptyString(entry.address) ?? undefined
       });

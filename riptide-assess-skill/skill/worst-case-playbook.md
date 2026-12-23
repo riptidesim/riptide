@@ -11,18 +11,20 @@ Every entry uses the same fields:
 - **Worst case to hunt** — the economically real failure this archetype is
   exposed to, stated as a concrete scenario against the target program, not a
   generic category.
-- **Swept axis** — the exogenous stress parameter to sweep (declared as
-  `[sim.sweep]` in `.riptide/sim/Riptide.toml`) and the range that brackets
-  the interesting region.
+- **Swept axis** — the stress parameter to sweep (declared as `[sim.sweep]`
+  in `.riptide/sim/Riptide.toml`), the range that brackets the interesting
+  region, and who sets it: `control = "market"` for exogenous stress,
+  `"adversary"` for a value an attacker chooses, `"protocol"` for a setting
+  the team controls.
 - **Deciding invariant / metric** — the invariant or metric whose movement
   decides the outcome, with the severity that makes the failure gradient
   visible on the risk surface.
 - **Signal trap** — where a naive measurement reads flat while the real
   signal moves; name the field to measure instead.
 - **Honest framing** — how to state the result: inherent risk versus bug,
-  the swept axis as exogenous stress rather than a protocol knob, and the
-  reminder that a held invariant across the full sweep is a robustness
-  result, not a failed assessment.
+  who controls the swept axis (a failing region on an adversary axis is a fix
+  to make, not a setting to avoid), and the reminder that a held invariant
+  across the full sweep is a robustness result, not a failed assessment.
 
 If the target program's archetype has no entry here (a niche or hybrid family),
 derive the worst case from the target program's actual P0 flows and its
@@ -191,6 +193,41 @@ inside the same crate; the worst case is still worth hunting.
   price divergence is **exogenous**. A `k` that holds (never decreases net of
   fees) across the full sweep is a **robustness result** worth stating plainly;
   only a real `k` decrease is a Breach.
+
+### amm: first-depositor share inflation
+
+Hunt this as well on any pool whose LP shares are priced from vault balances
+(`shares = deposit * supply / reserve`), which is most constant-product pools
+without a burned minimum liquidity.
+
+- **Worst case to hunt:** An attacker seeds an empty pool with the smallest
+  accepted deposit, transfers tokens straight into a pool vault (a donation the
+  program never sees as a deposit), and so inflates each LP share's value. The
+  next LP's share count rounds down, and the attacker redeems the difference.
+  Run the lifecycle on the real program: `first-depositor` deposits and
+  donates, `late-depositor` deposits an ordinary amount, both withdraw.
+- **Swept axis:** `donation_multiple ∈ {0, 1, 10, 100, 1000}`, the donation as a
+  multiple of the seed deposit, declared with `control = "adversary"`. `0` is
+  the positive control: without a donation the late depositor's value is intact.
+- **Deciding invariant / metric:** `inflation_attack_unprofitable` (the
+  attacker's end holdings exceed its start) and
+  `late_depositor_rounding_loss_below_10_bps`, both error-severity, with
+  `late_deposit_accepted` for the high-multiple region where the program
+  rejects the deposit (often a `DepositTooSmall`-style error) or mints zero
+  shares. Record the starting holdings as metrics in the flow and judge them
+  in the end-of-run check, or the Firing Check cannot fire them.
+- **Signal trap:** Pool-level invariants stay green during the attack: a
+  donation only raises the reserves, so `k` grows and
+  `constant_product_positive` holds. Measure **per-actor holdings and the late
+  depositor's redeemable value**, not pool totals. A rejected late deposit is
+  a failure too: an agent that reads "the program refused the deposit, so no
+  value moved" misses that every later LP is locked out.
+- **Honest framing:** The donation is the attacker's choice, so a failing
+  region means the program needs a fix (burn a minimum of initial shares, or
+  price shares from internally tracked reserves rather than vault balances);
+  there is no setting that keeps a pool out of it. Report the loss in bps of
+  the victim's deposit at each multiple, and the multiple where deposits start
+  being rejected.
 
 ## perps
 

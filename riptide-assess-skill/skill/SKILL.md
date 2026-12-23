@@ -60,7 +60,7 @@ The **Engine** is the deterministic simulation machinery: the `riptide` CLI and
 the sim runtime. The Skill is its only driver. Users never run it, and the
 Assessment never directs them to.
 
-**Version Pin:** `0.12.0`, the one Engine version this Skill release names.
+**Version Pin:** `0.13.0`, the one Engine version this Skill release names.
 The Skill and the Engine are released together, so this is also the Skill's
 own version.
 
@@ -68,7 +68,7 @@ The Skill resolves the Engine only through npm at the Version Pin. Every
 Engine command runs as:
 
 ```bash
-npx --yes @riptidesim/cli@0.12.0 <command>
+npx --yes @riptidesim/cli@0.13.0 <command>
 ```
 
 This bundle writes that invocation as `riptide <command>` for short. Never run
@@ -103,7 +103,8 @@ and install nothing but the pinned Engine.
 | `node >= 20` | `node --version` | it prints `v20` or later |
 | `cargo` | `cargo --version` | it exits 0 |
 | `cargo-build-sbf` | `cargo-build-sbf --version` | it exits 0 |
-| the Engine | `npx --yes @riptidesim/cli@0.12.0 --version` | it prints `0.12.0` |
+| the Engine | `npx --yes @riptidesim/cli@0.13.0 --version` | it prints `0.13.0` |
+| `anchor`, only when an Anchor program has no `target/deploy/*.so` yet | `anchor --version` | it prints the `anchor_version` that `Anchor.toml` `[toolchain]` pins, or any version when none is pinned |
 
 If any check fails, stop and deliver a **Blocker Report** that names the
 missing piece: `blocker.command` is the failed check, the Gap's `subject` is
@@ -119,22 +120,37 @@ every one of them: each writes one envelope to stdout, and on failure its
 `error.code` and `error.next` name the repair to make.
 
 - `riptide init --json` — scaffold the Workspace (non-interactive).
-- `riptide readiness <dir> --json` — read-only repo classification evidence,
-  plus toolchain presence and adapter load and lint under `data.health`. A
+- `riptide readiness <dir> --json` — read-only repo classification evidence
+  and the pipeline stage the repo has reached (`data.support.current`, with
+  the command for the next stage in `data.nextActions[0]`), plus toolchain presence and adapter load and lint under `data.health`. A
   warning-only health check is still `ok: true`; a failing one is
-  `health_checks_failed`, with the full report still in `data`.
+  `health_checks_failed`, with the full report still in `data` and the first
+  failing lint finding in `error.next`.
 - `riptide sim generate --adapter <adapter.toml> --json` — scaffold the sim
   crate with the family's Floor Invariants wired in, listed under
   `data.floor_invariants`. Unresolved tick-0 seams come back as
-  `sim_setup_gaps`.
+  `sim_setup_gaps`. `data.unchecked_invariants` lists each invariant the sim
+  leaves out because a field it reads has no known offset; fix the adapter
+  until it is empty.
 - `riptide sim refresh --adapter <adapter.toml> --dir .riptide/sim --json` —
   regenerate builders after IDL changes without touching authored flows.
+- `riptide sim draft-recipe --adapter <adapter.toml> --json` — draft a
+  `[genesis]` setup recipe from the IDL (`data.recipe`) and the decisions it
+  leaves (`data.decisions`); see [setup.md](./setup.md).
 - `riptide sim lint <sim-dir> --json` — validate the sim manifest.
 - `riptide sim run <sim-dir> [--iterations N] [--flows N] [--seed HEX] --out <dir> --json`
   — run the sweep declared in `[sim.sweep]`. A compile error is
   `sim_build_failed`; a failing iteration is `sim_run_failed` with its seed.
-- `riptide sim debug <sim-dir> --seed <hex> --json` — replay one seed with
-  verbose labelled transaction logging, returned as `data.log`.
+  An iteration stopped in tick-0 setup (`init`, or a `[genesis]` step or
+  expect) is `sim_setup_failed`: fix the setup it names; it is never a finding.
+  A crate whose adapter or IDL changed since it was generated is
+  `sim_generated_stale`: run the `sim refresh` its `next` gives, then rerun.
+- `riptide sim debug <sim-dir> --seed <hex> [--at <axis>=<value> ...] [--flows N] --json`
+  — replay one iteration with verbose labelled transaction logging, returned
+  as `data.log`, plus the `data.parameters`, `data.metrics` and
+  `data.invariant_fires` it recorded; `data.status` is `breached` when an
+  invariant fired. A swept sim needs one `--at` per axis: the iteration's
+  `parameters`.
 - `riptide sim surface <artifact-dir> --sim <sim-dir> --json` — build the cartography
   root the Assessment reads.
 - `riptide sim fork --address <pubkey> --out <path> --json` — fetch or reuse an

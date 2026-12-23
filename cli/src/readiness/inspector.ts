@@ -1,22 +1,28 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import TOML from "toml";
+import { parseToml } from "../toml.js";
 
 import {
   AdapterSchema,
+  normalizeAdapterFormat,
   isSupportedSemanticClass,
   validateAdapter,
-  type SemanticClass,
 } from "../schemas/adapter.js";
+import { compareCodePoints } from "../compare.js";
 import {
-  SliceManifestValidationError,
-  parseSliceManifestToml,
-  type SliceManifest,
-} from "./slices.js";
+  changedRunFile,
+  crateInputsSha256,
+  RUN_PROVENANCE_SCHEMA,
+  runPrograms,
+  runFiles,
+  runSnapshots,
+  type RunFile,
+} from "../sim/provenance.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -34,7 +40,6 @@ export type ArtifactKind =
   | "adapter"
   | "scenario"
   | "harness"
-  | "slice"
   | "run-collection"
   | "run"
   | "last-run"
@@ -43,7 +48,9 @@ export type ArtifactKind =
   | "manifest"
   | "guided-sim-manifest"
   | "replay"
-  | "campaign-input";
+  | "campaign-input"
+  | "risk-surface"
+  | "assessment";
 
 export interface ReadinessArtifact {
   kind: ArtifactKind;
@@ -131,29 +138,6 @@ export interface ReadinessAdapterInspection {
   };
 }
 
-export type SliceValidationStatus = "valid" | "invalid" | "unreadable";
-
-export interface ReadinessSliceInspection {
-  name: string;
-  path: string;
-  relativePath: string;
-  validationStatus: SliceValidationStatus;
-  validationError?: string;
-  class?: SemanticClass;
-  supportLevelTarget?: string;
-  actions: string[];
-  accounts: string[];
-  observations: string[];
-  invariants: string[];
-  scenarios: string[];
-  runEvidence: string[];
-  runEvidencePaths: ReadinessArtifact[];
-  missingRunEvidence: string[];
-  knownBoundaries: string[];
-  customObservations: string[];
-  extensionCandidates: string[];
-}
-
 export type CoverageCheckStatus = "pass" | "warn" | "fail" | "missing";
 
 export interface ReadinessRunScenarioInspection {
@@ -216,7 +200,6 @@ export interface ReadinessRiptideInspection {
   adapters: ReadinessAdapterInspection[];
   scenarios: ReadinessArtifact[];
   harnesses: ReadinessHarnessInspection[];
-  slices: ReadinessSliceInspection[];
   runCollections: ReadinessRunCollectionInspection[];
   lastRun?: ReadinessLastRunInspection;
   reports: ReadinessArtifact[];
@@ -226,6 +209,62 @@ export interface ReadinessRiptideInspection {
   replays: ReadinessArtifact[];
   runs: ReadinessArtifact[];
   campaignInputs: ReadinessArtifact[];
+  /** Sim crates `riptide sim generate` wrote under `.riptide/`, with what they were generated from. */
+  simCrates: ReadinessSimCrateInspection[];
+  /** `risk-surface.json` files `riptide sim surface` wrote under `.riptide/`, up to {@link PIPELINE_OUTPUT_MAX_DEPTH} directories deep. */
+  riskSurfaces: ReadinessRiskSurfaceInspection[];
+  /** `assessment.json` files `riptide assess` wrote under `.riptide/`, up to {@link PIPELINE_OUTPUT_MAX_DEPTH} directories deep. */
+  assessments: ReadinessAssessmentInspection[];
+}
+
+export interface ReadinessTimedFile {
+  relativePath: string;
+  mtimeMs: number;
+}
+
+export interface ReadinessSimCrateInspection extends ReadinessArtifact {
+  /** When `sim generate` last ran: the time of its always-rewritten `src/types.rs`. */
+  generatedAtMs?: number;
+  /** The adapter `setup-gaps.json` says the crate was generated from. */
+  adapterRelativePath?: string;
+  /** That adapter and the program and IDL it names: a change to any makes the crate stale. */
+  generatorInputs: ReadinessTimedFile[];
+  /** The newest file the sweep compiles (manifests and `src/**`, generated or authored). */
+  newestSource?: ReadinessTimedFile;
+  /** {@link crateInputsSha256} of the crate now: a surface counts only if its run had the same. */
+  inputsSha256: string;
+}
+
+export interface ReadinessRiskSurfaceInspection extends ReadinessArtifact {
+  mtimeMs: number;
+  sha256: string;
+  /** sha256 of the `campaign-summary.json` beside it, when there is one. */
+  summarySha256?: string;
+  /** Root-relative directory of the sim crate whose sweep built it, when its summary names one. */
+  simCrateDir?: string;
+  /** Flows per iteration of the sweep behind it, so a rerun repeats it. */
+  flowsPerIteration?: number;
+  /**
+   * What `sim surface` verified the run came from, read from the summary, and
+   * whether the files still agree: absent for a surface built before
+   * summaries carried it, which never counts as current.
+   */
+  provenance?: {
+    inputsSha256: string;
+    /** False when the surface bytes differ from the hash its summary recorded. */
+    surfaceMatchesSummary: boolean;
+    /** The first source, program or account snapshot the run used that no longer hashes the same (root-relative), if any. */
+    changedFile?: string;
+    /** True when the run's runtime did not record the programs and snapshots it loaded. */
+    loadsUnrecorded: boolean;
+  };
+}
+
+export interface ReadinessAssessmentInspection extends ReadinessArtifact {
+  /** `reproduction.hashes.surface_sha256`: the bytes of the surface it was built from. */
+  surfaceSha256?: string;
+  /** `reproduction.hashes.summary_sha256`: the bytes of the summary beside that surface. */
+  summarySha256?: string;
 }
 
 export interface ReadinessInspection {
@@ -459,7 +498,7 @@ async function inspectBuildArtifacts(
 async function readAnchorProgramIds(anchorTomlPath: string): Promise<ReadinessProgramId[]> {
   if (!existsSync(anchorTomlPath)) return [];
   try {
-    const parsed = TOML.parse(await readFile(anchorTomlPath, "utf8"));
+    const parsed = parseToml(await readFile(anchorTomlPath, "utf8"), anchorTomlPath);
     const root = asRecord(parsed);
     const programs = root ? asRecord(root["programs"]) : null;
     if (!programs) return [];
@@ -487,7 +526,7 @@ async function readAnchorProgramIds(anchorTomlPath: string): Promise<ReadinessPr
 async function cargoTomlHasWorkspace(cargoTomlPath: string): Promise<boolean> {
   if (!existsSync(cargoTomlPath)) return false;
   try {
-    const parsed = TOML.parse(await readFile(cargoTomlPath, "utf8"));
+    const parsed = parseToml(await readFile(cargoTomlPath, "utf8"), cargoTomlPath);
     const root = asRecord(parsed);
     return root !== null && asRecord(root["workspace"]) !== null;
   } catch {
@@ -508,7 +547,6 @@ async function inspectRiptideWorkspace(
     adapters,
     scenarios,
     harnesses,
-    slices,
     runCollections,
     lastRun,
     reports,
@@ -518,11 +556,12 @@ async function inspectRiptideWorkspace(
     replays,
     runs,
     campaignInputs,
+    riskSurfaces,
+    assessments,
   ] = await Promise.all([
     inspectAdapters(rootPath, path.join(riptidePath, "adapters"), options),
     inspectScenarioArtifacts(rootPath, path.join(riptidePath, "scenarios")),
     inspectHarnesses(rootPath, riptidePath),
-    inspectSlices(rootPath, path.join(riptidePath, "slices")),
     inspectRunCollections(rootPath, riptidePath),
     inspectLastRun(rootPath, path.join(riptidePath, "last-run.json")),
     inspectReportArtifacts(rootPath, riptidePath),
@@ -532,7 +571,10 @@ async function inspectRiptideWorkspace(
     inspectReplayArtifacts(rootPath, riptidePath),
     inspectRunDirectories(rootPath, path.join(riptidePath, "runs")),
     inspectCampaignInputs(rootPath, riptidePath),
+    inspectRiskSurfaces(rootPath, riptidePath),
+    inspectAssessments(rootPath, riptidePath),
   ]);
+  const simCrates = await inspectSimCrates(rootPath, guidedSimManifests);
 
   return {
     present: true,
@@ -540,7 +582,6 @@ async function inspectRiptideWorkspace(
     adapters,
     scenarios,
     harnesses,
-    slices,
     runCollections,
     ...(lastRun ? { lastRun } : {}),
     reports,
@@ -550,6 +591,9 @@ async function inspectRiptideWorkspace(
     replays,
     runs,
     campaignInputs,
+    simCrates,
+    riskSurfaces,
+    assessments,
   };
 }
 
@@ -559,7 +603,6 @@ function emptyRiptideInspection(): ReadinessRiptideInspection {
     adapters: [],
     scenarios: [],
     harnesses: [],
-    slices: [],
     runCollections: [],
     reports: [],
     packs: [],
@@ -568,6 +611,9 @@ function emptyRiptideInspection(): ReadinessRiptideInspection {
     replays: [],
     runs: [],
     campaignInputs: [],
+    simCrates: [],
+    riskSurfaces: [],
+    assessments: [],
   };
 }
 
@@ -583,7 +629,7 @@ async function inspectAdapters(
   const adapters = await Promise.all(
     files.map((entry) => inspectAdapter(rootPath, entry.path, options))
   );
-  return adapters.sort((left, right) => compareStrings(left.relativePath, right.relativePath));
+  return adapters.sort((left, right) => compareCodePoints(left.relativePath, right.relativePath));
 }
 
 async function inspectAdapter(
@@ -621,7 +667,7 @@ async function inspectAdapter(
   let validationStatus: AdapterValidationStatus = "valid";
   let validationError: string | undefined;
   try {
-    parsed = TOML.parse(raw);
+    parsed = parseToml(raw, adapterPath);
     validateAdapterForInspection(parsed, adapterPath, options);
   } catch (err) {
     validationStatus = "invalid";
@@ -642,7 +688,7 @@ function validateAdapterForInspection(
     return;
   }
 
-  const result = AdapterSchema.safeParse(parsed);
+  const result = AdapterSchema.safeParse(normalizeAdapterFormat(parsed, adapterPath));
   if (!result.success) {
     const first = result.error.issues[0];
     const key = first?.path.join(".") ?? "";
@@ -666,7 +712,7 @@ function summarizeAdapter(
   const actionsTable = asRecord(root["actions"]) ?? {};
   const accounts = asRecord(root["accounts"]) ?? {};
   const observations = asRecord(root["observations"]) ?? {};
-  const stateMapping = asRecord(root["state_mapping"]) ?? {};
+  const stateMapping = asRecord(root["state_mapping"] ?? root["state"]) ?? {};
   const semantics = asRecord(root["semantics"]) ?? {};
   const semanticRoles = asRecord(semantics["roles"]) ?? {};
   const derived = asRecord(semantics["derived"]) ?? {};
@@ -703,10 +749,10 @@ function summarizeAdapter(
 
   const expressionInvariantNames = semanticInvariantRows
     .map((value, index) => readString(asRecord(value)?.["name"]) ?? `semantic-invariant-${index}`)
-    .sort(compareStrings);
+    .sort(compareCodePoints);
   const legacyInvariantNames = legacyInvariantRows
     .map((value, index) => readString(asRecord(value)?.["name"]) ?? `invariant-${index}`)
-    .sort(compareStrings);
+    .sort(compareCodePoints);
 
   return {
     name,
@@ -731,17 +777,17 @@ function summarizeAdapter(
       inferredAssumptionCount: readArray(lineage["inferred_assumptions"]).length,
       unsupportedFieldCount: readArray(lineage["unsupported_fields"]).length,
     },
-    instructions: Object.keys(instructions).sort(compareStrings),
+    instructions: Object.keys(instructions).sort(compareCodePoints),
     actions: uniqueSorted([...Object.keys(actionsTable), ...instructionActions]),
-    accounts: Object.keys(accounts).sort(compareStrings),
+    accounts: Object.keys(accounts).sort(compareCodePoints),
     observations: uniqueSorted([...Object.keys(observations), ...stateMappingObservations]),
     invariants: uniqueSorted([...legacyInvariantNames, ...expressionInvariantNames]),
     ...(semanticClass ? { semanticClass } : {}),
     semanticClassSupported: semanticClass !== undefined && isSupportedSemanticClass(semanticClass),
-    semanticRoles: Object.keys(semanticRoles).sort(compareStrings),
-    derivedObservations: Object.keys(derived).sort(compareStrings),
+    semanticRoles: Object.keys(semanticRoles).sort(compareCodePoints),
+    derivedObservations: Object.keys(derived).sort(compareCodePoints),
     expressionInvariants: expressionInvariantNames,
-    collections: Object.keys(collections).sort(compareStrings),
+    collections: Object.keys(collections).sort(compareCodePoints),
     ...(readString(replay["state_source"]) ? { replayStateSource: readString(replay["state_source"]) } : {}),
     ...(readString(replay["pack_path"]) ? { replayPackPath: readString(replay["pack_path"]) } : {}),
     errorRegistry: {
@@ -799,107 +845,6 @@ async function inspectHarnesses(
   ];
 }
 
-async function inspectSlices(rootPath: string, slicesDir: string): Promise<ReadinessSliceInspection[]> {
-  const files = await findFiles(slicesDir, {
-    maxDepth: 1,
-    include: (_filePath, basename) => basename.endsWith(".toml"),
-  });
-  const slices = await Promise.all(files.map((entry) => inspectSlice(rootPath, entry.path)));
-  return slices.sort((left, right) => compareStrings(left.relativePath, right.relativePath));
-}
-
-async function inspectSlice(rootPath: string, slicePath: string): Promise<ReadinessSliceInspection> {
-  const fallbackName = path.basename(slicePath, ".toml");
-  let raw: string;
-  try {
-    raw = await readFile(slicePath, "utf8");
-  } catch (err) {
-    return {
-      name: fallbackName,
-      path: slicePath,
-      relativePath: relativeToRoot(rootPath, slicePath),
-      validationStatus: "unreadable",
-      validationError: errorMessage(err),
-      actions: [],
-      accounts: [],
-      observations: [],
-      invariants: [],
-      scenarios: [],
-      runEvidence: [],
-      runEvidencePaths: [],
-      missingRunEvidence: [],
-      knownBoundaries: [],
-      customObservations: [],
-      extensionCandidates: [],
-    };
-  }
-
-  try {
-    return summarizeValidSlice(rootPath, slicePath, parseSliceManifestToml(raw, slicePath));
-  } catch (err) {
-    return {
-      name: fallbackName,
-      path: slicePath,
-      relativePath: relativeToRoot(rootPath, slicePath),
-      validationStatus: "invalid",
-      validationError:
-        err instanceof SliceManifestValidationError ? err.message : errorMessage(err),
-      actions: [],
-      accounts: [],
-      observations: [],
-      invariants: [],
-      scenarios: [],
-      runEvidence: [],
-      runEvidencePaths: [],
-      missingRunEvidence: [],
-      knownBoundaries: [],
-      customObservations: [],
-      extensionCandidates: [],
-    };
-  }
-}
-
-function summarizeValidSlice(
-  rootPath: string,
-  slicePath: string,
-  manifest: SliceManifest
-): ReadinessSliceInspection {
-  const existingEvidence: ReadinessArtifact[] = [];
-  const missingEvidence: string[] = [];
-  for (const declared of manifest.runEvidence) {
-    const resolved = path.isAbsolute(declared) ? declared : path.resolve(rootPath, declared);
-    if (existsSync(resolved)) {
-      existingEvidence.push(artifact("run-collection", resolved, rootPath));
-    } else {
-      missingEvidence.push(declared);
-    }
-  }
-
-  return {
-    name: manifest.name,
-    path: slicePath,
-    relativePath: relativeToRoot(rootPath, slicePath),
-    validationStatus: "valid",
-    class: manifest.class,
-    supportLevelTarget: manifest.supportLevelTarget,
-    actions: [...manifest.actions].sort(compareStrings),
-    accounts: [...manifest.accounts].sort(compareStrings),
-    observations: [...manifest.observations].sort(compareStrings),
-    invariants: [...manifest.invariants].sort(compareStrings),
-    scenarios: [...manifest.scenarios].sort(compareStrings),
-    runEvidence: [...manifest.runEvidence].sort(compareStrings),
-    runEvidencePaths: existingEvidence,
-    missingRunEvidence: missingEvidence.sort(compareStrings),
-    knownBoundaries: [...manifest.knownBoundaries].sort(compareStrings),
-    customObservations: manifest.customObservations
-      .map((entry) => entry.name)
-      .sort(compareStrings),
-    extensionCandidates: manifest.extensionCandidates
-      .map((entry) => entry.name)
-      .sort(compareStrings),
-  };
-}
-
 async function inspectRunCollections(
   rootPath: string,
   riptidePath: string
@@ -918,7 +863,7 @@ async function inspectRunCollections(
   const collections = await Promise.all(
     candidates.map((candidate) => inspectRunCollection(rootPath, candidate))
   );
-  return collections.sort((left, right) => compareStrings(left.relativePath, right.relativePath));
+  return collections.sort((left, right) => compareCodePoints(left.relativePath, right.relativePath));
 }
 
 async function inspectRunCollection(
@@ -977,7 +922,7 @@ async function inspectRunCollection(
     totalsByStatus: readNumberRecord(root["totals_by_status"]),
     totalsByVerdict: readNumberRecord(root["totals_by_verdict"]),
     totalsByCoverage: readNumberRecord(root["totals_by_coverage"]),
-    scenarios: scenarios.sort((left, right) => compareStrings(left.name, right.name)),
+    scenarios: scenarios.sort((left, right) => compareCodePoints(left.name, right.name)),
     evidencePaths,
     hasArtifactReadability: scenarios.some((scenario) => scenario.artifactReadability === "pass"),
     hasStateMovement: scenarios.some((scenario) => scenario.stateMovement === "pass"),
@@ -1091,7 +1036,6 @@ async function inspectManifestArtifacts(
     skipDirs: new Set([...DEFAULT_SKIP_DIRS, "harness"]),
     include: (_filePath, basename) =>
       basename === "manifest.json" ||
-      basename === "slice-manifest.toml" ||
       basename === "run-manifest.json",
   });
   return files.map((entry) => artifact("manifest", entry.path, rootPath));
@@ -1101,10 +1045,13 @@ async function inspectGuidedSimManifests(
   rootPath: string,
   riptidePath: string
 ): Promise<ReadinessArtifact[]> {
-  const files = await findFiles(path.join(riptidePath, "sim"), {
-    maxDepth: 2,
+  // Anywhere under .riptide/, so a crate generated with `--dir` is found too;
+  // a sim crate is a Riptide.toml beside a Cargo.toml.
+  const files = await findFiles(riptidePath, {
+    maxDepth: PIPELINE_OUTPUT_MAX_DEPTH,
     skipDirs: DEFAULT_SKIP_DIRS,
-    include: (_filePath, basename) => basename === "Riptide.toml",
+    include: (filePath, basename) =>
+      basename === "Riptide.toml" && existsSync(path.join(path.dirname(filePath), "Cargo.toml")),
   });
   return files.map((entry) => artifact("guided-sim-manifest", entry.path, rootPath));
 }
@@ -1166,8 +1113,8 @@ function stackMarkers(
   if (riptide.present) markers.add("riptide-workspace");
   if (riptide.adapters.length > 0) markers.add("riptide-adapters");
   if (riptide.runCollections.length > 0) markers.add("riptide-run-evidence");
-  if (riptide.slices.length > 0) markers.add("riptide-slices");
-  return [...markers].sort(compareStrings);
+  if (riptide.guidedSimManifests.length > 0) markers.add("riptide-sim-crate");
+  return [...markers].sort(compareCodePoints);
 }
 
 async function findAcrossDirs(
@@ -1179,8 +1126,15 @@ async function findAcrossDirs(
   ).flat();
   const byPath = new Map<string, FoundPath>();
   for (const entry of found) byPath.set(entry.path, entry);
-  return [...byPath.values()].sort((left, right) => compareStrings(left.path, right.path));
+  return [...byPath.values()].sort((left, right) => compareCodePoints(left.path, right.path));
 }
+
+/**
+ * How many directories below `.riptide/` a sim crate, a risk surface or an
+ * Assessment is looked for. One limit for all three: a crate found where its
+ * surface is not would ask for a sweep that already ran.
+ */
+const PIPELINE_OUTPUT_MAX_DEPTH = 12;
 
 async function findFiles(root: string, options: FileSearchOptions): Promise<FoundPath[]> {
   const rootStats = await safeStat(root);
@@ -1195,7 +1149,7 @@ async function findFiles(root: string, options: FileSearchOptions): Promise<Foun
     } catch {
       return;
     }
-    entries.sort((left, right) => compareStrings(left.name, right.name));
+    entries.sort((left, right) => compareCodePoints(left.name, right.name));
     for (const entry of entries) {
       const child = path.join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -1208,7 +1162,7 @@ async function findFiles(root: string, options: FileSearchOptions): Promise<Foun
   }
 
   await walk(root, options.maxDepth);
-  return found.sort((left, right) => compareStrings(left.path, right.path));
+  return found.sort((left, right) => compareCodePoints(left.path, right.path));
 }
 
 async function safeStat(filePath: string): Promise<import("node:fs").Stats | null> {
@@ -1302,16 +1256,13 @@ function isString(value: unknown): value is string {
 }
 
 function uniqueSorted(values: string[]): string[] {
-  return [...new Set(values)].sort(compareStrings);
+  return [...new Set(values)].sort(compareCodePoints);
 }
 
 function compareEntries(left: [string, unknown], right: [string, unknown]): number {
-  return compareStrings(left[0], right[0]);
+  return compareCodePoints(left[0], right[0]);
 }
 
-function compareStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -1325,3 +1276,195 @@ const DEFAULT_SKIP_DIRS = new Set([
   "reports",
   "target",
 ]);
+
+async function inspectSimCrates(
+  rootPath: string,
+  manifests: ReadinessArtifact[]
+): Promise<ReadinessSimCrateInspection[]> {
+  return Promise.all(
+    manifests.map(async (manifest) => {
+      const dir = path.dirname(manifest.path);
+      const generatedAtMs = (await safeStat(path.join(dir, "src", "types.rs")))?.mtimeMs;
+      const declaredAdapter = await readSetupGapsAdapter(path.join(dir, "setup-gaps.json"));
+      // Relative to the sim crate; crates generated before that wrote an absolute path.
+      const adapterPath = declaredAdapter ? path.resolve(dir, declaredAdapter) : undefined;
+      const sources = [
+        ...[manifest.path, path.join(dir, "Cargo.toml")].map((file) => ({ path: file })),
+        ...(await findFiles(path.join(dir, "src"), {
+          maxDepth: 6,
+          skipDirs: DEFAULT_SKIP_DIRS,
+          include: (_filePath, name) => name.endsWith(".rs"),
+        })),
+      ];
+      const newestSource = newest(await timedFiles(rootPath, sources.map((entry) => entry.path)));
+      return {
+        ...manifest,
+        ...(generatedAtMs !== undefined ? { generatedAtMs } : {}),
+        ...(adapterPath ? { adapterRelativePath: relativeToRoot(rootPath, adapterPath) } : {}),
+        generatorInputs: adapterPath ? await timedFiles(rootPath, await generatorInputPaths(rootPath, adapterPath)) : [],
+        ...(newestSource ? { newestSource } : {}),
+        inputsSha256: await crateInputsSha256(dir),
+      };
+    })
+  );
+}
+
+async function readSetupGapsAdapter(setupGapsPath: string): Promise<string | undefined> {
+  try {
+    const parsed = JSON.parse(await readFile(setupGapsPath, "utf8")) as { adapter?: unknown };
+    return typeof parsed.adapter === "string" ? parsed.adapter : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The adapter plus the program `.so` and IDL it declares. */
+async function generatorInputPaths(rootPath: string, adapterPath: string): Promise<string[]> {
+  const paths = [adapterPath];
+  try {
+    const root = asRecord(parseToml(await readFile(adapterPath, "utf8"), adapterPath)) ?? {};
+    for (const key of ["program_so", "idl_path"]) {
+      const declared = readString(root[key]);
+      if (declared && shouldResolveDeclaredPath(declared, {})) {
+        paths.push(resolveDeclaredPath(rootPath, adapterPath, declared));
+      }
+    }
+  } catch {
+    // An adapter that no longer parses still counts by its own time.
+  }
+  return paths;
+}
+
+async function timedFiles(rootPath: string, filePaths: string[]): Promise<ReadinessTimedFile[]> {
+  const timed: ReadinessTimedFile[] = [];
+  for (const filePath of filePaths) {
+    const stats = await safeStat(filePath);
+    if (stats?.isFile()) timed.push({ relativePath: relativeToRoot(rootPath, filePath), mtimeMs: stats.mtimeMs });
+  }
+  return timed;
+}
+
+function newest(files: ReadinessTimedFile[]): ReadinessTimedFile | undefined {
+  return files.reduce<ReadinessTimedFile | undefined>(
+    (best, file) => (best === undefined || file.mtimeMs > best.mtimeMs ? file : best),
+    undefined
+  );
+}
+
+async function inspectRiskSurfaces(rootPath: string, riptidePath: string): Promise<ReadinessRiskSurfaceInspection[]> {
+  const surfaces: ReadinessRiskSurfaceInspection[] = [];
+  for (const found of await inspectNamedArtifacts(rootPath, riptidePath, "risk-surface.json", "risk-surface")) {
+    try {
+      const [bytes, stats] = await Promise.all([readFile(found.path), stat(found.path)]);
+      const summary = await readFile(path.join(path.dirname(found.path), "campaign-summary.json")).catch(() => null);
+      const parsed = summary ? summaryFields(summary.toString("utf8")) : {};
+      const crateDir = parsed.crate !== undefined ? path.resolve(path.dirname(found.path), parsed.crate) : undefined;
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const provenance =
+        parsed.provenance && crateDir
+          ? await checkSurfaceProvenance(rootPath, crateDir, sha256, parsed.surfaceSha256, parsed.provenance)
+          : undefined;
+      surfaces.push({
+        ...found,
+        mtimeMs: stats.mtimeMs,
+        sha256,
+        ...(summary ? { summarySha256: createHash("sha256").update(summary).digest("hex") } : {}),
+        ...(crateDir !== undefined ? { simCrateDir: relativeToRoot(rootPath, crateDir) } : {}),
+        ...(parsed.flowsPerIteration !== undefined ? { flowsPerIteration: parsed.flowsPerIteration } : {}),
+        ...(provenance ? { provenance } : {}),
+      });
+    } catch {
+      // Vanished between the walk and the read: not a surface.
+    }
+  }
+  return surfaces;
+}
+
+interface SummaryFields {
+  crate?: string;
+  flowsPerIteration?: number;
+  surfaceSha256?: string;
+  provenance?: { inputs_sha256: string; programs: RunFile[] | null; snapshots: RunFile[] | null; compiled: RunFile[] | null };
+}
+
+function summaryFields(text: string): SummaryFields {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = asRecord(JSON.parse(text)) ?? {};
+  } catch {
+    return {};
+  }
+  const fields: SummaryFields = {};
+  if (typeof parsed.guided_sim_crate === "string") fields.crate = parsed.guided_sim_crate;
+  const flows = parsed.guided_sim_flows_per_iteration;
+  if (typeof flows === "number" && Number.isInteger(flows) && flows > 0) fields.flowsPerIteration = flows;
+  const honesty = asRecord(parsed.execution_honesty);
+  if (typeof honesty?.surface_sha256 === "string") fields.surfaceSha256 = honesty.surface_sha256;
+  const provenance = asRecord(parsed.guided_sim_provenance);
+  // Only the current schema: an earlier one wrote `[]` for a runtime that recorded no programs.
+  if (provenance && provenance.schema_version === RUN_PROVENANCE_SCHEMA && typeof provenance.inputs_sha256 === "string") {
+    fields.provenance = {
+      inputs_sha256: provenance.inputs_sha256,
+      programs: runPrograms(provenance),
+      snapshots: runSnapshots(provenance),
+      compiled: runFiles(provenance.compiled),
+    };
+  }
+  return fields;
+}
+
+/** Whether the files a verified surface came from still agree with what its summary recorded. */
+async function checkSurfaceProvenance(
+  rootPath: string,
+  crateDir: string,
+  surfaceSha256: string,
+  recordedSurfaceSha256: string | undefined,
+  provenance: NonNullable<SummaryFields["provenance"]>
+): Promise<NonNullable<ReadinessRiskSurfaceInspection["provenance"]>> {
+  const changed = await changedRunFile(crateDir, [
+    ...(provenance.compiled ?? []),
+    ...(provenance.programs ?? []),
+    ...(provenance.snapshots ?? []),
+  ]);
+  return {
+    inputsSha256: provenance.inputs_sha256,
+    surfaceMatchesSummary: recordedSurfaceSha256 === surfaceSha256,
+    ...(changed ? { changedFile: relativeToRoot(rootPath, changed) } : {}),
+    loadsUnrecorded: provenance.programs === null || provenance.snapshots === null || provenance.compiled === null,
+  };
+}
+
+async function inspectAssessments(rootPath: string, riptidePath: string): Promise<ReadinessAssessmentInspection[]> {
+  const assessments: ReadinessAssessmentInspection[] = [];
+  for (const found of await inspectNamedArtifacts(rootPath, riptidePath, "assessment.json", "assessment")) {
+    let surfaceSha256: string | undefined;
+    let summarySha256: string | undefined;
+    try {
+      const parsed = JSON.parse(await readFile(found.path, "utf8")) as {
+        reproduction?: { hashes?: { surface_sha256?: unknown; summary_sha256?: unknown } };
+      };
+      const hashes = parsed.reproduction?.hashes;
+      if (typeof hashes?.surface_sha256 === "string") surfaceSha256 = hashes.surface_sha256;
+      if (typeof hashes?.summary_sha256 === "string") summarySha256 = hashes.summary_sha256;
+    } catch {
+      // Unreadable: kept, with no surface it can be matched to.
+    }
+    assessments.push({ ...found, ...(surfaceSha256 ? { surfaceSha256 } : {}), ...(summarySha256 ? { summarySha256 } : {}) });
+  }
+  return assessments;
+}
+
+/** Every file called `basename` under `.riptide/`, wherever the agent pointed `--out`. */
+async function inspectNamedArtifacts(
+  rootPath: string,
+  riptidePath: string,
+  basename: string,
+  kind: ArtifactKind
+): Promise<ReadinessArtifact[]> {
+  const files = await findFiles(riptidePath, {
+    maxDepth: PIPELINE_OUTPUT_MAX_DEPTH,
+    skipDirs: DEFAULT_SKIP_DIRS,
+    include: (_filePath, name) => name === basename,
+  });
+  return files.map((entry) => artifact(kind, entry.path, rootPath));
+}

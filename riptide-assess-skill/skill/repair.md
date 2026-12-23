@@ -15,7 +15,10 @@ Start from the failing command's `--json` error: `error.code` says what broke
 (`sim_build_failed`, `sim_lint_failed`, `sim_setup_gaps`, ...) and
 `error.next` names the repair. A build failure carries the compiler output in
 `data.diagnostics`; a failing iteration carries its seed in
-`data.failing_seed`.
+`data.failing_seed`. `sim_adapter_invalid` lists every adapter problem it
+found as `N problems in <adapter>:`, one per line: fix them all before
+rerunning. Program-specific checks (state mappings, oracles) run once those
+are clean, so a rerun can surface more.
 
 Do not stop at "lint PASS" if `riptide sim run` cannot execute the generated
 crate against the adapter. Lint passing is a gate, not the goal.
@@ -63,6 +66,15 @@ A blocked `riptide assess` that names a failed execution-honesty gate is a
 setup repair: fix the positive control, make the required lifecycle flows
 execute, or restore determinism, then rerun `sim run`, `sim surface` and
 `assess`.
+
+`assess_evidence_stale` means the sim crate, a program or a snapshot changed
+after the run behind the surface, or the adapter or IDL the crate was
+generated from did: run the `sim refresh` the error names when it names one,
+then rerun `sim run --out`, `sim surface` and `assess`, never assess the old
+surface. `assess_run_not_surfaced` means the
+folder holds a run without its surface: run `sim surface` on it first.
+`assess_sweep_needs_surface` means the workspace holds a sweep: assess the
+sweep's folder after `sim surface`, as the error names, not the workspace.
 
 ### Budget
 

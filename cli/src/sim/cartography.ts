@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
-import TOML from "toml";
+import { parseToml } from "../toml.js";
 
 import { canonicalJson, sha256Hex } from "../state-pack/json.js";
 import {
@@ -13,15 +13,23 @@ import {
 import type {
   CampaignSummaryJson,
   CampaignRetentionManifest,
-  CampaignParameterSummary
+  CampaignParameterSummary,
+  GuidedSimRefusal,
+  GuidedSimSkip,
+  GuidedSimSkipReason,
+  GuidedSimStepCheck,
+  GuidedSimStoppedRun
 } from "../campaign/aggregation.js";
-import type { JsonScalar, ParameterDistribution, RetentionLabel } from "../campaign/schema.js";
+import { AXIS_CONTROLS, type AxisControl, type JsonScalar, type ParameterDistribution, type RetentionLabel } from "../campaign/schema.js";
 import {
   buildExecutionHonestyReport,
   type ExecutionHonestyReport,
   type LifecycleConfig,
   type PositiveControlConfig
 } from "./honesty-gates.js";
+import { compareCodePoints } from "../compare.js";
+import { sweepFailures, type SimManifestFinding } from "./manifest.js";
+import type { RunFile, RunProgram, SummaryProvenance } from "./provenance.js";
 
 /**
  * Bridge: turn a guided-sim parameter sweep into the three cartography
@@ -53,12 +61,15 @@ export interface SweepConfig {
   name: string;
   values: number[];
   seedsPerValue: number;
+  /** Who sets the single axis of the flat form; see {@link AxisControl}. */
+  control?: AxisControl;
   axes?: SweepAxisConfig[];
 }
 
 export interface SweepAxisConfig {
   name: string;
   values: number[];
+  control?: AxisControl;
 }
 
 export interface CartographyConfig {
@@ -67,9 +78,29 @@ export interface CartographyConfig {
 }
 
 /** Read `[sim.sweep]` from a sim manifest. Returns null when absent. */
+/** A `[sim.sweep]` block that `sim lint` rejects: running it would ignore part of what it declares. */
+export class SweepConfigError extends Error {
+  readonly code = "sim_sweep_invalid";
+  readonly next: string;
+  constructor(manifestPath: string, failures: SimManifestFinding[]) {
+    super(
+      `[sim.sweep] in ${manifestPath} is invalid: ` +
+        failures.map((failure) => `${failure.path}: ${failure.message}`).join("; ")
+    );
+    this.name = "SweepConfigError";
+    this.next = `fix [sim.sweep] in ${manifestPath}; \`riptide sim lint ${path.dirname(manifestPath)}\` lists every problem`;
+  }
+}
+
+/**
+ * Read `[sim.sweep]` from a sim manifest. Null when absent; a block `sim lint`
+ * rejects throws {@link SweepConfigError} instead of being read in part.
+ */
 export async function readSweepConfig(manifestPath: string): Promise<SweepConfig | null> {
   const block = await readSimBlock(manifestPath, "sweep");
   if (!block) return null;
+  const failures = sweepFailures(block);
+  if (failures.length > 0) throw new SweepConfigError(manifestPath, failures);
   const seedsPerValue =
     typeof block.seeds_per_value === "number" && Number.isInteger(block.seeds_per_value)
       ? Math.max(1, block.seeds_per_value)
@@ -85,7 +116,12 @@ export async function readSweepConfig(manifestPath: string): Promise<SweepConfig
     ? block.values.filter((v): v is number => typeof v === "number" && Number.isFinite(v))
     : [];
   if (!name || values.length === 0) return null;
-  return { name, values, seedsPerValue };
+  const control = readAxisControl(block.control);
+  return { name, values, seedsPerValue, ...(control ? { control } : {}) };
+}
+
+function readAxisControl(value: unknown): AxisControl | undefined {
+  return (AXIS_CONTROLS as readonly unknown[]).includes(value) ? (value as AxisControl) : undefined;
 }
 
 /** Read `[sim.cartography]` from a sim manifest. Returns null when absent. */
@@ -105,7 +141,7 @@ export async function readCartographyConfig(
 export function sweepAxes(sweep: SweepConfig): SweepAxisConfig[] {
   return sweep.axes && sweep.axes.length > 0
     ? sweep.axes
-    : [{ name: sweep.name, values: sweep.values }];
+    : [{ name: sweep.name, values: sweep.values, ...(sweep.control ? { control: sweep.control } : {}) }];
 }
 
 /** Format a single-axis {@link SweepConfig} as the runner `--sweep name=v1,v2,...` flag value. */
@@ -133,17 +169,28 @@ function readSweepAxis(value: unknown): SweepAxisConfig | null {
     ? value.values.filter((v): v is number => typeof v === "number" && Number.isFinite(v))
     : [];
   if (!name || values.length === 0) return null;
-  return { name, values };
+  const control = readAxisControl(value.control);
+  return { name, values, ...(control ? { control } : {}) };
+}
+
+/**
+ * The file `[sim.metrics]` names for the run document, resolved from the crate
+ * folder as the runner resolves it; null when metrics are off or name none.
+ */
+export async function readMetricsFile(crateDir: string): Promise<string | null> {
+  const block = await readSimBlock(path.join(crateDir, "Riptide.toml"), "metrics");
+  if (!block || block.enabled !== true || typeof block.filename !== "string") return null;
+  return path.resolve(crateDir, block.filename);
 }
 
 async function readSimBlock(
   manifestPath: string,
-  key: "sweep" | "cartography"
+  key: "sweep" | "cartography" | "metrics"
 ): Promise<Record<string, unknown> | null> {
   if (!existsSync(manifestPath)) return null;
   let parsed: unknown;
   try {
-    parsed = TOML.parse(await readFile(manifestPath, "utf8"));
+    parsed = parseToml(await readFile(manifestPath, "utf8"), manifestPath);
   } catch {
     return null;
   }
@@ -160,6 +207,15 @@ interface GuidedSimTxOutcome {
   label?: string | null;
   ok?: boolean;
   expected_error?: boolean;
+  /** The program-under-test instructions the transaction sent, by IDL name. */
+  instructions?: string[];
+  /** Who the transaction was sent as: a persona id, or an author-given name. */
+  actor?: string;
+  error?: string | null;
+  /** The refusing error's name, when the runtime could name it. */
+  error_name?: string;
+  /** What refused it, and the account Anchor named. Absent in runs from before the runtime recorded it. */
+  refusal?: { kind: string; account?: string };
 }
 
 interface GuidedSimIteration {
@@ -167,9 +223,31 @@ interface GuidedSimIteration {
   seed: string;
   status: string;
   panic?: boolean;
+  /** The error the iteration stopped with, when it did not finish. */
+  error?: string | null;
   parameters?: Record<string, number>;
+  /** In a swept iteration, every axis the sim read with `sweep_value`; absent from older runtimes. */
+  sweep_axes_read?: string[];
+  /** In a swept iteration, the value each recipe site on each axis gave; absent from older runtimes. */
+  recipe_sweep_values?: Record<string, Record<string, number>>;
+  /** Each trigger key an actor decided on this iteration, and whether it ever had a value. */
+  trigger_observations?: Array<{ actor: string; persona: string; key: string; observed: boolean }>;
   metrics?: Record<string, number>;
   invariant_fires?: string[];
+  /** Each change in what the checks after every flow step found. */
+  invariant_steps?: Array<{
+    invariant: string;
+    step: number;
+    outcome: "held" | "breached" | "unavailable";
+    /** The service the check followed; absent when it followed the flow. */
+    service?: string;
+  }>;
+  /** The invariants judged after flow steps; one with no `invariant_steps` entry held throughout. */
+  step_checked_invariants?: string[];
+  /** Persona actions skipped before sending, by instruction: an account they read was gone. */
+  skipped?: Record<string, number>;
+  /** Why each was skipped. Absent in runs from before the runtime recorded it. */
+  skip_reasons?: Array<{ instruction: string; persona: string; missing: string; needed_for: string; unassigned?: boolean; count: number }>;
   tx_outcomes?: GuidedSimTxOutcome[];
 }
 
@@ -177,6 +255,17 @@ interface GuidedSimRunDocument {
   status: string;
   base_seed: string;
   retained_failing_seed: string | null;
+  /** Absent in run documents written before the runner recorded it. */
+  flows_per_iteration?: number;
+  /**
+   * What the runtime could record: when `instructions` / `actors` is true, a
+   * run that sent nothing exercised nothing, rather than leaving the claims
+   * unchecked. Absent in run documents written before the runner recorded it.
+   */
+  evidence?: { instructions?: boolean; actors?: boolean };
+  /** Every program the run loaded from a `.so`; absent in runs from before the runner recorded them. */
+  programs?: RunProgram[];
+  snapshots?: RunFile[];
   iterations: GuidedSimIteration[];
 }
 
@@ -196,10 +285,33 @@ interface GuidedSimRunDocument {
  */
 export function iterationStatus(iteration: GuidedSimIteration): RiskSurfaceRunInput["status"] {
   if ((iteration.invariant_fires ?? []).length > 0) return "fail";
-  if (iteration.panic === true || iteration.status === "panic" || iteration.status === "failed") {
-    return "error";
-  }
+  if (!iterationFinished(iteration)) return "error";
   return "pass";
+}
+
+/** Whether the iteration ran all its flows; one that stopped with an error or panic did not. */
+function iterationFinished(iteration: GuidedSimIteration): boolean {
+  return !(iteration.panic === true || iteration.status === "panic" || iteration.status === "failed");
+}
+
+/**
+ * The metrics of an iteration that ran all its flows. One that stopped early
+ * recorded only what it reached, so its values would read as an outcome.
+ */
+function finishedMetrics(iteration: GuidedSimIteration): Record<string, number> | null {
+  return iterationFinished(iteration) ? (iteration.metrics ?? {}) : null;
+}
+
+/** The runs that broke an invariant and then stopped with an error. */
+export function stoppedAfterBreach(runDoc: GuidedSimRunDocument): GuidedSimStoppedRun[] {
+  return runDoc.iterations
+    .filter((iteration) => iterationStatus(iteration) === "fail" && !iterationFinished(iteration))
+    .map((iteration) => ({
+      iteration: iteration.iteration,
+      parameters: iteration.parameters ?? {},
+      invariants: [...new Set(iteration.invariant_fires ?? [])].sort(compareCodePoints),
+      error: (iteration.error ?? (iteration.panic === true || iteration.status === "panic" ? "panic" : "failed")).split("\n")[0]!.slice(0, 200)
+    }));
 }
 
 /**
@@ -218,16 +330,19 @@ export function mapIterationsToRuns(
 ): RiskSurfaceRunInput[] {
   const names = Array.isArray(axisNames) ? axisNames : [axisNames];
   return doc.iterations.map((iteration, index) => {
-    const metrics = iteration.metrics ?? {};
+    const finished = finishedMetrics(iteration);
+    const metrics = finished ?? {};
     const sampledParameters: Record<string, JsonScalar> = {};
     for (const name of names) {
       const coordinate = iteration.parameters?.[name];
       if (coordinate !== undefined) sampledParameters[name] = coordinate;
     }
     const badDebt = numberOrNull(metrics["bad_debt"]);
+    const status = iterationStatus(iteration);
     return {
       runIndex: index,
-      status: iterationStatus(iteration),
+      status,
+      ...(status === "fail" && finished === null ? { stoppedAfterBreach: true } : {}),
       sampledParameters,
       badDebt,
       utilization: numberOrNull(metrics["utilization"]),
@@ -235,7 +350,7 @@ export function mapIterationsToRuns(
       availableLiquidity: numberOrNull(metrics["available_liquidity"]),
       // Generic-class surface metric; prefer an explicit risk_score, else fall
       // back to bad_debt so a non-lending sweep still shows a metric gradient.
-      riskScore: numberOrNull(metrics["risk_score"]) ?? badDebt ?? 0
+      riskScore: finished === null ? null : (numberOrNull(metrics["risk_score"]) ?? badDebt ?? 0)
     };
   });
 }
@@ -254,7 +369,8 @@ export function buildSweepAxisDistribution(
     distributions[axis.name] = {
       distribution: "discrete",
       values: axis.values as JsonScalar[],
-      weights: axis.values.map(() => 1)
+      weights: axis.values.map(() => 1),
+      ...(axis.control ? { control: axis.control } : {})
     };
   }
   return distributions;
@@ -268,6 +384,12 @@ export interface EmitCartographyInput {
   positiveControl?: PositiveControlConfig | null;
   /** Declared lifecycle flows; drives the lifecycle-executed gate. */
   lifecycle?: LifecycleConfig | null;
+  /** The sim crate the sweep ran, relative to the output directory, so readiness ties the surface to it. */
+  simCrate?: string;
+  /** The adapter personas that can act, from the crate's generated-from.json; drives the personas-acted gate. */
+  actingPersonas?: string[] | null;
+  /** What the run was verified to come from, so readiness can tell whether the crate still matches it. */
+  provenance?: SummaryProvenance;
 }
 
 export interface CartographyArtifacts {
@@ -300,11 +422,22 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     base_seed: runDoc.base_seed,
     class: cartography.class,
     risk_objective: cartography.riskObjective,
+    // A declared control changes the claim, so it joins the identity; an
+    // undeclared one leaves the legacy payload untouched.
     sweep:
       axes.length === 1
-        ? { name: axes[0]!.name, values: axes[0]!.values, seeds_per_value: sweep.seedsPerValue }
+        ? {
+            name: axes[0]!.name,
+            values: axes[0]!.values,
+            seeds_per_value: sweep.seedsPerValue,
+            ...(axes[0]!.control ? { control: axes[0]!.control } : {})
+          }
         : {
-            axes: axes.map((axis) => ({ name: axis.name, values: axis.values })),
+            axes: axes.map((axis) => ({
+              name: axis.name,
+              values: axis.values,
+              ...(axis.control ? { control: axis.control } : {})
+            })),
             seeds_per_value: sweep.seedsPerValue
           }
   };
@@ -343,7 +476,10 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     runDoc,
     positiveControl: input.positiveControl ?? null,
     lifecycle: input.lifecycle ?? null,
-    surfaceSha256: sha256Hex(riskSurfaceJson)
+    surfaceSha256: sha256Hex(riskSurfaceJson),
+    stepChecks: stepChecks(runDoc),
+    actingPersonas: input.actingPersonas ?? null,
+    sweptAxes: sweepAxes(input.sweep).map((axis) => axis.name)
   });
 
   const campaignSummary = synthesizeCampaignSummary({
@@ -355,7 +491,9 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     sweep,
     runs,
     runDoc,
-    executionHonesty
+    executionHonesty,
+    ...(input.simCrate !== undefined ? { simCrate: input.simCrate } : {}),
+    ...(input.provenance !== undefined ? { provenance: input.provenance } : {})
   });
 
   const retentionManifest: CampaignRetentionManifest = {
@@ -386,13 +524,15 @@ interface SynthesizeSummaryInput {
   runs: RiskSurfaceRunInput[];
   runDoc: GuidedSimRunDocument;
   executionHonesty: ExecutionHonestyReport;
+  simCrate?: string;
+  provenance?: SummaryProvenance;
 }
 
 /** Collect the recorded values of one metric key across all iterations. */
 function metricSeries(runDoc: GuidedSimRunDocument, key: string): number[] {
   const series: number[] = [];
   for (const iteration of runDoc.iterations) {
-    const value = iteration.metrics?.[key];
+    const value = finishedMetrics(iteration)?.[key];
     if (typeof value === "number" && Number.isFinite(value)) series.push(value);
   }
   return series;
@@ -421,7 +561,174 @@ export function exercisedFlows(runDoc: GuidedSimRunDocument): string[] {
       labels.add(label);
     }
   }
-  return [...labels].sort((a, b) => a.localeCompare(b));
+  return [...labels].sort((a, b) => compareCodePoints(a, b));
+}
+
+/**
+ * The program instructions the run exercised: those a successful transaction
+ * sent, named by the runtime from their discriminators. `undefined` when the
+ * run could not name instructions (no namer registered, or a run from before
+ * the runtime recorded them), so coverage claims go unchecked rather than
+ * judged against no evidence.
+ */
+export function exercisedInstructions(runDoc: GuidedSimRunDocument): string[] | undefined {
+  let named = runDoc.evidence?.instructions === true;
+  const exercised = new Set<string>();
+  for (const iteration of runDoc.iterations) {
+    for (const tx of iteration.tx_outcomes ?? []) {
+      if (!Array.isArray(tx.instructions) || tx.instructions.length === 0) continue;
+      named = true;
+      if (tx.ok !== true || tx.expected_error === true) continue;
+      for (const name of tx.instructions) exercised.add(name);
+    }
+  }
+  return named ? [...exercised].sort((a, b) => compareCodePoints(a, b)) : undefined;
+}
+
+/**
+ * The actors the run exercised: those a successful transaction was sent as.
+ * `undefined` when the run could not record actors (a run from before the
+ * runtime recorded them), so actor claims go unchecked.
+ */
+export function exercisedActors(runDoc: GuidedSimRunDocument): string[] | undefined {
+  let named = runDoc.evidence?.actors === true;
+  const exercised = new Set<string>();
+  for (const iteration of runDoc.iterations) {
+    for (const tx of iteration.tx_outcomes ?? []) {
+      if (typeof tx.actor !== "string" || tx.actor.length === 0) continue;
+      named = true;
+      if (tx.ok === true && tx.expected_error !== true) exercised.add(tx.actor);
+    }
+  }
+  return named ? [...exercised].sort((a, b) => compareCodePoints(a, b)) : undefined;
+}
+
+/**
+ * The transactions the program refused that the sim did not declare as
+ * expected (`expect_error`), grouped by instruction and error, most frequent
+ * first. A persona refused by the program may be the program working as
+ * designed or a defect; the Assessment shows them so a reader can tell.
+ */
+/**
+ * The persona actions the runtime skipped before sending, because an account
+ * they read was gone (an offer already taken, a position closed), counted by
+ * instruction, most frequent first.
+ */
+export function skippedActions(runDoc: GuidedSimRunDocument): GuidedSimSkip[] {
+  const counts = new Map<string, number>();
+  const reasons = new Map<string, Map<string, GuidedSimSkipReason>>();
+  for (const iteration of runDoc.iterations) {
+    for (const [instruction, count] of Object.entries(iteration.skipped ?? {})) {
+      counts.set(instruction, (counts.get(instruction) ?? 0) + count);
+    }
+    for (const entry of iteration.skip_reasons ?? []) {
+      const byKey = reasons.get(entry.instruction) ?? new Map<string, GuidedSimSkipReason>();
+      const key = JSON.stringify([entry.persona, entry.missing, entry.needed_for, entry.unassigned === true]);
+      const reason: GuidedSimSkipReason = byKey.get(key) ?? {
+        persona: entry.persona,
+        missing: entry.missing,
+        needed_for: entry.needed_for,
+        ...(entry.unassigned === true ? { unassigned: true as const } : {}),
+        count: 0
+      };
+      reason.count += entry.count;
+      byKey.set(key, reason);
+      reasons.set(entry.instruction, byKey);
+    }
+  }
+  return [...counts]
+    .map(([instruction, count]) => {
+      const why = [...(reasons.get(instruction)?.values() ?? [])].sort(
+        (a, b) =>
+          b.count - a.count ||
+          compareCodePoints(a.persona, b.persona) ||
+          compareCodePoints(a.missing, b.missing) ||
+          compareCodePoints(a.needed_for, b.needed_for)
+      );
+      return { instruction, count, ...(why.length ? { reasons: why } : {}) };
+    })
+    .sort((a, b) => b.count - a.count || compareCodePoints(a.instruction, b.instruction));
+}
+
+/**
+ * For each invariant judged after flow steps, across the completed runs: how
+ * often it broke, the step it first broke at, how often it recovered, and how
+ * often it could never be judged. A run that errored is no evidence either way.
+ */
+export function stepChecks(runDoc: GuidedSimRunDocument): GuidedSimStepCheck[] {
+  type Tally = { runs: number; breached: number[]; afterService: Map<string, number>; recovered: number; unjudged: number };
+  const tallies = new Map<string, Tally>();
+  for (const iteration of runDoc.iterations) {
+    if (iterationStatus(iteration) === "error") continue;
+    for (const invariant of iteration.step_checked_invariants ?? []) {
+      const fresh: Tally = { runs: 0, breached: [], afterService: new Map(), recovered: 0, unjudged: 0 };
+      const tally = tallies.get(invariant) ?? fresh;
+      tally.runs += 1;
+      const changes = (iteration.invariant_steps ?? []).filter((entry) => entry.invariant === invariant);
+      const firstBreach = changes.find((entry) => entry.outcome === "breached");
+      if (firstBreach) {
+        tally.breached.push(firstBreach.step);
+        if (firstBreach.service) {
+          tally.afterService.set(firstBreach.service, (tally.afterService.get(firstBreach.service) ?? 0) + 1);
+        }
+        if (changes[changes.length - 1]!.outcome === "held") tally.recovered += 1;
+      }
+      if (changes.length === 1 && changes[0]!.outcome === "unavailable" && changes[0]!.step === 0) tally.unjudged += 1;
+      tallies.set(invariant, tally);
+    }
+  }
+  return [...tallies]
+    .sort(([a], [b]) => compareCodePoints(a, b))
+    .map(([invariant, tally]) => {
+      const steps = [...tally.breached].sort((a, b) => a - b);
+      return {
+        invariant,
+        runs: tally.runs,
+        breached_runs: steps.length,
+        first_breach_step: steps.length
+          ? { min: steps[0]!, median: median(steps)!, max: steps[steps.length - 1]! }
+          : null,
+        ...(tally.afterService.size
+          ? {
+              first_breach_after_service: Object.fromEntries(
+                [...tally.afterService].sort(([a], [b]) => compareCodePoints(a, b))
+              )
+            }
+          : {}),
+        recovered_runs: tally.recovered,
+        unjudged_runs: tally.unjudged
+      };
+    });
+}
+
+export function refusedTransactions(runDoc: GuidedSimRunDocument): GuidedSimRefusal[] {
+  const groups = new Map<string, { refusal: GuidedSimRefusal; actors: Set<string> }>();
+  for (const iteration of runDoc.iterations) {
+    for (const tx of iteration.tx_outcomes ?? []) {
+      if (tx.ok === true || tx.expected_error === true) continue;
+      const instruction = tx.instructions?.length ? tx.instructions.join(" + ") : (tx.label ?? "(unlabelled)");
+      const error = tx.error_name ?? tx.error ?? "unknown error";
+      const kind = tx.refusal?.kind;
+      const account = tx.refusal?.account;
+      const key = JSON.stringify([instruction, error, kind ?? null, account ?? null]);
+      const group = groups.get(key) ?? {
+        refusal: { instruction, error, ...(kind ? { kind } : {}), ...(account ? { account } : {}), count: 0, actors: [] },
+        actors: new Set<string>()
+      };
+      group.refusal.count += 1;
+      if (tx.actor) group.actors.add(tx.actor);
+      groups.set(key, group);
+    }
+  }
+  return [...groups.values()]
+    .map(({ refusal, actors }) => ({ ...refusal, actors: [...actors].sort((a, b) => compareCodePoints(a, b)) }))
+    .sort(
+      (a, b) =>
+        b.count - a.count ||
+        compareCodePoints(a.instruction, b.instruction) ||
+        compareCodePoints(a.error, b.error) ||
+        compareCodePoints(a.account ?? "", b.account ?? "")
+    );
 }
 
 /**
@@ -437,7 +744,7 @@ export function firedInvariants(runDoc: GuidedSimRunDocument): string[] {
       if (typeof name === "string" && name.trim().length > 0) fires.add(name.trim());
     }
   }
-  return [...fires].sort((a, b) => a.localeCompare(b));
+  return [...fires].sort((a, b) => compareCodePoints(a, b));
 }
 
 function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSummaryJson {
@@ -552,6 +859,17 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     warnings: [],
     claim_boundary: CARTOGRAPHY_CLAIM_BOUNDARY,
     guided_sim_flows: exercisedFlows(input.runDoc),
+    ...(input.simCrate !== undefined ? { guided_sim_crate: input.simCrate } : {}),
+    ...(input.provenance !== undefined ? { guided_sim_provenance: input.provenance } : {}),
+    ...withDefined("guided_sim_instructions", exercisedInstructions(input.runDoc)),
+    ...withDefined("guided_sim_actors", exercisedActors(input.runDoc)),
+    ...refusalsField(refusedTransactions(input.runDoc)),
+    ...withNonEmpty("guided_sim_skips", skippedActions(input.runDoc)),
+    ...withNonEmpty("guided_sim_step_checks", stepChecks(input.runDoc)),
+    ...withNonEmpty("guided_sim_stopped_after_breach", stoppedAfterBreach(input.runDoc)),
+    ...(input.runDoc.flows_per_iteration !== undefined
+      ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
+      : {}),
     execution_honesty: input.executionHonesty
   };
 }
@@ -612,3 +930,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export type { GuidedSimRunDocument };
+
+/** `{ [key]: value }`, or nothing when `value` is undefined: canonical JSON holds no undefined. */
+function withDefined<T>(key: string, value: T | undefined): Record<string, T> {
+  return value === undefined ? {} : { [key]: value };
+}
+
+function withNonEmpty<K extends string, T>(key: K, list: T[]): Partial<Record<K, T[]>> {
+  return list.length > 0 ? ({ [key]: list } as Partial<Record<K, T[]>>) : {};
+}
+
+function refusalsField(refusals: GuidedSimRefusal[]): { guided_sim_refusals?: GuidedSimRefusal[] } {
+  return refusals.length > 0 ? { guided_sim_refusals: refusals } : {};
+}

@@ -1,9 +1,8 @@
 # AMM-fork generic adapter.
 #
-# the third protocol-class bundle under the 6-layer stack
-# growth rhythm after (Solend lending) and (perps).
-# Drives `programs/amm/` (the AMM-lite target from ) through the
-# engine's generic primitive path.
+# Drives `programs/amm/` (a minimal constant-product AMM) through the
+# generic IDL runtime: the generated guided sim dispatches its
+# instructions from this adapter's mappings.
 #
 # **Scope calls:**
 #
@@ -16,7 +15,7 @@
 # multi-arg builder. `initialize_pool` is IDL-only — the
 # processor's lazy-init path seeds a 1_000_000 / 1_000_000 pool at
 # 30 bps on first touch, which matches `add_liquidity` and `swap` at
-# simulation start so explicit init is not needed in the scenario loop.
+# simulation start so no flow needs to initialize it.
 # Mapping `initialize_pool` as a runtime action would have every agent
 # racing to re-init the pool and most calls failing with
 # `PoolAlreadyInitialized`. + precedent.
@@ -28,12 +27,9 @@
 # - `pool` is a shared account, `lp_position` is per-agent — same account
 # kinds perpetuals used (`market` shared, `position` agent).
 #
-# Layer 2 personas — the persona library (`lp-provider.toml`,
-# `arbitrageur.toml`, `sandwich-attacker.toml`, `swapper.toml`,
-# `rug-puller.toml`) — live at `fixtures/personas/*.toml`. The
-# sidecar scratch script at `scripts/amm-scratch.sh` truncates
-# this file at the `# === SIDECAR-CUT ===` marker and appends the real
-# persona library, matching the sidecar-runner pattern.
+# A fuller AMM persona library (`lp-provider.toml`, `arbitrageur.toml`,
+# `sandwich-attacker.toml`, `swapper.toml`, `rug-puller.toml`) lives at
+# `fixtures/personas/*.toml`.
 
 protocol = "generic"
 program_so = "../../programs/amm/target/deploy/amm.so"
@@ -110,23 +106,23 @@ class = "amm.v1"
 
 [semantics.roles.pool]
 source = "account.pool"
-fields.reserve_a = "u128"
-fields.reserve_b = "u128"
-fields.total_lp_supply = "u128"
-fields.last_swap_price = "u128"
-fields.k_last = "u128"
+fields.reserve_a = "u64"
+fields.reserve_b = "u64"
+fields.total_lp_supply = "u64"
+fields.last_swap_price = "u64"
+fields.k_last = "u64"
 
 [semantics.roles.reserve_a]
 source = "account.pool"
-fields.reserve_a = "u128"
+fields.reserve_a = "u64"
 
 [semantics.roles.reserve_b]
 source = "account.pool"
-fields.reserve_b = "u128"
+fields.reserve_b = "u64"
 
 [semantics.roles.lp_supply]
 source = "account.pool"
-fields.total_lp_supply = "u128"
+fields.total_lp_supply = "u64"
 
 [semantics.roles.fee_config]
 source = "account.pool"
@@ -166,22 +162,12 @@ expr = "pool.k_last == 0 || pool.k_last == constant_product"
 severity = "warn"
 description = "Stored k should match the current reserve product once the pool has been initialized"
 
-# invariants. We ship three upper-bound sanity checks
-# that pass at tick 0 (zero-byte harness bootstrap — reserves / lp
-# supply / fee_bps all read as 0 before the processor's lazy-init
-# path fires on the first instruction) AND in normal operation, but
-# fire under pathological runaway (fee overflow, LP share explosion,
-# supply drift to an unrealistic ceiling).
-#
-# **Why not floor invariants like `reserve_a >= 1`.** Same constraint
-# perpetuals documented in its block: floor invariants
-# fire at tick 0 on the zero-byte generic-harness account, before
-# any instruction writes state. With 's exit-code wiring, a
-# tick-0 false-positive turns any scratch-run gate red. The honest
-# fix at source is either (a) harness-level eager init (scheduled
-# action at tick 0, which the current engine loop does not expose —
-# scheduled actions fire from tick 1 onward) or (b) a tick-0-skip
-# option on the invariant framework. Both are territory.
+# invariants. We ship three upper-bound sanity checks that hold both
+# before the processor's lazy-init path first writes the pool (reserves,
+# LP supply and fee_bps all read as 0) and in normal operation, but fire
+# under pathological runaway (fee overflow, LP share explosion, supply
+# drift to an unrealistic ceiling). A floor such as `reserve_a >= 1`
+# would fire on the untouched zero-byte pool before any instruction runs.
 # The `reserve_depletion` taxonomy category is still machine-
 # catchable via discovery proposals
 # — the observation is in the adapter, it just is not an invariant.
@@ -208,15 +194,8 @@ field = "pool.total_lp_supply"
 op = "<="
 value = 100000000000000
 
-# === SIDECAR-CUT ===
-# `scripts/amm-scratch.sh` truncates this file at the
-# `# === SIDECAR-CUT ===` line above and appends
-# `fixtures/personas/{lp-provider,arbitrageur,sandwich-attacker,swapper,rug-puller}.toml`
-# for the real AMM persona library before handing the result to the
-# engine. The block below is the smoke-test persona set used by
-# `riptide adapt --adapter …` with names that match `cli/src/adapt/smoke.ts`'s
-# generic run-config (`grinder` / `botter` / `casual`), so the shipping
-# adapter clears the smoke gate without CLI changes.
+# Smoke personas (`grinder` / `botter` / `casual`): a small baseline set
+# that drives the pool without the fuller library above.
 #
 # Smoke personas only exercise add_liquidity + swap (not remove_liquidity —
 # a first-touch simulation has no LP shares to burn). direction=0 (a→b)

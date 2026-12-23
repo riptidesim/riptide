@@ -42,8 +42,7 @@ test("buildSimulateOptions: malformed adapter TOML hints at brackets and quotes"
         adapter: adapterPath,
       }),
     (err: Error) => {
-      assert.match(err.message, /TOML parse failed/);
-      assert.match(err.message, /busted\.toml/);
+      assert.match(err.message, /busted\.toml:\d+:\d+: TOML syntax error/);
       assert.match(err.message, /unclosed bracket/);
       assert.match(err.message, /missing quote/);
       return true;

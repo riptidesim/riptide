@@ -1,0 +1,233 @@
+# The token-swap example (solana-developers/program-examples) as a format-2
+# recipe adapter: the recipe builds the AMM and its pool, Ana and Ben provide
+# liquidity, Eve trades. The program binary is not in the repo; build it from
+# program-examples/tokens/token-swap/anchor to run the sim.
+format = 2
+protocol = "generic"
+program_so = "swap_example.so"
+idl_path = "../../idls/swap_example.json"
+
+[accounts.amm]
+kind = "shared"
+space = 74
+
+[accounts.pool]
+kind = "shared"
+space = 104
+
+[accounts.pool_authority]
+kind = "shared"
+space = 8
+
+[accounts.mint_liquidity]
+decoder = "spl_mint"
+kind = "shared"
+space = 82
+
+[accounts.mint_a]
+decoder = "spl_mint"
+kind = "shared"
+space = 82
+
+[accounts.mint_b]
+decoder = "spl_mint"
+kind = "shared"
+space = 82
+
+[accounts.pool_account_a]
+decoder = "spl_token_account"
+kind = "shared"
+space = 165
+
+[accounts.pool_account_b]
+decoder = "spl_token_account"
+kind = "shared"
+space = 165
+
+[accounts.depositor_account_liquidity]
+decoder = "spl_token_account"
+kind = "agent"
+space = 165
+
+[accounts.depositor_account_a]
+decoder = "spl_token_account"
+kind = "agent"
+space = 165
+
+[accounts.depositor_account_b]
+decoder = "spl_token_account"
+kind = "agent"
+space = 165
+
+[accounts.trader_account_a]
+decoder = "spl_token_account"
+kind = "agent"
+space = 165
+
+[accounts.trader_account_b]
+decoder = "spl_token_account"
+kind = "agent"
+space = 165
+
+[instructions.deposit_liquidity]
+action = "deposit_liquidity"
+amount = "amount_a"
+args = { amount_b = "@persona.amount_b" }
+
+[instructions.withdraw_liquidity]
+action = "withdraw_liquidity"
+amount = "amount"
+
+[instructions.swap_exact_tokens_for_tokens]
+action = "swap"
+amount = "input_amount"
+args = { swap_a = "@persona.swap_a", min_output_amount = 0 }
+
+[actions.deposit_liquidity]
+label = "Deposit liquidity"
+takes = ["amount_a", "amount_b"]
+
+[actions.withdraw_liquidity]
+label = "Withdraw liquidity"
+takes = ["amount"]
+
+[actions.swap]
+label = "Swap exact input"
+takes = ["input_amount", "swap_a", "min_output_amount"]
+
+[observations]
+"amm.fee" = "uint"
+
+[state]
+"amm.fee" = "amm.fee"
+
+[semantics]
+class = "amm.v1"
+
+[semantics.roles.pool]
+source = "account.pool"
+fields.amm = "pubkey"
+
+[semantics.roles.reserve_a]
+source = "account.pool_account_a"
+fields.amount = "u64"
+
+[semantics.roles.reserve_b]
+source = "account.pool_account_b"
+fields.amount = "u64"
+
+[semantics.roles.lp_supply]
+source = "account.mint_liquidity"
+fields.supply = "u64"
+
+[semantics.roles.fee_config]
+source = "account.amm"
+fields.fee = "u64"
+
+[semantics.derived]
+spot_price = "reserve_b.amount / max(reserve_a.amount, 1)"
+liquidity_value = "reserve_a.amount + reserve_b.amount"
+lp_share_value = "liquidity_value / max(lp_supply.supply, 1)"
+reserve_ratio = "reserve_a.amount / max(reserve_b.amount, 1)"
+constant_product = "reserve_a.amount * reserve_b.amount"
+price_impact_bps = "fee_config.fee"
+
+[personas.lp]
+label = "LP provider"
+action_rate_multiplier = 1.0
+action_weights = { deposit_liquidity = 1.0, withdraw_liquidity = 0.5 }
+persona_args = { amount_b = 1000000 }
+triggers = []
+
+[personas.swapper]
+label = "Swapper"
+action_rate_multiplier = 1.0
+action_weights = { swap = 1.0 }
+persona_args = { swap_a = true }
+triggers = []
+
+[lineage]
+idl_source = "fixtures/idls/swap_example.json"
+generator = "agent"
+inferred_assumptions = ["the two mints trade at the deposit ratio the recipe seeds"]
+unsupported_fields = []
+
+[[genesis.actors]]
+id = "ana"
+persona = "lp"
+[[genesis.actors]]
+id = "ben"
+persona = "lp"
+[[genesis.actors]]
+id = "eve"
+persona = "swapper"
+
+[[genesis.fixtures]]
+id = "usdc"
+kind = "mint"
+decimals = 6
+[[genesis.fixtures]]
+id = "sol"
+kind = "mint"
+decimals = 9
+[[genesis.fixtures]]
+id = "usdc_ata"
+kind = "token_account"
+mint = "@usdc"
+ata = true
+for_each = ["ana", "ben", "eve"]
+owner = "$actor"
+amount = 20_000_000_000
+[[genesis.fixtures]]
+id = "sol_ata"
+kind = "token_account"
+mint = "@sol"
+ata = true
+for_each = ["ana", "ben", "eve"]
+owner = "$actor"
+amount = 40_000_000_000_000
+
+[[genesis.steps]]
+id = "amm"
+instruction = "create_amm"
+signers = { payer = "admin" }
+accounts = { admin = "admin" }
+args = { id = { gen = "pubkey", name = "amm_id" }, fee = 30 }
+expect = [{ account = "@amm.amm", exists = true, owner = "program" }]
+
+[[genesis.steps]]
+id = "pool"
+instruction = "create_pool"
+signers = { payer = "admin" }
+accounts = { amm = "@amm.amm", mint_a = "@usdc", mint_b = "@sol" }
+expect = [
+  { account = "@pool.pool", exists = true, owner = "program" },
+  { account = "@pool.pool_account_a", owner = "token", mint = "@usdc", amount = 0 },
+  { account = "@pool.pool_account_b", owner = "token", mint = "@sol", amount = 0 },
+]
+
+[[genesis.steps]]
+id = "seed"
+instruction = "deposit_liquidity"
+for_each = ["ana", "ben"]
+signers = { depositor = "$actor", payer = "$actor" }
+accounts = { pool = "@pool.pool", mint_a = "@usdc", mint_b = "@sol" }
+args = { amount_a = 1_000_000_000, amount_b = 2_000_000_000_000 }
+args_for = { ben = { amount_a = 10_000_000_000, amount_b = 20_000_000_000_000 } }
+expect = [{ account = "@seed[$actor].depositor_account_liquidity", owner = "token", amount_gt = 0 }]
+
+[[genesis.exports]]
+role = "amm"
+from = "@amm.amm"
+[[genesis.exports]]
+role = "pool"
+from = "@pool.pool"
+[[genesis.exports]]
+role = "pool_account_a"
+from = "@pool.pool_account_a"
+[[genesis.exports]]
+role = "pool_account_b"
+from = "@pool.pool_account_b"
+[[genesis.exports]]
+role = "mint_liquidity"
+from = "@pool.mint_liquidity"

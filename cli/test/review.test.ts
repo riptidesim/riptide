@@ -162,7 +162,9 @@ test("review accepts guided sim artifacts with flow labels and rerun evidence", 
     { cwd: root }
   );
   const payload = (JSON.parse(jsonStdout) as { data: Record<string, unknown> }).data;
-  assert.equal(payload.schema_version, "guided-sim-review.v1");
+  assert.equal(payload.schema_version, "guided-sim-review.v2");
+  assert.equal(payload.artifact, undefined, "the run document stays in its file, at artifact_path");
+  assert.equal(typeof payload.totals, "object");
   assert.equal(payload.retained_failing_seed, retainedSeed);
   assert.equal((payload.flow_counts as Record<string, unknown>).mutate_external_dependency, 1);
   assert.equal((payload.trace_summary as Record<string, unknown>).available, false);

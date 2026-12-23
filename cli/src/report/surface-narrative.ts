@@ -1,8 +1,9 @@
-import type {
-  RiskSurfaceAxis,
-  RiskSurfaceAxisBound,
-  RiskSurfaceCell,
-  RiskSurfaceDocument
+import {
+  partitionBoundsByControl,
+  type RiskSurfaceAxis,
+  type RiskSurfaceAxisBound,
+  type RiskSurfaceCell,
+  type RiskSurfaceDocument
 } from "../campaign/surface.js";
 
 /**
@@ -170,11 +171,37 @@ function renderSafeRegion(doc: RiskSurfaceDocument, lines: string[]): void {
   lines.push(`### Safe region (failure rate ≤ ${formatPercent(region.threshold)})`, "");
   lines.push(region.message, "");
   if (region.status !== "none" && region.bounds.length > 0) {
-    lines.push("Recommended bounds within this declared, fixed-seed parameter region:", "");
-    for (const bound of region.bounds) {
-      lines.push(`- **${bound.axis}:** ${formatBound(bound)}`);
+    // Only protocol settings can be recommended. The market sets its axes and
+    // an adversary its own, so the held values there are conditions the
+    // evidence covers (for an adversary, how far the attack was pushed).
+    const { settable, market, adversary: attacked } = partitionBoundsByControl(doc, region.bounds);
+    if (settable.length > 0) {
+      lines.push("Recommended bounds within this declared, fixed-seed parameter region:", "");
+      for (const bound of settable) {
+        lines.push(`- **${bound.axis}:** ${formatBound(bound)}`);
+      }
+      lines.push("");
     }
-    lines.push("");
+    if (market.length > 0) {
+      lines.push(
+        "Held only under these market conditions; the market sets them, so they bound where this evidence applies, not a setting to keep:",
+        ""
+      );
+      for (const bound of market) {
+        lines.push(`- **${bound.axis}:** ${formatBound(bound).replace(/^allow /, "")}`);
+      }
+      lines.push("");
+    }
+    if (attacked.length > 0) {
+      lines.push(
+        "Held only here on adversary-controlled axes; the adversary chooses these values, so they are not bounds the protocol can keep:",
+        ""
+      );
+      for (const bound of attacked) {
+        lines.push(`- **${bound.axis}:** ${formatBound(bound).replace(/^allow /, "")}`);
+      }
+      lines.push("");
+    }
   }
   if (region.worst_case_failure_rate !== null) {
     lines.push(

@@ -70,7 +70,15 @@ export interface PersonaSelection {
   definitions: Record<string, PersonaFamily>;
 }
 
-export type ParameterDistribution =
+/**
+ * Who sets a swept parameter: the protocol's operators (a fee, a cap), the
+ * market (a price move), or an adversary (a donation, a sandwich size). Only
+ * a protocol axis has a region operators can keep the protocol inside.
+ */
+export const AXIS_CONTROLS = ["protocol", "market", "adversary"] as const;
+export type AxisControl = (typeof AXIS_CONTROLS)[number];
+
+export type ParameterDistribution = { control?: AxisControl } & (
   | {
       distribution: "uniform";
       min: number;
@@ -95,7 +103,8 @@ export type ParameterDistribution =
       distribution: "fixed";
       value: JsonScalar;
       unit?: string;
-    };
+    }
+);
 
 export interface CampaignSpec {
   schemaVersion: typeof CAMPAIGN_SCHEMA_VERSION;

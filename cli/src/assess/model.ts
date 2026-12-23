@@ -1,12 +1,16 @@
 import type { Dirent } from "node:fs";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
 import type {
   CampaignRetentionManifest,
   CampaignRetentionRiskSignals,
-  CampaignSummaryJson
+  CampaignSummaryJson,
+  GuidedSimRefusal,
+  GuidedSimSkip,
+  GuidedSimStepCheck,
+  GuidedSimStoppedRun
 } from "../campaign/aggregation.js";
 import type {
   RiskSurfaceAxis,
@@ -17,8 +21,17 @@ import type {
 } from "../campaign/surface.js";
 import type { JsonScalar } from "../campaign/schema.js";
 import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
-import { RISK_SURFACE_HASH_PREFIX } from "../campaign/surface.js";
+import { effectiveControl, RISK_SURFACE_HASH_PREFIX } from "../campaign/surface.js";
+import { exercisedActors, exercisedInstructions, refusedTransactions, skippedActions } from "../sim/cartography.js";
+import {
+  analyzeProtocolSettings,
+  type ProtocolSettingsAnalysis,
+  type ProtocolSettingStatus
+} from "./protocol-settings.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
+import { compareCodePoints } from "../compare.js";
+import { changedGenerationInputs } from "../sim/generated-from.js";
+import { changedRunFile, crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
 
 /**
  * assessment.v1 — the deterministic protocol-assessment model + ingestion.
@@ -116,7 +129,8 @@ export const ASSESSMENT_VERDICTS = [
   "needs_guided_sim",
   "needs_campaign_tuning",
   "blocked",
-  "unsupported"
+  "unsupported",
+  "needs_fix"
 ] as const;
 
 export type AssessmentVerdict = (typeof ASSESSMENT_VERDICTS)[number];
@@ -285,6 +299,22 @@ export interface AssessmentScope {
   in_scope: string[];
   out_of_scope: string[];
   claim_boundary: string;
+  /**
+   * The program instructions a successful transaction of the run sent, named
+   * from their discriminators: the evidence `riptide validate` checks the
+   * Assessment Context's coverage against. Absent when the run predates it.
+   */
+  instructions_exercised?: string[];
+  /** The actors a successful transaction of the run was sent as; absent when the run predates it. */
+  actors_exercised?: string[];
+  /** Transactions the program refused that the sim did not declare as expected; absent when none. */
+  refusals?: GuidedSimRefusal[];
+  /** Persona actions skipped before sending because an account they read was gone; absent when none. */
+  skips?: GuidedSimSkip[];
+  /** What the checks after every flow step found, per invariant declared `every_step`; absent when none. */
+  step_checks?: GuidedSimStepCheck[];
+  /** Runs that broke an invariant and then stopped with an error; absent when none. */
+  stopped_after_breach?: GuidedSimStoppedRun[];
 }
 
 /** One coverage-matrix row. */
@@ -541,6 +571,8 @@ export interface AssessmentReproduction {
   commands: string[];
   artifacts: AssessmentArtifactRef[];
   hashes: AssessmentReproductionHashes;
+  /** Flow calls per guided-sim iteration; every Breach replay runs this many. */
+  flows_per_iteration?: number;
 }
 
 export interface AssessmentArtifactRef {
@@ -557,6 +589,12 @@ export interface AssessmentReproductionHashes {
   surface_digest: string | null;
   /** `sha256sum risk-surface.json` of the on-disk bytes; `null` when there is no surface. */
   surface_sha256: string | null;
+  /**
+   * `sha256sum campaign-summary.json`: two sweeps with the same surface can
+   * differ in what they sent and what the program refused. Absent when the
+   * summary was not read from disk.
+   */
+  summary_sha256?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -578,6 +616,8 @@ export interface GuidedSimRunDocument {
   retained_failing_seed: string | null;
   totals: GuidedSimRunTotals;
   iterations: GuidedSimRunIteration[];
+  /** The axes the run swept; empty outside a sweep, absent from older runtimes. */
+  sweep_axes?: string[];
 }
 
 /** Aggregate totals across all guided-sim iterations. */
@@ -608,6 +648,17 @@ export interface GuidedSimRunIteration {
   service_ticks: number;
   error: string | null;
   panic: boolean;
+  /** The swept coordinates of this iteration; absent or empty outside a sweep. */
+  parameters?: Record<string, number>;
+}
+
+/**
+ * Whether a run document is a sweep: the axes the runner swept, or for a
+ * runtime that did not record them, any iteration carrying a coordinate.
+ */
+function isSweepRun(doc: GuidedSimRunDocument): boolean {
+  if (Array.isArray(doc.sweep_axes)) return doc.sweep_axes.length > 0;
+  return (doc.iterations ?? []).some((iteration) => Object.keys(iteration.parameters ?? {}).length > 0);
 }
 
 /** One optional guided-sim trace step, when the artifact carries per-flow counters. */
@@ -647,6 +698,11 @@ export interface AssessmentGuidedSimEvidence {
   /** Workspace-relative path to `guided-sim-run.json`. */
   path: string;
   sha256: string | null;
+  /** The same transaction evidence a sweep's summary carries; absent when the run cannot say. */
+  instructions_exercised?: string[];
+  actors_exercised?: string[];
+  refusals?: GuidedSimRefusal[];
+  skips?: GuidedSimSkip[];
 }
 
 /** A run-collection evidence reference (ingest-only). */
@@ -776,6 +832,12 @@ export interface BuildAssessmentInput {
   surface: RiskSurfaceDocument;
   /** Raw on-disk bytes of `risk-surface.json`, hashed for the reproduction block. */
   surfaceRawBytes: string;
+  /**
+   * Raw on-disk bytes of `campaign-summary.json`, hashed for the reproduction
+   * block: the evidence the surface does not carry (instructions sent,
+   * refusals, skips). Absent when the caller built the summary in memory.
+   */
+  summaryRawBytes?: string;
   retentionManifest: CampaignRetentionManifest;
   inputs?: AssessmentInputs;
 }
@@ -791,6 +853,9 @@ export interface IngestAssessmentOptions {
 /** Thrown when a required campaign artifact is missing or malformed (R4.4). */
 export type AssessmentIngestErrorCode =
   | "assess_no_evidence"
+  | "assess_run_not_surfaced"
+  | "assess_sweep_needs_surface"
+  | "assess_evidence_stale"
   | "assess_artifact_unreadable"
   | "assess_artifact_malformed"
   | "assess_artifact_schema_mismatch"
@@ -828,12 +893,14 @@ const RETENTION_MANIFEST_FILE = "retention-manifest.json";
  */
 export async function ingestAssessment(options: IngestAssessmentOptions): Promise<CartographyAssessmentModel> {
   const root = path.resolve(options.campaignRoot);
-  const summary = await readArtifact<CampaignSummaryJson>(
+  // Read once: the model, its recorded honesty report and its summary hash
+  // all come from these bytes, even if the file is rewritten meanwhile.
+  const summaryRawBytes = await readRaw(
     path.join(root, CAMPAIGN_SUMMARY_FILE),
     CAMPAIGN_SUMMARY_FILE,
-    "campaign-summary.v1",
     "Run `riptide sim run` then `riptide sim surface` to write the root first, then `riptide assess <guided-sim-root>`."
   );
+  const summary = parseJson<CampaignSummaryJson>(summaryRawBytes, CAMPAIGN_SUMMARY_FILE);
   if (summary.schema_version !== "campaign-summary.v1") {
     throw new AssessmentIngestError(
       `${CAMPAIGN_SUMMARY_FILE} is schema ${JSON.stringify(summary.schema_version)}, not "campaign-summary.v1".`,
@@ -841,6 +908,7 @@ export async function ingestAssessment(options: IngestAssessmentOptions): Promis
       "assess_artifact_schema_mismatch"
     );
   }
+  await refuseStaleGuidedSim(root, summary, options.campaignRootLabel ?? options.campaignRoot);
   const surfaceRawBytes = await readRaw(
     path.join(root, RISK_SURFACE_FILE),
     RISK_SURFACE_FILE,
@@ -859,9 +927,75 @@ export async function ingestAssessment(options: IngestAssessmentOptions): Promis
     summary,
     surface,
     surfaceRawBytes,
+    summaryRawBytes,
     retentionManifest,
     inputs: options.inputs
   });
+}
+
+/**
+ * Refuse a guided-sim surface whose run came from a crate that has changed
+ * since: its Assessment would describe a sim that no longer exists. A summary
+ * from before runs recorded their provenance is left to readiness, which
+ * already counts it stale.
+ */
+async function refuseStaleGuidedSim(root: string, summary: CampaignSummaryJson, label: string): Promise<void> {
+  const provenance = summary.guided_sim_provenance;
+  if (provenance && provenance.schema_version !== RUN_PROVENANCE_SCHEMA) {
+    // Only a summary from before provenance existed goes unchecked; one this CLI cannot read is not that.
+    throw new AssessmentIngestError(
+      `${label}'s ${CAMPAIGN_SUMMARY_FILE} records run provenance as ${JSON.stringify(provenance.schema_version)}, not ${JSON.stringify(RUN_PROVENANCE_SCHEMA)}, so whether its sim crate still matches the run cannot be checked.`,
+      `rebuild the surface with this CLI: \`riptide sim surface <run> --out ${label} --json\`, then rerun \`riptide assess ${label} --json\``,
+      "assess_artifact_schema_mismatch"
+    );
+  }
+  if (summary.guided_sim_crate === undefined || !provenance) return;
+  // A surface built into its run's folder sits beside that run: a later run
+  // there replaces it, and the surface then describes a run that is gone.
+  const runBeside = path.join(root, GUIDED_SIM_FILE);
+  if (existsSync(runBeside) && provenance.run_sha256 && sha256Hex(await readFile(runBeside)) !== provenance.run_sha256) {
+    throw new AssessmentIngestError(
+      `${label} holds a surface built from an earlier run than the ${GUIDED_SIM_FILE} beside it, so an Assessment would describe a run that has been replaced.`,
+      `rebuild the surface from the run now there with \`riptide sim surface ${label} --out ${label} --json\`, then rerun \`riptide assess ${label} --json\``,
+      "assess_evidence_stale"
+    );
+  }
+  const crateDir = path.resolve(root, summary.guided_sim_crate);
+  const crate = path.normalize(path.join(label, summary.guided_sim_crate));
+  let what: string | undefined;
+  if (!existsSync(crateDir)) {
+    what = `the sim crate ${crate} is gone`;
+  } else {
+    const changed = await changedRunFile(crateDir, [
+      ...(provenance.compiled ?? []),
+      ...(provenance.programs ?? []),
+      ...(provenance.snapshots ?? [])
+    ]);
+    if (changed) {
+      const inCrate = path.relative(crateDir, changed);
+      const shown = inCrate.startsWith("..") ? changed : path.join(crate, inCrate);
+      what = `${shown.split(path.sep).join("/")} changed after the run used it`;
+    }
+    else if ((await crateInputsSha256(crateDir)) !== provenance.inputs_sha256) {
+      what = `an input of the sim crate ${crate} changed after the run`;
+    } else {
+      const inputs = await changedGenerationInputs(crateDir);
+      if (inputs) {
+        const adapter = path.normalize(path.join(crate, inputs.adapter)).split(path.sep).join("/");
+        throw new AssessmentIngestError(
+          `${label} was surfaced from a run of the sim crate ${crate}, which no longer matches its adapter ${adapter}: ${inputs.reason}, so an Assessment would describe a sim the adapter no longer specifies.`,
+          `regenerate the crate with \`riptide sim refresh --adapter ${adapter} --dir ${crate} --json\`, rerun the sweep with \`riptide sim run ${crate} --out <run> --json\` and \`riptide sim surface <run> --out ${label} --json\`, then rerun \`riptide assess ${label} --json\``,
+          "assess_evidence_stale"
+        );
+      }
+    }
+  }
+  if (!what) return;
+  throw new AssessmentIngestError(
+    `${label} was surfaced from a run that no longer matches its sim crate: ${what}, so an Assessment would describe a version of the sim that no longer exists.`,
+    `rerun the sweep with \`riptide sim run ${crate} --out <run> --json\` and \`riptide sim surface <run> --out ${label} --json\`, then rerun \`riptide assess ${label} --json\``,
+    "assess_evidence_stale"
+  );
 }
 
 const GUIDED_SIM_FILE = "guided-sim-run.json";
@@ -903,8 +1037,26 @@ export async function ingestAssessmentWorkspace(
     return ingestAssessment(options);
   }
 
-  const evidence = await ingestCorrectnessEvidence(root);
+  const evidence = await ingestCorrectnessEvidence(root, options.campaignRootLabel ?? options.campaignRoot);
   if (!evidence.guided_sim && evidence.runs.length === 0 && evidence.packs.length === 0) {
+    if (await fileExists(path.join(root, GUIDED_SIM_FILE))) {
+      // A single run folder, the natural thing to point at after `sim run --out`.
+      const label = options.campaignRootLabel ?? options.campaignRoot;
+      const inArtifacts =
+        path.basename(path.dirname(root)) === "artifacts" && path.basename(path.dirname(path.dirname(root))) === "sim";
+      const swept = isSweepRun(
+        parseJson<GuidedSimRunDocument>(await readFile(path.join(root, GUIDED_SIM_FILE), "utf8"), GUIDED_SIM_FILE)
+      );
+      const workspace = inArtifacts && !swept ? path.normalize(path.join(label, "..", "..", "..")) : undefined;
+      throw new AssessmentIngestError(
+        `${label} holds one guided-sim run, but not the surface an Assessment of a sweep reads (campaign-summary.json, risk-surface.json).`,
+        `build it with \`riptide sim surface ${label} --out ${label} --json\` (it needs a [sim.sweep] in the crate's Riptide.toml), then rerun \`riptide assess ${label} --json\`` +
+          (workspace
+            ? `; or assess the crate's runs without a sweep, as correctness evidence, with \`riptide assess ${workspace} --json\``
+            : ""),
+        "assess_run_not_surfaced"
+      );
+    }
     throw new AssessmentIngestError(
       `no assessable evidence was found under ${root}.`,
       "Point `riptide assess` at a campaign root (campaign-summary.json + risk-surface.json) or a workspace " +
@@ -928,9 +1080,9 @@ export async function ingestAssessmentWorkspace(
  * packs. Pure I/O over already-written artifacts; missing pieces are simply
  * absent, not errors (the caller decides whether the bundle is empty).
  */
-async function ingestCorrectnessEvidence(root: string): Promise<AssessmentCorrectnessEvidence> {
+async function ingestCorrectnessEvidence(root: string, label: string): Promise<AssessmentCorrectnessEvidence> {
   const [guided_sim, runs, packs] = await Promise.all([
-    ingestGuidedSimEvidence(root),
+    ingestGuidedSimEvidence(root, label),
     ingestRunEvidence(root),
     ingestPackEvidence(root)
   ]);
@@ -942,7 +1094,7 @@ async function ingestCorrectnessEvidence(root: string): Promise<AssessmentCorrec
  * (e.g. a smoke run plus the main run), the one with the most flows wins, with a
  * label tie-break, so the choice — and the resulting hash — is deterministic.
  */
-async function ingestGuidedSimEvidence(root: string): Promise<AssessmentGuidedSimEvidence | null> {
+async function ingestGuidedSimEvidence(root: string, label: string): Promise<AssessmentGuidedSimEvidence | null> {
   const artifactsDir = path.join(root, SIM_ARTIFACTS_DIR);
   let entries: Dirent[];
   try {
@@ -951,7 +1103,7 @@ async function ingestGuidedSimEvidence(root: string): Promise<AssessmentGuidedSi
     return null;
   }
   const candidates: Array<{ label: string; relPath: string; doc: GuidedSimRunDocument; sha256: string }> = [];
-  for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of [...entries].sort((a, b) => compareCodePoints(a.name, b.name))) {
     if (!entry.isDirectory()) continue;
     const filePath = path.join(artifactsDir, entry.name, GUIDED_SIM_FILE);
     let raw: string;
@@ -961,6 +1113,7 @@ async function ingestGuidedSimEvidence(root: string): Promise<AssessmentGuidedSi
       continue;
     }
     const doc = parseJson<GuidedSimRunDocument>(raw, GUIDED_SIM_FILE);
+    if (isSweepRun(doc)) await refuseSweepAsRun(label, path.join(artifactsDir, entry.name), entry.name);
     validateGuidedSimRun(doc, entry.name);
     candidates.push({
       label: entry.name,
@@ -970,13 +1123,31 @@ async function ingestGuidedSimEvidence(root: string): Promise<AssessmentGuidedSi
     });
   }
   if (candidates.length === 0) return null;
-  candidates.sort((a, b) => b.doc.totals.flows - a.doc.totals.flows || a.label.localeCompare(b.label));
+  candidates.sort((a, b) => b.doc.totals.flows - a.doc.totals.flows || compareCodePoints(a.label, b.label));
   const chosen = candidates[0]!;
   return summarizeGuidedSimRun(chosen.doc, {
     label: chosen.label,
     path: chosen.relPath,
     sha256: chosen.sha256
   });
+}
+
+/**
+ * A sweep is never read as one run: its run document says `passed` once every
+ * coordinate ran, failing cells included, so only its surface and the gates
+ * over it can rate it.
+ */
+async function refuseSweepAsRun(workspace: string, runDir: string, runName: string): Promise<never> {
+  const dir = path.posix.join(workspace.split(path.sep).join("/"), SIM_ARTIFACTS_DIR.split(path.sep).join("/"), runName);
+  const surfaced = await fileExists(path.join(runDir, CAMPAIGN_SUMMARY_FILE));
+  throw new AssessmentIngestError(
+    `${workspace} holds the sweep ${dir}, which is assessed from its surface, ` +
+      "not as one run: a sweep's run document reads passed even when its cells fail.",
+    surfaced
+      ? `assess the sweep with \`riptide assess ${dir} --json\``
+      : `build its surface with \`riptide sim surface ${dir} --out ${dir} --json\`, then run \`riptide assess ${dir} --json\``,
+    "assess_sweep_needs_surface"
+  );
 }
 
 /** Read run-collection.json (if present) into one run-evidence row per scenario. */
@@ -1088,7 +1259,7 @@ async function readGuidedSimSeedDate(root: string): Promise<string | null> {
     return null;
   }
   const candidates: Array<{ label: string; flows: number; date: string }> = [];
-  for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of [...entries].sort((a, b) => compareCodePoints(a.name, b.name))) {
     if (!entry.isDirectory()) continue;
     let raw: string;
     try {
@@ -1105,7 +1276,7 @@ async function readGuidedSimSeedDate(root: string): Promise<string | null> {
       continue;
     }
   }
-  candidates.sort((a, b) => b.flows - a.flows || a.label.localeCompare(b.label));
+  candidates.sort((a, b) => b.flows - a.flows || compareCodePoints(a.label, b.label));
   return candidates[0]?.date ?? null;
 }
 
@@ -1172,11 +1343,17 @@ export function workspaceRelative(target: string, cwd: string = process.cwd()): 
   return rel.split(path.sep).join("/");
 }
 
-/** Nearest ancestor (inclusive) of `start` that contains a `.git` entry, or `null`. */
+/**
+ * Nearest ancestor (inclusive) of `start` that is a git repository root, or
+ * `null`: a `.git` file (a worktree or submodule) or a `.git` directory holding
+ * `HEAD`. A bare empty `.git` directory, such as one left in a temp folder, is
+ * not a repository and must not re-root every path below it.
+ */
 function findRepoRoot(start: string): string | null {
   let dir = start;
   for (;;) {
-    if (existsSync(path.join(dir, ".git"))) return dir;
+    const git = path.join(dir, ".git");
+    if (existsSync(git) && (!statSync(git).isDirectory() || existsSync(path.join(git, "HEAD")))) return dir;
     const parent = path.dirname(dir);
     if (parent === dir) return null;
     dir = parent;
@@ -1223,7 +1400,7 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
   const campaign = resolveCampaignReference(summary);
   const totals = resolveTotals(summary);
   const highlights = surfaceHighlights(surface);
-  const verdict = resolveVerdict(summary, surface, highlights, inputs.verdict);
+  const verdict = withoutUnprovenSend(summary, resolveVerdict(summary, surface, highlights, inputs.verdict));
   const riskPlan = resolveRiskPlan(summary, inputs.riskPlan);
   const scope = resolveScope(summary, surface, riskPlan);
   const coverage = inputs.coverage
@@ -1237,7 +1414,9 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
     campaign,
     surface,
     surfaceSha256,
-    inputs.reproductionCommands
+    inputs.reproductionCommands,
+    summary.guided_sim_flows_per_iteration,
+    input.summaryRawBytes === undefined ? undefined : sha256Hex(input.summaryRawBytes)
   );
 
   // NOTE: this literal must NOT gain a `shape` or `correctness` key — the
@@ -1388,7 +1567,7 @@ export function summarizeGuidedSimRun(
         unexpected_errors: stats?.unexpected_errors ?? null
       };
     })
-    .sort((a, b) => a.flow.localeCompare(b.flow));
+    .sort((a, b) => compareCodePoints(a.flow, b.flow));
   const totals = doc.totals;
   return {
     label: ref.label,
@@ -1402,7 +1581,30 @@ export function summarizeGuidedSimRun(
     panics: totals.panics,
     flow_counts: flowCounts,
     path: ref.path,
-    sha256: ref.sha256 ?? null
+    sha256: ref.sha256 ?? null,
+    ...transactionEvidence(doc)
+  };
+}
+
+/**
+ * What the run's transactions evidence, read by the same extractors a sweep's
+ * summary uses, so a single-run Assessment is checked against the same Coverage
+ * evidence: instructions and actors (an empty list when the run could name
+ * them and sent nothing), refusals and skips (absent when none).
+ */
+function transactionEvidence(
+  doc: GuidedSimRunDocument
+): Pick<AssessmentGuidedSimEvidence, "instructions_exercised" | "actors_exercised" | "refusals" | "skips"> {
+  const run = doc as unknown as Parameters<typeof exercisedInstructions>[0];
+  const instructions = exercisedInstructions(run);
+  const actors = exercisedActors(run);
+  const refusals = refusedTransactions(run);
+  const skips = skippedActions(run);
+  return {
+    ...(instructions !== undefined ? { instructions_exercised: instructions } : {}),
+    ...(actors !== undefined ? { actors_exercised: actors } : {}),
+    ...(refusals.length > 0 ? { refusals } : {}),
+    ...(skips.length > 0 ? { skips } : {})
   };
 }
 
@@ -1467,8 +1669,8 @@ function normalizeCorrectnessEvidence(
 ): AssessmentCorrectnessEvidence {
   return {
     guided_sim: evidence.guided_sim,
-    runs: [...evidence.runs].sort((a, b) => a.label.localeCompare(b.label)),
-    packs: [...evidence.packs].sort((a, b) => a.label.localeCompare(b.label))
+    runs: [...evidence.runs].sort((a, b) => compareCodePoints(a.label, b.label)),
+    packs: [...evidence.packs].sort((a, b) => compareCodePoints(a.label, b.label))
   };
 }
 
@@ -1582,7 +1784,11 @@ function resolveCorrectnessScope(
   return {
     in_scope: inScope,
     out_of_scope: outOfScope,
-    claim_boundary: ASSESSMENT_CLAIM_BOUNDARY
+    claim_boundary: ASSESSMENT_CLAIM_BOUNDARY,
+    ...(gs?.instructions_exercised ? { instructions_exercised: gs.instructions_exercised } : {}),
+    ...(gs?.actors_exercised ? { actors_exercised: gs.actors_exercised } : {}),
+    ...(gs?.refusals ? { refusals: gs.refusals } : {}),
+    ...(gs?.skips ? { skips: gs.skips } : {})
   };
 }
 
@@ -1909,7 +2115,7 @@ function surfaceHotRegions(surface: RiskSurfaceDocument): AssessmentSurfaceHotRe
       compareNumbersDesc(a.invariant_failure_rate, b.invariant_failure_rate) ||
       compareNumbersDesc(a.failed_runs, b.failed_runs) ||
       compareNumbersDesc(a.run_count, b.run_count) ||
-      coordKey(a.coords).localeCompare(coordKey(b.coords))
+      compareCodePoints(coordKey(a.coords), coordKey(b.coords))
   );
   return hot;
 }
@@ -1984,7 +2190,7 @@ function surfaceNoSignalRegions(surface: RiskSurfaceDocument): AssessmentFlatNoS
   regions.sort(
     (a, b) =>
       noSignalKindRank(a.kind) - noSignalKindRank(b.kind) ||
-      noSignalSortKey(a).localeCompare(noSignalSortKey(b))
+      compareCodePoints(noSignalSortKey(a), noSignalSortKey(b))
   );
   return regions;
 }
@@ -2107,7 +2313,7 @@ function guidedSimFlowMatch(
     const entryWords = guidedSimWords(entry.flow);
     const score = [...entryWords].filter((word) => rowWords.has(word)).length;
     if (score < 2) continue;
-    if (!best || score > best.score || (score === best.score && entry.flow.localeCompare(best.entry.flow) < 0)) {
+    if (!best || score > best.score || (score === best.score && compareCodePoints(entry.flow, best.entry.flow) < 0)) {
       best = { entry, score };
     }
   }
@@ -2251,6 +2457,25 @@ function surfaceHighlights(surface: RiskSurfaceDocument): AssessmentSurfaceHighl
 }
 
 /**
+ * A sweep's summary that records no run provenance cannot be sent, whether
+ * the verdict was derived or declared: nothing ties its surface to the crate,
+ * programs and sources that produced it, so no one can check the Assessment
+ * describes the sim that exists. It is blocked until rerun with provenance.
+ */
+function withoutUnprovenSend(summary: CampaignSummaryJson, verdict: AssessmentVerdictBlock): AssessmentVerdictBlock {
+  if (verdict.value !== "ready_to_send" || !isGuidedSimDerived(summary) || summary.guided_sim_provenance) return verdict;
+  return {
+    value: "blocked",
+    source: "derived",
+    rationale:
+      `${verdict.rationale} It cannot be sent: the sweep's ${CAMPAIGN_SUMMARY_FILE} records no run provenance ` +
+      "(the run had no `--out`, or an older CLI surfaced it), so nothing ties the surface to the crate, programs and " +
+      "sources that produced it. Rerun `riptide sim run <crate> --out <run> --json` and `riptide sim surface <run> " +
+      "--out <dir> --json`, then assess again."
+  };
+}
+
+/**
  * Deterministic verdict derivation when the caller does not declare one. The
  * mapping is conservative and bounded: incomplete evidence blocks; failures
  * with a representable safe region invite tuning; a clean surface over real
@@ -2284,6 +2509,31 @@ function resolveVerdict(
   }
   if (summary.totals.invariant_failed_runs > 0) {
     const rate = formatRate(summary.totals.invariant_failure_rate);
+    const analysis = analyzeProtocolSettings(surface);
+    if (analysis.needsFix && analysis.reach) {
+      const { axis, value, market } = analysis.reach;
+      return {
+        value: "needs_fix",
+        source: "derived",
+        rationale:
+          `An invariant fired in ${rate} of completed runs, past the ${formatRate(surface.safe_region.threshold)} ` +
+          `threshold once the adversary-controlled \`${axis}\` reaches ${value}` +
+          (market.length > 0 ? ` (at ${market.map((coord) => `\`${coord}\``).join(", ")})` : "") +
+          "; the adversary chooses that value, and " +
+          (analysis.settings.length === 0
+            ? "the sweep varied no protocol setting, so no protocol setting is shown to keep the protocol out of the region. "
+            : "every protocol setting swept failed somewhere, so no protocol setting keeps the protocol out of the region. ") +
+          "Fix the program before sending."
+      };
+    }
+    const settingsNote = protocolSettingsNote(surface, analysis);
+    if (settingsNote) {
+      return {
+        value: "needs_campaign_tuning",
+        source: "derived",
+        rationale: `An invariant fired in ${rate} of completed runs; ${settingsNote}`
+      };
+    }
     if (surface.safe_region.status === "none") {
       return {
         value: "needs_campaign_tuning",
@@ -2309,6 +2559,33 @@ function resolveVerdict(
   };
 }
 
+/**
+ * Where the sweep also varied what the operator does not set (market or
+ * adversary axes), what it showed about the protocol's own settings: those
+ * that held everywhere to tune into, or those that ran too few times to say.
+ * Null when there is nothing beyond the protocol's axes, or no protocol axis.
+ */
+function protocolSettingsNote(surface: RiskSurfaceDocument, analysis: ProtocolSettingsAnalysis): string | null {
+  if (analysis.settings.length === 0) return null;
+  if (!surface.axes.some((axis) => effectiveControl(axis) !== "protocol")) return null;
+  const names = (status: ProtocolSettingStatus) =>
+    analysis.settings
+      .filter((setting) => setting.status === status)
+      .map((setting) => `\`${setting.coords.join(", ")}\``);
+  const safe = names("safe");
+  if (safe.length > 0) {
+    return (
+      `protocol setting${safe.length === 1 ? "" : "s"} ${safe.join("; ")} held at every market and adversary value ` +
+      "swept, so tune into one before sending."
+    );
+  }
+  const undertested = names("undertested");
+  return (
+    `no protocol setting was shown to hold: ${undertested.join("; ")} ran too few times or left cells empty, and ` +
+    "the rest failed somewhere. Rerun with more seeds per value before deciding whether the program needs a fix."
+  );
+}
+
 function declaredRationale(verdict: AssessmentVerdict): string {
   switch (verdict) {
     case "ready_to_send":
@@ -2321,6 +2598,8 @@ function declaredRationale(verdict: AssessmentVerdict): string {
       return "Declared blocked: required evidence is missing or a coverage flow is blocked.";
     case "unsupported":
       return "Declared unsupported for this assessment in the current scope.";
+    case "needs_fix":
+      return "Declared as needing a program fix: an adversary can reach the region where an invariant fires.";
   }
 }
 
@@ -2355,8 +2634,8 @@ function resolveRiskPlan(
   const sweptAxes = Object.entries(summary.parameters)
     .filter(([name, parameter]) => name !== "fixed_one" && parameter.values.length > 1)
     .map(([name]) => name)
-    .sort((a, b) => a.localeCompare(b));
-  const families = Object.keys(summary.scenario_families).sort((a, b) => a.localeCompare(b));
+    .sort((a, b) => compareCodePoints(a, b));
+  const families = Object.keys(summary.scenario_families).sort((a, b) => compareCodePoints(a, b));
   const invariantNames = summary.lending?.liquidation_safety_failures.invariant_names ?? [];
 
   const guidedSim = isGuidedSimDerived(summary);
@@ -2393,7 +2672,7 @@ function resolveScope(
 ): AssessmentScope {
   const axes = surface.axes.map((axis) => `parameter axis \`${axis.name}\` (${axis.distribution})`);
   const families = Object.keys(summary.scenario_families)
-    .sort((a, b) => a.localeCompare(b))
+    .sort((a, b) => compareCodePoints(a, b))
     .map((family) => `scenario family \`${family}\``);
   // Guided-sim-derived cartography names the real protocol flows it exercised
   // (read from recorded transaction labels) so the report does not read as an
@@ -2403,7 +2682,7 @@ function resolveScope(
     isGuidedSimDerived(summary) && summary.guided_sim_flows
       ? summary.guided_sim_flows
           .slice()
-          .sort((a, b) => a.localeCompare(b))
+          .sort((a, b) => compareCodePoints(a, b))
           .map((flow) => `guided-sim flow \`${flow}\``)
       : [];
   const inScope = dedupeStable([
@@ -2421,7 +2700,23 @@ function resolveScope(
   return {
     in_scope: inScope,
     out_of_scope: outOfScope,
-    claim_boundary: ASSESSMENT_CLAIM_BOUNDARY
+    claim_boundary: ASSESSMENT_CLAIM_BOUNDARY,
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_instructions
+      ? { instructions_exercised: [...summary.guided_sim_instructions].sort((a, b) => compareCodePoints(a, b)) }
+      : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_actors
+      ? { actors_exercised: [...summary.guided_sim_actors].sort((a, b) => compareCodePoints(a, b)) }
+      : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_refusals?.length
+      ? { refusals: summary.guided_sim_refusals }
+      : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_skips?.length ? { skips: summary.guided_sim_skips } : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_step_checks?.length
+      ? { step_checks: summary.guided_sim_step_checks }
+      : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_stopped_after_breach?.length
+      ? { stopped_after_breach: summary.guided_sim_stopped_after_breach }
+      : {})
   };
 }
 
@@ -2431,8 +2726,8 @@ function sortCoverageRows(rows: AssessmentCoverageRow[]): AssessmentCoverageRow[
   return [...rows].sort(
     (a, b) =>
       (PRIORITY_RANK[a.priority] ?? 9) - (PRIORITY_RANK[b.priority] ?? 9) ||
-      a.priority.localeCompare(b.priority) ||
-      a.flow.localeCompare(b.flow)
+      compareCodePoints(a.priority, b.priority) ||
+      compareCodePoints(a.flow, b.flow)
   );
 }
 
@@ -2450,7 +2745,7 @@ function deriveCoverageRows(
   const artifacts = [`${campaignRootLabel}/risk-surface.json`];
   const rows: AssessmentCoverageRow[] = [];
   for (const [family, row] of Object.entries(summary.scenario_families).sort(([a], [b]) =>
-    a.localeCompare(b)
+    compareCodePoints(a, b)
   )) {
     const failed = row.invariant_failed_runs;
     const status: CoverageStatus = row.completed_runs > 0 ? "covered" : "not assessed";
@@ -2551,7 +2846,7 @@ function distillRiskSignals(signals: CampaignRetentionRiskSignals): AssessmentRe
   return {
     status: signals.status,
     first_failure_tick: signals.first_failure_tick,
-    invariant_names: [...signals.invariant_names].sort((a, b) => a.localeCompare(b)),
+    invariant_names: [...signals.invariant_names].sort((a, b) => compareCodePoints(a, b)),
     total_bad_debt: signals.total_bad_debt,
     total_liquidations: signals.total_liquidations,
     max_utilization: signals.max_utilization,
@@ -2565,21 +2860,25 @@ function resolveReproduction(
   campaign: AssessmentCampaignReference,
   surface: RiskSurfaceDocument,
   surfaceSha256: string,
-  commandOverride: string[] | undefined
+  commandOverride: string[] | undefined,
+  flowsPerIteration: number | undefined,
+  summarySha256: string | undefined
 ): AssessmentReproduction {
   const commands = commandOverride ?? [`riptide assess ${shellQuote(campaignRootLabel)}`];
   return {
+    ...(flowsPerIteration !== undefined ? { flows_per_iteration: flowsPerIteration } : {}),
     campaign_root: campaignRootLabel,
     commands,
     artifacts: [
-      { path: `${campaignRootLabel}/campaign-summary.json`, hash: null },
+      { path: `${campaignRootLabel}/campaign-summary.json`, hash: summarySha256 ?? null },
       { path: `${campaignRootLabel}/risk-surface.json`, hash: surfaceSha256 },
       { path: `${campaignRootLabel}/retention-manifest.json`, hash: null }
     ],
     hashes: {
       campaign_digest: campaign.campaign_digest,
       surface_digest: surface.surface_digest,
-      surface_sha256: surfaceSha256
+      surface_sha256: surfaceSha256,
+      ...(summarySha256 ? { summary_sha256: summarySha256 } : {})
     }
   };
 }
@@ -3045,7 +3344,7 @@ function nonEmpty(value: string | null | undefined): string | null {
 }
 
 function dedupeSorted(values: string[]): string[] {
-  return [...new Set(values)].sort((a, b) => a.localeCompare(b));
+  return [...new Set(values)].sort((a, b) => compareCodePoints(a, b));
 }
 
 function dedupeStable(values: string[]): string[] {

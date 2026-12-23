@@ -1,8 +1,12 @@
 // Adapted from Trident (MIT) — https://github.com/Ackee-Blockchain/trident
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use borsh::{to_vec, BorshDeserialize, BorshSerialize};
 use litesvm::LiteSVM;
 use serde::Serialize;
@@ -21,12 +25,13 @@ use crate::{
     rng::RiptideRng,
     services::Service,
     spl::{
-        spl_mint_data, spl_token_2022_mint_data, spl_token_account_data, token_2022_program_id,
-        token_program_id,
+        associated_token_address, spl_mint_data, spl_token_2022_mint_data, spl_token_account_data,
+        token_2022_program_id, token_program_id,
     },
+    tx_error::{name_custom_error, ErrorNamer},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TxOutcome {
     pub label: Option<String>,
     pub ok: bool,
@@ -35,7 +40,29 @@ pub struct TxOutcome {
     pub error: Option<String>,
     pub logs: Vec<String>,
     pub compute_units_consumed: u64,
+    /// The program-under-test instructions the transaction sent, by IDL name,
+    /// whatever its label says: the evidence for which instructions a run
+    /// exercised. Empty when no namer is registered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<String>,
+    /// Who the transaction was sent as: the persona acting when the executor
+    /// sent it, or the name an author gave with `.actor(..)`. The evidence for
+    /// which actors a run exercised.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// The name of the custom error that refused the transaction, when the
+    /// logs let it be named: the program's own error (from the IDL or Anchor's
+    /// log) or a token program's `TokenError::..` raised through a CPI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_name: Option<String>,
+    /// For a refused transaction, whether an account check or the program's
+    /// own logic refused it, and the account Anchor named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<crate::tx_error::Refusal>,
 }
+
+/// Names a program-under-test instruction from its data, by discriminator.
+pub type InstructionNamer = fn(&[u8]) -> Option<&'static str>;
 
 pub struct World {
     svm: LiteSVM,
@@ -43,6 +70,9 @@ pub struct World {
     admin: Keypair,
     signers: BTreeMap<Pubkey, Keypair>,
     tx_log: Vec<TxOutcome>,
+    instruction_namer: Option<InstructionNamer>,
+    error_namer: Option<ErrorNamer>,
+    acting_as: Option<String>,
     services: Vec<Box<dyn Service>>,
     service_tick_count: u64,
     rng: RiptideRng,
@@ -53,20 +83,123 @@ pub struct World {
     /// artifact so a parameter sweep can be cross-tabulated into a risk
     /// surface. Empty for non-sweep runs (omitted from the artifact).
     iteration_parameters: BTreeMap<String, f64>,
+    /// Every axis `sweep_value` was asked for this iteration: a swept axis
+    /// nothing reads leaves every coordinate the same sim.
+    sweep_reads: RefCell<BTreeSet<String>>,
+    /// The value each recipe `{ sweep = .. }` site gave this iteration, by
+    /// axis and site: the read counts only if a site's value differs
+    /// between coordinates.
+    recipe_sweep_values: RefCell<BTreeMap<String, BTreeMap<String, u64>>>,
     /// Per-iteration outcome metrics a flow records (e.g. `bad_debt`,
     /// `liquidations`) for the risk-surface cell metrics. Empty by default.
     iteration_metrics: BTreeMap<String, f64>,
     /// Per-iteration error-severity invariant fires a flow records. A
     /// non-empty list marks the iteration as a surface `fail`. Empty by default.
     iteration_invariant_fires: Vec<String>,
+    /// Per-iteration changes in what the checks after each flow step found,
+    /// one entry each time an invariant's outcome differs from its last one
+    /// (an invariant starts out holding). Empty when no step is checked.
+    iteration_invariant_steps: Vec<InvariantStep>,
+    /// The service the step check now running follows; `None` right after a flow.
+    step_check_after: Option<&'static str>,
+    /// Per-iteration invariants judged after at least one flow step, sorted:
+    /// one here with no entry in `iteration_invariant_steps` held throughout.
+    iteration_step_checked: Vec<String>,
+    /// Per-iteration persona actions skipped before sending, by the
+    /// instruction they would have sent: an account they read was gone.
+    iteration_skips: BTreeMap<String, u64>,
+    iteration_skip_reasons: BTreeMap<SkipReason, u64>,
+    /// Each (actor, persona, key) a trigger compared at a decision this
+    /// iteration, and whether the key had a value at any of them.
+    iteration_trigger_observations: BTreeMap<(String, String, String), bool>,
+    /// Every program loaded from a `.so`, by program id: what the run executed.
+    loaded_programs: BTreeMap<String, LoadedProgram>,
+    /// Every account snapshot file read or fetched, by path: the state it started from.
+    loaded_snapshots: BTreeMap<String, LoadedSnapshot>,
+}
+
+/// What a check after one flow step found for one invariant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOutcome {
+    Held,
+    Breached,
+    /// Not judged: an input was missing or a value it reads was undefined.
+    Unavailable,
+}
+
+/// Why a persona action was skipped before sending: the account bound to
+/// `missing` was gone, so `needed_for` could not be derived from it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct SkipReason {
+    pub instruction: String,
+    pub persona: String,
+    pub missing: String,
+    pub needed_for: String,
+    /// The recipe never gave this actor `missing` (no export, no binding),
+    /// rather than the account having been closed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unassigned: bool,
+}
+
+/// A trigger key an actor's persona compared this iteration, and whether it
+/// had a value at any of those decisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TriggerObservation {
+    pub actor: String,
+    pub persona: String,
+    pub key: String,
+    pub observed: bool,
+}
+
+/// A [`SkipReason`] and how many times this iteration it happened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkipCount {
+    #[serde(flatten)]
+    pub reason: SkipReason,
+    pub count: u64,
+}
+
+/// A change in an invariant's outcome, at the flow step where it was seen:
+/// right after the flow, or right after the named service that step ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InvariantStep {
+    pub invariant: String,
+    pub step: u64,
+    pub outcome: StepOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
+/// An account snapshot file the world loaded, from `[[sim.accounts]]` or a
+/// `[[sim.fork]]` cache: its path (as [`LoadedProgram::path`]), the sha256 of
+/// its bytes, and whether this load fetched it rather than read a cache.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LoadedSnapshot {
+    pub path: String,
+    pub sha256: String,
+    #[serde(skip)]
+    pub fetched: bool,
+}
+
+/// A program the world loaded from a `.so`: the path it was read from,
+/// relative to the working directory when it is below a common ancestor, and
+/// the sha256 of the bytes loaded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LoadedProgram {
+    pub path: String,
+    pub sha256: String,
 }
 
 pub struct WorldTransactionBuilder<'world> {
     world: &'world mut World,
     instructions: Vec<Instruction>,
     label: Option<String>,
+    actor: Option<String>,
     signer_pubkeys: Vec<Pubkey>,
     expectation: TxExpectation,
+    exact_signers: bool,
+    fee_payer: Option<Pubkey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +215,7 @@ impl World {
         let mut svm = LiteSVM::new()
             .with_builtins()
             .with_sysvars()
-            .with_lamports(20_000_000_000);
+            .with_lamports(AIRDROP_SUPPLY_LAMPORTS);
         svm.airdrop(&admin.pubkey(), 10_000_000_000)
             .expect("admin airdrop succeeds in LiteSVM");
         let mut signers = BTreeMap::new();
@@ -93,14 +226,27 @@ impl World {
             admin,
             signers,
             tx_log: Vec::new(),
+            instruction_namer: None,
+            error_namer: None,
+            acting_as: None,
             services: Vec::new(),
             service_tick_count: 0,
             rng: RiptideRng::default(),
             metrics_config: MetricsConfig::default(),
             regression_config: RegressionConfig::default(),
             iteration_parameters: BTreeMap::new(),
+            sweep_reads: RefCell::new(BTreeSet::new()),
+            recipe_sweep_values: RefCell::new(BTreeMap::new()),
             iteration_metrics: BTreeMap::new(),
             iteration_invariant_fires: Vec::new(),
+            iteration_invariant_steps: Vec::new(),
+            step_check_after: None,
+            iteration_step_checked: Vec::new(),
+            iteration_skips: BTreeMap::new(),
+            iteration_skip_reasons: BTreeMap::new(),
+            iteration_trigger_observations: BTreeMap::new(),
+            loaded_programs: BTreeMap::new(),
+            loaded_snapshots: BTreeMap::new(),
         }
     }
 
@@ -116,13 +262,43 @@ impl World {
     /// iteration (e.g. the active `rate_shock_bps`). Returns `None` outside a
     /// sweep or before the runner sets it.
     pub fn sweep_value(&self, name: &str) -> Option<f64> {
+        self.sweep_reads.borrow_mut().insert(name.to_owned());
         self.iteration_parameters.get(name).copied()
+    }
+
+    /// The axes `sweep_value` was asked for this iteration, sorted.
+    pub fn sweep_axes_read(&self) -> Vec<String> {
+        self.sweep_reads.borrow().iter().cloned().collect()
+    }
+
+    /// The coordinate of `name` this iteration, for a recipe value: recorded
+    /// as the value it gives (`record_recipe_sweep_value`), not as a read.
+    pub(crate) fn sweep_coordinate(&self, name: &str) -> Option<f64> {
+        self.iteration_parameters.get(name).copied()
+    }
+
+    pub(crate) fn record_recipe_sweep_value(&self, axis: &str, site: &str, value: u64) {
+        self.recipe_sweep_values
+            .borrow_mut()
+            .entry(axis.to_owned())
+            .or_default()
+            .insert(site.to_owned(), value);
+    }
+
+    /// The value each recipe site on each axis gave this iteration.
+    pub fn recipe_sweep_values(&self) -> BTreeMap<String, BTreeMap<String, u64>> {
+        self.recipe_sweep_values.borrow().clone()
     }
 
     /// Record an outcome metric for this iteration (e.g. `bad_debt`,
     /// `liquidations`). Surfaced as risk-surface cell metric percentiles.
     pub fn record_metric(&mut self, name: &str, value: f64) {
         self.iteration_metrics.insert(name.to_owned(), value);
+    }
+
+    /// Add one to an outcome metric for this iteration, starting from 0.
+    pub fn count_metric(&mut self, name: &str) {
+        *self.iteration_metrics.entry(name.to_owned()).or_insert(0.0) += 1.0;
     }
 
     /// Record an error-severity invariant fire for this iteration. A non-empty
@@ -138,12 +314,138 @@ impl World {
         }
     }
 
+    /// Record what a check after flow step `step` found for `invariant`. Only
+    /// a change from its previous outcome is kept, so a breach followed by a
+    /// recovery reads as two entries. A breach also fires the invariant for
+    /// the iteration: a run that broke it once failed, whatever came after.
+    pub fn record_invariant_step(&mut self, invariant: &str, step: u64, outcome: StepOutcome) {
+        let previous = self
+            .iteration_invariant_steps
+            .iter()
+            .rev()
+            .find(|entry| entry.invariant == invariant)
+            .map_or(StepOutcome::Held, |entry| entry.outcome);
+        if outcome == StepOutcome::Breached {
+            self.record_invariant_fire(invariant);
+        }
+        if let Err(at) = self
+            .iteration_step_checked
+            .binary_search_by(|name| name.as_str().cmp(invariant))
+        {
+            self.iteration_step_checked.insert(at, invariant.to_owned());
+        }
+        if outcome != previous {
+            self.iteration_invariant_steps.push(InvariantStep {
+                invariant: invariant.to_owned(),
+                step,
+                outcome,
+                service: self.step_check_after.map(str::to_owned),
+            });
+        }
+    }
+
+    /// Which service the next step check follows; `None` for the flow itself.
+    pub fn set_step_check_after(&mut self, service: Option<&'static str>) {
+        self.step_check_after = service;
+    }
+
+    pub fn iteration_invariant_steps(&self) -> &[InvariantStep] {
+        &self.iteration_invariant_steps
+    }
+
+    pub fn iteration_step_checked(&self) -> &[String] {
+        &self.iteration_step_checked
+    }
+
+    /// Every parameter of this iteration, without recording a read: a sim
+    /// reads a swept axis with `sweep_value`, which the `sweep_read` gate
+    /// sees, so reading one axis never vouches for another.
     pub fn iteration_parameters(&self) -> &BTreeMap<String, f64> {
         &self.iteration_parameters
     }
 
     pub fn iteration_metrics(&self) -> &BTreeMap<String, f64> {
         &self.iteration_metrics
+    }
+
+    /// Count a persona action skipped before sending `instruction`.
+    pub fn record_skip(&mut self, instruction: &str) {
+        *self
+            .iteration_skips
+            .entry(instruction.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    pub fn record_skip_reason(&mut self, reason: SkipReason) {
+        *self.iteration_skip_reasons.entry(reason).or_insert(0) += 1;
+    }
+
+    /// Note that `actor`, acting as `persona`, decided on a trigger comparing
+    /// `key`, and whether `key` had a value then (an unavailable one, whose
+    /// account does not exist, has none).
+    pub fn record_trigger_observation(
+        &mut self,
+        actor: &str,
+        persona: &str,
+        key: &str,
+        available: bool,
+    ) {
+        let seen = self
+            .iteration_trigger_observations
+            .entry((actor.to_owned(), persona.to_owned(), key.to_owned()))
+            .or_insert(false);
+        *seen |= available;
+    }
+
+    /// Each trigger key an actor decided on this iteration, and whether it
+    /// ever had a value: a trigger on one that never did could not fire.
+    pub fn iteration_trigger_observations(&self) -> Vec<TriggerObservation> {
+        self.iteration_trigger_observations
+            .iter()
+            .map(|((actor, persona, key), observed)| TriggerObservation {
+                actor: actor.clone(),
+                persona: persona.clone(),
+                key: key.clone(),
+                observed: *observed,
+            })
+            .collect()
+    }
+
+    /// Each distinct skip reason this iteration, with its count, in a stable order.
+    pub fn iteration_skip_reasons(&self) -> Vec<SkipCount> {
+        self.iteration_skip_reasons
+            .iter()
+            .map(|(reason, count)| SkipCount {
+                reason: reason.clone(),
+                count: *count,
+            })
+            .collect()
+    }
+
+    pub fn iteration_skips(&self) -> &BTreeMap<String, u64> {
+        &self.iteration_skips
+    }
+
+    /// Every program loaded from a `.so` so far, by program id.
+    pub fn loaded_programs(&self) -> &BTreeMap<String, LoadedProgram> {
+        &self.loaded_programs
+    }
+
+    /// Every account snapshot file loaded so far, by path.
+    pub fn loaded_snapshots(&self) -> &BTreeMap<String, LoadedSnapshot> {
+        &self.loaded_snapshots
+    }
+
+    pub(crate) fn record_snapshot(&mut self, path: &Path, sha256: String, fetched: bool) {
+        let path = relative_to_cwd(path);
+        self.loaded_snapshots.insert(
+            path.clone(),
+            LoadedSnapshot {
+                path,
+                sha256,
+                fetched,
+            },
+        );
     }
 
     pub fn iteration_invariant_fires(&self) -> &[String] {
@@ -182,8 +484,48 @@ impl World {
         &mut self.rng
     }
 
+    /// Send every transaction until the next call as `actor` (`None`: as no
+    /// one), and return who they were sent as before. The persona step sets
+    /// it around each persona's action.
+    pub fn act_as(&mut self, actor: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.acting_as, actor)
+    }
+
+    /// Record, on every transaction outcome, which program-under-test
+    /// instructions it sent. The generated crate registers its IDL's namer.
+    pub fn name_instructions_with(&mut self, namer: InstructionNamer) {
+        self.instruction_namer = Some(namer);
+    }
+
+    /// Name, on every failed transaction outcome, the program error that
+    /// refused it. The generated crate registers its IDL's error namer.
+    pub fn name_errors_with(&mut self, namer: ErrorNamer) {
+        self.error_namer = Some(namer);
+    }
+
+    /// Whether outcomes name their instructions: a namer is registered.
+    pub fn names_instructions(&self) -> bool {
+        self.instruction_namer.is_some()
+    }
+
+    fn instruction_names(&self, ixs: &[Instruction]) -> Vec<String> {
+        let Some(namer) = self.instruction_namer else {
+            return Vec::new();
+        };
+        ixs.iter()
+            .filter(|ix| ix.program_id == self.program_id)
+            .filter_map(|ix| namer(&ix.data))
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub fn set_rng_seed(&mut self, seed: [u8; 32]) {
         self.rng = RiptideRng::from_seed(seed);
+    }
+
+    /// The seed this iteration runs from.
+    pub fn seed(&self) -> [u8; 32] {
+        self.rng.seed()
     }
 
     pub fn register_keypair(&mut self, keypair: Keypair) -> Pubkey {
@@ -204,7 +546,21 @@ impl World {
         self.svm
             .airdrop(pubkey, lamports)
             .map(|_| ())
-            .map_err(|error| anyhow!("airdrop to {pubkey} failed: {error:?}"))
+            .map_err(|failed| {
+                let reason = failed
+                    .meta
+                    .logs
+                    .iter()
+                    .filter(|log| !log.starts_with("Program "))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let reason = if reason.is_empty() {
+                    failed.err.to_string()
+                } else {
+                    reason.join("; ")
+                };
+                anyhow!("airdrop of {lamports} lamports to {pubkey} failed: {reason}")
+            })
     }
 
     pub fn load_program_from_so(&mut self, so_path: impl AsRef<Path>) -> Result<Pubkey> {
@@ -249,6 +605,13 @@ impl World {
                     so_path.display()
                 )
             })?;
+        self.loaded_programs.insert(
+            program_id.to_string(),
+            LoadedProgram {
+                path: relative_to_cwd(so_path),
+                sha256: format!("{:x}", Sha256::digest(&program_bytes)),
+            },
+        );
         Ok(program_id)
     }
 
@@ -309,12 +672,57 @@ impl World {
         self.send_transaction_with_signers(ixs, label, &signer_pubkeys)
     }
 
+    /// Exactly `given` sign, with `fee_payer` (admin by default) paying: every
+    /// signer an instruction requires must be among them, and each one given
+    /// must be required or be the fee payer. No seat is filled from the
+    /// registered keypairs, so a setup that forgot to say who signs fails here
+    /// rather than signing as whoever happens to be registered.
+    fn exact_transaction_signers(
+        &self,
+        ixs: &[Instruction],
+        label: Option<&str>,
+        given: &[Pubkey],
+        fee_payer: Option<Pubkey>,
+    ) -> Result<Vec<Pubkey>> {
+        let label = label.unwrap_or("unlabelled");
+        let payer = fee_payer.unwrap_or_else(|| self.admin.pubkey());
+        let required = required_instruction_signers(ixs);
+        for pubkey in &required {
+            if *pubkey != payer && !given.contains(pubkey) {
+                bail!(
+                    "transaction `{label}` needs {pubkey} to sign an instruction, but it is not among the signers given; \
+                     exact signing fills no seat from the registered keypairs"
+                );
+            }
+        }
+        let mut signers = vec![payer];
+        for pubkey in given {
+            if *pubkey != payer && !required.contains(pubkey) {
+                bail!(
+                    "transaction `{label}` was given signer {pubkey}, but no instruction requires that signer"
+                );
+            }
+            push_unique_pubkey(&mut signers, *pubkey);
+        }
+        for pubkey in &signers {
+            if !self.signers.contains_key(pubkey) {
+                bail!(
+                    "transaction `{label}` is signed by {pubkey}, but World has no registered keypair"
+                );
+            }
+        }
+        Ok(signers)
+    }
+
+    /// Sends with `signer_pubkeys`, the first of which pays the fee.
     fn send_transaction_with_signers(
         &mut self,
         ixs: &[Instruction],
         label: Option<&str>,
         signer_pubkeys: &[Pubkey],
     ) -> Result<TxOutcome> {
+        let instructions = self.instruction_names(ixs);
+        let actor = self.acting_as.clone();
         let blockhash = self.svm.latest_blockhash();
         let signers = signer_pubkeys
             .iter()
@@ -326,12 +734,23 @@ impl World {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let tx = Transaction::new_signed_with_payer(
-            ixs,
-            Some(&self.admin.pubkey()),
-            &signers,
-            blockhash,
-        );
+        let payer = signer_pubkeys
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.admin.pubkey());
+        let mut tx = Transaction::new_signed_with_payer(ixs, Some(&payer), &signers, blockhash);
+        // A transaction identical to one already sent (a flow depositing the
+        // same amount twice) would be refused as `AlreadyProcessed`; on a chain
+        // the later send carries a later blockhash, so it does here too.
+        while self.svm.get_transaction(&tx.signatures[0]).is_some() {
+            self.svm.expire_blockhash();
+            tx = Transaction::new_signed_with_payer(
+                ixs,
+                Some(&payer),
+                &signers,
+                self.svm.latest_blockhash(),
+            );
+        }
         let outcome = match self.svm.send_transaction(tx) {
             Ok(meta) => TxOutcome {
                 label: label.map(str::to_owned),
@@ -341,6 +760,10 @@ impl World {
                 error: None,
                 logs: meta.logs,
                 compute_units_consumed: meta.compute_units_consumed,
+                instructions,
+                actor,
+                error_name: None,
+                refusal: None,
             },
             Err(failed) => TxOutcome {
                 label: label.map(str::to_owned),
@@ -348,8 +771,19 @@ impl World {
                 expected_error: false,
                 signature: failed.meta.signature.to_string(),
                 error: Some(format!("{:?}", failed.err)),
+                error_name: name_custom_error(
+                    &failed.meta.logs,
+                    &self.program_id,
+                    self.error_namer,
+                ),
+                refusal: Some(crate::tx_error::classify_refusal(
+                    &failed.meta.logs,
+                    &self.program_id,
+                )),
                 logs: failed.meta.logs,
                 compute_units_consumed: failed.meta.compute_units_consumed,
+                instructions,
+                actor,
             },
         };
         self.tx_log.push(outcome.clone());
@@ -384,12 +818,12 @@ impl World {
 
         for pubkey in selected_signers {
             if !self.signers.contains_key(pubkey) {
-                anyhow::bail!(
+                bail!(
                     "transaction `{label}` requested signer {pubkey}, but World has no registered keypair"
                 );
             }
             if *pubkey != admin && !required_signers.contains(pubkey) {
-                anyhow::bail!(
+                bail!(
                     "transaction `{label}` requested signer {pubkey}, but no instruction requires that signer"
                 );
             }
@@ -401,7 +835,7 @@ impl World {
                 continue;
             }
             if !self.signers.contains_key(&pubkey) {
-                anyhow::bail!(
+                bail!(
                     "transaction `{label}` requires signer {pubkey}, but World has no registered keypair"
                 );
             }
@@ -444,6 +878,28 @@ impl World {
         self.svm.get_account(pubkey)
     }
 
+    /// The little-endian unsigned integer of `width` bytes (1 to 16) at
+    /// `offset` of the account's data; `None` when the account is missing, its
+    /// data ends before the field, or the width is out of range.
+    pub fn read_uint(&self, pubkey: &Pubkey, offset: usize, width: usize) -> Option<u128> {
+        if !(1..=16).contains(&width) {
+            return None;
+        }
+        let account = self.get_account(pubkey)?;
+        let bytes = account.data.get(offset..offset.checked_add(width)?)?;
+        let mut buf = [0u8; 16];
+        buf[..width].copy_from_slice(bytes);
+        Some(u128::from_le_bytes(buf))
+    }
+
+    /// The little-endian two's-complement integer of `width` bytes (1 to 16)
+    /// at `offset`, sign-extended; `None` as for [`World::read_uint`].
+    pub fn read_int(&self, pubkey: &Pubkey, offset: usize, width: usize) -> Option<i128> {
+        let shift = 128 - 8 * width as u32;
+        self.read_uint(pubkey, offset, width)
+            .map(|value| ((value << shift) as i128) >> shift)
+    }
+
     pub fn set_account(&mut self, pubkey: Pubkey, account: Account) -> Result<()> {
         self.svm
             .set_account(pubkey, account)
@@ -467,8 +923,10 @@ impl World {
         pubkey: Pubkey,
         path: impl AsRef<Path>,
     ) -> Result<Pubkey> {
-        let account = crate::bootstrap::read_account_snapshot_for_pubkey(&path, &pubkey)?;
+        let (account, sha256) =
+            crate::bootstrap::read_account_snapshot_hashed(path.as_ref(), &pubkey)?;
         self.set_account(pubkey, account)?;
+        self.record_snapshot(path.as_ref(), sha256, false);
         Ok(pubkey)
     }
 
@@ -535,14 +993,14 @@ impl World {
 
     pub fn get_sysvar<T>(&self) -> T
     where
-        T: solana_sysvar::Sysvar + solana_sysvar_id::SysvarId + serde::de::DeserializeOwned,
+        T: solana_sysvar::Sysvar + solana_sysvar_id::SysvarId + wincode::DeserializeOwned<Dst = T>,
     {
         self.svm.get_sysvar::<T>()
     }
 
     pub fn set_sysvar<T>(&mut self, sysvar: &T)
     where
-        T: solana_sysvar::Sysvar + solana_sysvar_id::SysvarId + solana_sysvar::SysvarSerialize,
+        T: solana_sysvar::Sysvar + solana_sysvar_id::SysvarId + wincode::Serialize<Src = T>,
     {
         self.svm.set_sysvar(sysvar);
         self.svm.expire_blockhash();
@@ -620,6 +1078,37 @@ impl World {
         Ok(pubkey)
     }
 
+    /// Allocates `space` zeroed, rent-exempt bytes at `pubkey`, owned by
+    /// `owner`, for that program's initializer to fill: the account a client
+    /// creates before calling a native program. An existing account is refused,
+    /// since allocating over it would drop what it holds.
+    pub fn program_account(
+        &mut self,
+        pubkey: Pubkey,
+        owner: Pubkey,
+        space: usize,
+    ) -> Result<Pubkey> {
+        if let Some(account) = self.get_account(&pubkey) {
+            if account.lamports > 0 || !account.data.is_empty() {
+                bail!(
+                    "{pubkey} already holds {} bytes owned by {}: allocating it for {owner} would drop them. Use an unused address",
+                    account.data.len(),
+                    account.owner
+                );
+            }
+        }
+        self.set_account(
+            pubkey,
+            Account {
+                lamports: self.svm.minimum_balance_for_rent_exemption(space),
+                data: vec![0; space],
+                owner,
+                ..Default::default()
+            },
+        )?;
+        Ok(pubkey)
+    }
+
     pub fn spl_token_2022_mint(
         &mut self,
         pubkey: Pubkey,
@@ -639,6 +1128,11 @@ impl World {
         Ok(pubkey)
     }
 
+    /// Creates or overwrites an SPL Token account of `mint` holding `amount`, and
+    /// moves the mint's supply by the change in this account's balance, so the
+    /// tokens it holds are tokens the mint issued. Create the mint first. An
+    /// existing token account of another mint is refused: its tokens would
+    /// vanish while that mint's supply still counted them.
     pub fn spl_token_account(
         &mut self,
         pubkey: Pubkey,
@@ -646,6 +1140,56 @@ impl World {
         authority: Pubkey,
         amount: u64,
     ) -> Result<Pubkey> {
+        if pubkey == mint {
+            bail!("{pubkey} is the mint itself: a token account of it needs its own address");
+        }
+        let occupied = self
+            .get_account(&pubkey)
+            .filter(|account| !account.data.is_empty());
+        if let Some(account) = &occupied {
+            if account.owner != token_program_id() || account.data.len() != SPL_TOKEN_ACCOUNT_LEN {
+                bail!(
+                    "{pubkey} already holds {} bytes owned by {}, not an SPL Token account: funding it would overwrite them. Use an unused address",
+                    account.data.len(),
+                    account.owner
+                );
+            }
+        }
+        let existing = occupied;
+        if let Some(account) = &existing {
+            let held_mint = Pubkey::try_from(&account.data[0..32]).expect("32 bytes");
+            if held_mint != mint {
+                bail!(
+                    "{pubkey} is already a token account of mint {held_mint}: funding it as a token account of {mint} would drop tokens {held_mint} still counts in its supply. Use another address"
+                );
+            }
+        }
+        let previous = existing
+            .map(|account| u64::from_le_bytes(account.data[64..72].try_into().expect("8 bytes")))
+            .unwrap_or(0);
+        let mut mint_account = self
+            .get_account(&mint)
+            .filter(|account| {
+                account.owner == token_program_id()
+                    && account.data.len() == SPL_MINT_LEN
+                    && account.data[45] == 1
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "mint {mint} is not an initialized SPL Token mint: create it with `spl_mint` before funding a token account of it"
+                )
+            })?;
+        let supply = u64::from_le_bytes(mint_account.data[36..44].try_into().expect("8 bytes"));
+        let supply = supply
+            .checked_sub(previous)
+            .and_then(|rest| rest.checked_add(amount))
+            .ok_or_else(|| {
+                anyhow!(
+                    "funding token account {pubkey} with {amount} overflows mint {mint}'s supply"
+                )
+            })?;
+        mint_account.data[36..44].copy_from_slice(&supply.to_le_bytes());
+        self.set_account(mint, mint_account)?;
         self.set_account(
             pubkey,
             Account {
@@ -658,17 +1202,41 @@ impl World {
         Ok(pubkey)
     }
 
+    /// Creates `owner`'s SPL Token associated token account for `mint`, holding `amount`, at the
+    /// address the ATA program derives, and returns that address.
+    pub fn spl_associated_token_account(
+        &mut self,
+        owner: Pubkey,
+        mint: Pubkey,
+        amount: u64,
+    ) -> Result<Pubkey> {
+        let address = associated_token_address(&owner, &mint, &token_program_id());
+        self.spl_token_account(address, mint, owner, amount)
+    }
+
     pub fn add_service(&mut self, service: impl Service + 'static) {
         self.services.push(Box::new(service));
     }
 
     pub fn tick_services(&mut self) {
-        let mut services = std::mem::take(&mut self.services);
-        for service in &mut services {
-            service.tick(self);
-            self.service_tick_count = self.service_tick_count.saturating_add(1);
+        for ordinal in 0..self.services.len() {
+            self.tick_service(ordinal);
         }
+    }
+
+    pub fn service_count(&self) -> usize {
+        self.services.len()
+    }
+
+    /// Run one service, by the order it was added in, and return its name.
+    pub fn tick_service(&mut self, ordinal: usize) -> &'static str {
+        let mut services = std::mem::take(&mut self.services);
+        let service = &mut services[ordinal];
+        service.tick(self);
+        let name = service.name();
+        self.service_tick_count = self.service_tick_count.saturating_add(1);
         self.services = services;
+        name
     }
 
     pub fn service_tick_count(&self) -> u64 {
@@ -706,13 +1274,37 @@ impl<'world> WorldTransactionBuilder<'world> {
             world,
             instructions: Vec::new(),
             label: None,
+            actor: None,
             signer_pubkeys: Vec::new(),
             expectation: TxExpectation::Success,
+            exact_signers: false,
+            fee_payer: None,
         }
+    }
+
+    /// Sign with exactly the signers given (and the fee payer): a signer an
+    /// instruction requires but that was not given is an error, even when the
+    /// World holds its keypair.
+    pub fn exact_signers(mut self) -> Self {
+        self.exact_signers = true;
+        self
+    }
+
+    /// Who pays the transaction fee; admin by default. Needs [`Self::exact_signers`].
+    pub fn fee_payer(mut self, pubkey: Pubkey) -> Self {
+        self.fee_payer = Some(pubkey);
+        self
     }
 
     pub fn instruction(mut self, instruction: Instruction) -> Self {
         self.instructions.push(instruction);
+        self
+    }
+
+    /// Who this transaction is sent as (`"maker"`, `"keeper"`): what an
+    /// Assessment's Coverage names as an exercised actor.
+    pub fn actor(mut self, actor: impl Into<String>) -> Self {
+        self.actor = Some(actor.into());
         self
     }
 
@@ -758,14 +1350,41 @@ impl<'world> WorldTransactionBuilder<'world> {
             world,
             instructions,
             label,
+            actor,
             signer_pubkeys,
             expectation,
+            exact_signers,
+            fee_payer,
         } = self;
-        let outcome = world.process_transaction_outcome_with_selected_signers(
-            &instructions,
-            label.as_deref(),
-            &signer_pubkeys,
-        )?;
+        if fee_payer.is_some() && !exact_signers {
+            bail!(
+                "transaction `{}` names a fee payer without exact_signers()",
+                label.as_deref().unwrap_or("unlabelled")
+            );
+        }
+        let ambient = actor.map(|actor| world.act_as(Some(actor)));
+        let outcome = if exact_signers {
+            world
+                .exact_transaction_signers(
+                    &instructions,
+                    label.as_deref(),
+                    &signer_pubkeys,
+                    fee_payer,
+                )
+                .and_then(|signers| {
+                    world.send_transaction_with_signers(&instructions, label.as_deref(), &signers)
+                })
+        } else {
+            world.process_transaction_outcome_with_selected_signers(
+                &instructions,
+                label.as_deref(),
+                &signer_pubkeys,
+            )
+        };
+        if let Some(ambient) = ambient {
+            world.act_as(ambient);
+        }
+        let outcome = outcome?;
         match expectation {
             TxExpectation::Outcome => Ok(outcome),
             TxExpectation::Success => enforce_expected_success(outcome, label.as_deref()),
@@ -778,10 +1397,16 @@ fn enforce_expected_success(outcome: TxOutcome, label: Option<&str>) -> Result<T
     if outcome.ok {
         Ok(outcome)
     } else {
+        let error = outcome.error.as_deref().unwrap_or("unknown error");
+        // The program's own name for the error leads: `InsufficientFunds`
+        // says what to fix, `Custom(1)` does not.
+        let reason = match outcome.error_name.as_deref() {
+            Some(name) => format!("{name} ({error})"),
+            None => error.to_owned(),
+        };
         Err(anyhow!(
-            "transaction `{}` failed: {}",
-            label.unwrap_or("unlabelled"),
-            outcome.error.as_deref().unwrap_or("unknown error")
+            "transaction `{}` failed: {reason}",
+            label.unwrap_or("unlabelled")
         ))
     }
 }
@@ -815,6 +1440,10 @@ fn account_state_hash(pubkey: &Pubkey, account: &Account) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Lamports the world can airdrop in all: a billion SOL, so a stress test can
+/// fund whales in SOL-denominated protocols.
+const AIRDROP_SUPPLY_LAMPORTS: u64 = 1_000_000_000 * 1_000_000_000;
+
 fn deterministic_admin_keypair() -> Keypair {
     Keypair::new_from_array([0xAD; 32])
 }
@@ -825,11 +1454,391 @@ impl Default for World {
     }
 }
 
+/// The byte lengths of an SPL Token mint and token account.
+const SPL_MINT_LEN: usize = 82;
+const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
+
+/// `path` relative to the working directory (the sim crate, under `cargo run`),
+/// with `/` separators, so a run records it the same on every machine; the
+/// path as given when there is no common ancestor.
+fn relative_to_cwd(path: &Path) -> String {
+    // Lexical, never canonical: a symlinked `.so`, cache directory or crate
+    // is recorded as the path a rerun opens, not where it pointed this time.
+    // A relative path is kept as given, so it resolves from the crate's real
+    // directory exactly as the kernel resolved it from this working directory.
+    if path.is_relative() {
+        let given = path.to_string_lossy().replace('\\', "/");
+        return given.strip_prefix("./").map(str::to_owned).unwrap_or(given);
+    }
+    let given = path.to_string_lossy().replace('\\', "/");
+    let Ok(cwd) = std::env::current_dir() else {
+        return given;
+    };
+    let base: Vec<_> = cwd.components().collect();
+    let parts: Vec<_> = path.components().collect();
+    let common = base
+        .iter()
+        .zip(&parts)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut segments: Vec<String> = vec!["..".to_owned(); base.len() - common];
+    segments.extend(
+        parts[common..]
+            .iter()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+    );
+    if segments.is_empty() {
+        ".".to_owned()
+    } else {
+        segments.join("/")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_world_records_every_sweep_axis_it_is_asked_for() {
+        let mut world = World::default();
+        world.record_parameter("taker_funding_pct", 150.0);
+        assert!(world.sweep_axes_read().is_empty());
+        assert_eq!(world.sweep_value("taker_funding_pct"), Some(150.0));
+        assert_eq!(world.sweep_value("misspelt"), None);
+        assert_eq!(world.sweep_axes_read(), ["misspelt", "taker_funding_pct"]);
+
+        let mut world = World::default();
+        world.record_parameter("shock", 1.0);
+        world.record_parameter("liquidity", 2.0);
+        assert_eq!(world.iteration_parameters()["shock"], 1.0);
+        assert!(
+            world.sweep_axes_read().is_empty(),
+            "reading the map vouches for no axis, so an unread one is still caught"
+        );
+    }
+
+    #[test]
+    fn a_required_transaction_that_fails_names_the_program_error_first() {
+        let named = super::TxOutcome {
+            error: Some("InstructionError(0, Custom(1))".to_owned()),
+            error_name: Some("TokenError::InsufficientFunds".to_owned()),
+            ..Default::default()
+        };
+        let err =
+            super::enforce_expected_success(named, Some("genesis make_offer[ana]")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "transaction `genesis make_offer[ana]` failed: TokenError::InsufficientFunds (InstructionError(0, Custom(1)))"
+        );
+        let unnamed = super::TxOutcome {
+            error: Some("InstructionError(0, Custom(9))".to_owned()),
+            ..Default::default()
+        };
+        let err = super::enforce_expected_success(unnamed, Some("deposit")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "transaction `deposit` failed: InstructionError(0, Custom(9))"
+        );
+    }
+
+    #[test]
+    fn a_program_account_is_zeroed_rent_exempt_and_never_allocated_twice() {
+        use super::*;
+        let mut world = World::default();
+        let key = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        world.program_account(key, program, 49).unwrap();
+        let account = world.get_account(&key).unwrap();
+        assert_eq!(account.owner, program);
+        assert_eq!(account.data, vec![0u8; 49]);
+        assert_eq!(
+            account.lamports,
+            world.svm.minimum_balance_for_rent_exemption(49)
+        );
+        let err = world.program_account(key, program, 49).unwrap_err();
+        assert!(err.to_string().contains("already holds 49 bytes"), "{err}");
+    }
+
+    #[test]
+    fn a_token_account_is_not_a_mint_and_keeps_its_mint() {
+        let mut world = World::default();
+        let authority = Pubkey::new_unique();
+        let mint_a = world
+            .spl_mint(Pubkey::new_unique(), authority, 0, 6)
+            .unwrap();
+        let mint_b = world
+            .spl_mint(Pubkey::new_unique(), authority, 0, 6)
+            .unwrap();
+        let account = world
+            .spl_token_account(Pubkey::new_unique(), mint_a, authority, 100)
+            .unwrap();
+
+        let error = world
+            .spl_token_account(account, mint_b, authority, 50)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("already a token account of mint"),
+            "{error}"
+        );
+
+        let error = world
+            .spl_token_account(Pubkey::new_unique(), account, authority, 1)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not an initialized SPL Token mint"),
+            "a 165-byte token account is not a mint: {error}"
+        );
+        assert_eq!(
+            world.get_account(&account).unwrap().data[64..72],
+            100u64.to_le_bytes(),
+            "the refused calls left the account as it was"
+        );
+
+        for destination in [mint_a, mint_b] {
+            let error = world
+                .spl_token_account(destination, mint_a, authority, 100)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("mint itself")
+                    || error.to_string().contains("not an SPL Token account"),
+                "{error}"
+            );
+            assert_eq!(
+                world.get_account(&destination).unwrap().data.len(),
+                SPL_MINT_LEN,
+                "a mint is never overwritten as a token account"
+            );
+        }
+    }
+
+    #[test]
+    fn funding_a_token_account_issues_its_tokens_from_the_mint() {
+        let mut world = World::default();
+        let authority = Pubkey::new_unique();
+        let mint = world
+            .spl_mint(Pubkey::new_unique(), authority, 500, 6)
+            .unwrap();
+        let supply = |world: &World| {
+            u64::from_le_bytes(
+                world.get_account(&mint).unwrap().data[36..44]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+
+        let ata = world
+            .spl_associated_token_account(Pubkey::new_unique(), mint, 1_000)
+            .unwrap();
+        assert_eq!(supply(&world), 1_500);
+
+        world.spl_token_account(ata, mint, authority, 400).unwrap();
+        assert_eq!(
+            supply(&world),
+            900,
+            "overwriting moves supply by the change"
+        );
+
+        let error = world
+            .spl_associated_token_account(Pubkey::new_unique(), Pubkey::new_unique(), 1)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("create it with `spl_mint`"),
+            "{error}"
+        );
+    }
+
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_program_is_recorded_as_the_link_not_its_target() {
+        let dir = std::env::temp_dir().join(format!("riptide-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let so = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/programs/sbpf_v3_noop.so"
+        );
+        let link = dir.join("current.so");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(so, &link).expect("symlink");
+        let mut world = World::default();
+        let program_id = Pubkey::new_unique();
+        world.add_program_from_so(program_id, &link).expect("loads");
+        let path = world.loaded_programs()[&program_id.to_string()]
+            .path
+            .clone();
+        assert!(path.ends_with("/current.so"), "{path}");
+
+        // A symlinked directory is kept too: repointing it changes what a rerun loads.
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).expect("real dir");
+        std::fs::copy(so, real.join("pool.so")).expect("copy");
+        let linked = dir.join("deploy");
+        let _ = std::fs::remove_file(&linked);
+        std::os::unix::fs::symlink(&real, &linked).expect("dir symlink");
+        let other = Pubkey::new_unique();
+        world
+            .add_program_from_so(other, linked.join("pool.so"))
+            .expect("loads");
+        let path = world.loaded_programs()[&other.to_string()].path.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(path.ends_with("/deploy/pool.so"), "{path}");
+    }
+
+    #[test]
+    fn a_loaded_program_is_recorded_with_its_bytes_hash_and_a_portable_path() {
+        let so = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fixtures/programs/sbpf_v3_noop.so"
+        );
+        let bytes = std::fs::read(so).expect("fixture program");
+        let mut world = World::default();
+        let program_id = Pubkey::new_unique();
+        world.add_program_from_so(program_id, so).expect("loads");
+        let program = &world.loaded_programs()[&program_id.to_string()];
+        assert_eq!(program.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert!(!program.path.starts_with('/'), "{}", program.path);
+        assert!(
+            program.path.ends_with("fixtures/programs/sbpf_v3_noop.so"),
+            "{}",
+            program.path
+        );
+    }
     use borsh::{BorshDeserialize, BorshSerialize};
     use solana_system_interface::instruction::transfer;
+
+    #[test]
+    fn an_outcome_names_the_program_instructions_it_sent_whatever_its_label() {
+        let program = Pubkey::new_unique();
+        let mut world = World::new(program);
+        world.name_instructions_with(|data| data.starts_with(&[7, 7]).then_some("deposit"));
+        let admin = world.admin_pubkey();
+        let deposit = Instruction::new_with_bytes(program, &[7, 7, 1], Vec::new());
+        let unknown = Instruction::new_with_bytes(program, &[9, 9], Vec::new());
+        let elsewhere = transfer(&admin, &Pubkey::new_unique(), 1);
+
+        let outcome = world
+            .transaction()
+            .instruction(elsewhere)
+            .instruction(deposit)
+            .instruction(unknown)
+            .label("crowd_contribute")
+            .record_outcome()
+            .send()
+            .unwrap();
+
+        assert_eq!(outcome.instructions, vec!["deposit".to_string()]);
+    }
+
+    #[test]
+    fn an_outcome_records_who_it_was_sent_as() {
+        let mut world = World::default();
+        let admin = world.admin_pubkey();
+        let send = |world: &mut World, actor: Option<&str>| {
+            let builder = world
+                .transaction()
+                .instruction(transfer(&admin, &Pubkey::new_unique(), 1_000_000))
+                .record_outcome();
+            match actor {
+                Some(actor) => builder.actor(actor).send(),
+                None => builder.send(),
+            }
+            .unwrap()
+            .actor
+        };
+
+        assert_eq!(send(&mut world, None), None);
+        assert_eq!(send(&mut world, Some("maker")).as_deref(), Some("maker"));
+        world.act_as(Some("backer_a".into()));
+        assert_eq!(send(&mut world, None).as_deref(), Some("backer_a"));
+        assert_eq!(send(&mut world, Some("maker")).as_deref(), Some("maker"));
+        assert_eq!(
+            send(&mut world, None).as_deref(),
+            Some("backer_a"),
+            "an explicit actor is restored after"
+        );
+    }
+
+    fn world_with_data(data: Vec<u8>) -> (World, Pubkey) {
+        let mut world = World::default();
+        let address = Pubkey::new_unique();
+        world
+            .set_account(
+                address,
+                Account {
+                    lamports: 1_000_000,
+                    data,
+                    owner: Pubkey::new_unique(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        (world, address)
+    }
+
+    #[test]
+    fn read_uint_reads_little_endian_fields_of_any_width() {
+        let mut data = vec![0xAA; 8];
+        data.extend_from_slice(&500u16.to_le_bytes());
+        data.extend_from_slice(&u64::MAX.to_le_bytes());
+        data.extend_from_slice(&(u128::MAX - 7).to_le_bytes());
+        let (world, address) = world_with_data(data);
+
+        assert_eq!(world.read_uint(&address, 8, 2), Some(500));
+        assert_eq!(world.read_uint(&address, 10, 8), Some(u64::MAX as u128));
+        assert_eq!(world.read_uint(&address, 18, 16), Some(u128::MAX - 7));
+        assert_eq!(world.read_uint(&address, 0, 1), Some(0xAA));
+    }
+
+    #[test]
+    fn read_int_sign_extends_narrow_fields() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&(-3i16).to_le_bytes());
+        data.extend_from_slice(&i64::MIN.to_le_bytes());
+        data.extend_from_slice(&7i32.to_le_bytes());
+        data.extend_from_slice(&i128::MIN.to_le_bytes());
+        let (world, address) = world_with_data(data);
+
+        assert_eq!(world.read_int(&address, 0, 2), Some(-3));
+        assert_eq!(world.read_int(&address, 2, 8), Some(i64::MIN as i128));
+        assert_eq!(world.read_int(&address, 10, 4), Some(7));
+        assert_eq!(world.read_int(&address, 14, 16), Some(i128::MIN));
+    }
+
+    #[test]
+    fn read_uint_is_none_past_the_data_a_missing_account_or_a_bad_width() {
+        let (world, address) = world_with_data(vec![1, 2, 3]);
+        assert_eq!(world.read_uint(&address, 2, 2), None);
+        assert_eq!(world.read_uint(&address, usize::MAX, 2), None);
+        assert_eq!(world.read_uint(&address, 0, 0), None);
+        assert_eq!(world.read_uint(&address, 0, 17), None);
+        assert_eq!(world.read_int(&address, 0, 0), None);
+        assert_eq!(world.read_uint(&Pubkey::new_unique(), 0, 1), None);
+    }
+
+    #[test]
+    fn airdrop_funds_a_whale() {
+        let mut world = World::default();
+        let whale = Pubkey::new_unique();
+        let million_sol = 1_000_000 * 1_000_000_000;
+        world.airdrop(&whale, million_sol).unwrap();
+        world.airdrop(&Pubkey::new_unique(), million_sol).unwrap();
+        assert_eq!(world.svm().get_balance(&whale), Some(million_sol));
+    }
+
+    #[test]
+    fn airdrop_failure_names_the_reason_not_the_metadata() {
+        let mut world = World::default();
+        let error = world
+            .airdrop(&Pubkey::new_unique(), u64::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("insufficient lamports"), "{error}");
+        assert!(!error.contains("FailedTransactionMetadata"), "{error}");
+    }
 
     #[test]
     fn process_transaction_records_success() {
@@ -980,6 +1989,106 @@ mod tests {
             Some("builder_raw_outcome")
         );
         assert!(!world.tx_log()[0].expected_error);
+    }
+
+    #[test]
+    fn exact_signing_refuses_a_seat_it_was_not_given_even_with_the_keypair_registered() {
+        let mut world = World::default();
+        let ana = world.register_keypair(Keypair::new_from_array([6; 32]));
+        let recipient = Pubkey::new_unique();
+        world.airdrop(&ana, 1_000_000_000).unwrap();
+        world.airdrop(&recipient, 1_000_000_000).unwrap();
+
+        let error = world
+            .transaction()
+            .label("ana_pays")
+            .instruction(transfer(&ana, &recipient, 7))
+            .exact_signers()
+            .send()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("needs") && error.contains("not among the signers given"),
+            "{error}"
+        );
+        assert!(world.tx_log().is_empty());
+
+        // The same transaction without exact signing fills the seat from the registry.
+        assert!(
+            world
+                .transaction()
+                .instruction(transfer(&ana, &recipient, 7))
+                .send()
+                .unwrap()
+                .ok
+        );
+    }
+
+    #[test]
+    fn the_same_transaction_sent_twice_lands_twice() {
+        let mut world = World::default();
+        let ana = world.register_keypair(Keypair::new_from_array([9; 32]));
+        let recipient = Pubkey::new_unique();
+        world.airdrop(&ana, 1_000_000_000).unwrap();
+        world.airdrop(&recipient, 1_000_000_000).unwrap();
+        let before = world.get_account(&recipient).unwrap().lamports;
+
+        for _ in 0..2 {
+            let outcome = world
+                .transaction()
+                .instruction(transfer(&ana, &recipient, 7))
+                .signer(ana)
+                .send()
+                .unwrap();
+            assert!(outcome.ok, "{:?}", outcome.error);
+        }
+        assert_eq!(world.get_account(&recipient).unwrap().lamports, before + 14);
+    }
+
+    #[test]
+    fn exact_signing_sends_with_the_given_signers_and_fee_payer() {
+        let mut world = World::default();
+        let ana = world.register_keypair(Keypair::new_from_array([7; 32]));
+        let ben = world.register_keypair(Keypair::new_from_array([8; 32]));
+        let recipient = Pubkey::new_unique();
+        for pubkey in [ana, ben, recipient] {
+            world.airdrop(&pubkey, 1_000_000_000).unwrap();
+        }
+        let admin_before = world.get_account(&world.admin_pubkey()).unwrap().lamports;
+        let ben_before = world.get_account(&ben).unwrap().lamports;
+
+        let outcome = world
+            .transaction()
+            .instruction(transfer(&ana, &recipient, 7))
+            .signer(ana)
+            .fee_payer(ben)
+            .exact_signers()
+            .send()
+            .unwrap();
+        assert!(outcome.ok);
+        assert_eq!(
+            world.get_account(&world.admin_pubkey()).unwrap().lamports,
+            admin_before
+        );
+        assert!(
+            world.get_account(&ben).unwrap().lamports < ben_before,
+            "ben paid the fee"
+        );
+
+        // A signer no instruction requires is refused, not silently added.
+        let error = world
+            .transaction()
+            .instruction(transfer(&ana, &recipient, 7))
+            .signer(ana)
+            .signer(ben)
+            .exact_signers()
+            .send()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no instruction requires that signer"),
+            "{error}"
+        );
     }
 
     #[test]

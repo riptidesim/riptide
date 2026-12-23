@@ -12,6 +12,7 @@ import type {
   ReadinessGateDefinition,
   ReadinessVerdictDefinition,
 } from "./corpus.js";
+import { compareCodePoints } from "../compare.js";
 
 export interface RenderReadinessMarkdownOptions {
   title?: string;
@@ -41,7 +42,16 @@ export function renderReadinessMarkdown(
   );
   lines.push(`- Status: ${report.support.status}`);
   lines.push(`- Next level: ${next ? `${next.id} - ${next.name}` : "none"}`);
-  lines.push(`- E2E evidence kind: ${report.support.e2eKind}`);
+  lines.push("");
+
+  lines.push(heading(level + 1, "Next Actions"));
+  if (report.nextActions.length === 0) {
+    lines.push("- next action: none; every pipeline stage has an output.");
+  } else {
+    for (const action of report.nextActions) {
+      lines.push(`- next action (${action.layer}): ${action.action}`);
+    }
+  }
   lines.push("");
 
   lines.push(heading(level + 1, "Missing Inputs"));
@@ -64,47 +74,8 @@ export function renderReadinessMarkdown(
   }
   lines.push("");
 
-  lines.push(heading(level + 1, "Next Actions"));
-  if (report.nextActions.length === 0) {
-    lines.push("- next action: Record the observed support level and evidence paths.");
-  } else {
-    for (const action of report.nextActions) {
-      lines.push(`- next action (${action.layer}): ${action.action}`);
-    }
-  }
-  lines.push("");
-
   lines.push(heading(level + 1, "Evidence"));
   for (const evidence of report.evidence) lines.push(evidenceLine(evidence));
-  lines.push("");
-
-  lines.push(heading(level + 1, "Slices"));
-  if (report.slices.length === 0) {
-    lines.push("- No validated slice is present in this report.");
-  } else {
-    for (const slice of report.slices) {
-      lines.push(
-        `- ${slice.name}: ${slice.class}, observed ${slice.currentLevel}, target ${slice.supportLevelTarget}`
-      );
-      for (const evidence of slice.evidence) {
-        lines.push(`  - ${evidenceLine(evidence).slice(2)}`);
-      }
-      for (const boundary of slice.boundaries) {
-        lines.push(`  - boundary: ${boundary}`);
-      }
-    }
-  }
-  lines.push("");
-
-  lines.push(heading(level + 1, "Not Currently Wired"));
-  lines.push(
-    "- Campaign execution is not currently wired into readiness; L7 checks input presence only."
-  );
-  if (report.slices.length === 0) {
-    lines.push(
-      "- Risk-slice coverage is not currently wired until a valid repo-local .riptide/slices/<name>.toml and matching run evidence are present."
-    );
-  }
   lines.push("");
 
   lines.push(heading(level + 1, "Boundaries"));
@@ -343,7 +314,7 @@ function countSummary(values: string[]): string {
   const counts = new Map<string, number>();
   for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
   return [...counts.entries()]
-    .sort(([left], [right]) => compareStrings(left, right))
+    .sort(([left], [right]) => compareCodePoints(left, right))
     .map(([value, count]) => `${value}=${count}`)
     .join(", ");
 }
@@ -359,6 +330,3 @@ function summarizeList(values: string[], max = 4): string {
   return remaining > 0 ? `${head}, ... (+${remaining} more)` : head;
 }
 
-function compareStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}

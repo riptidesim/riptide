@@ -230,3 +230,22 @@ function emptyFamily(completedRuns: number): CampaignSummaryJson["scenario_famil
     min_tvl_observed: 2000
   };
 }
+
+test("workspaceRelative roots at a real repository, not at an empty .git directory above it", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const { workspaceRelative } = await import("../src/assess/model.js");
+  const parent = await mkdtemp(path.join(os.tmpdir(), "riptide-repo-root-"));
+  const target = path.join(parent, "protocol", ".riptide");
+  await mkdir(target, { recursive: true });
+  await mkdir(path.join(parent, ".git"));
+  const outside = path.join(parent, "elsewhere");
+  await mkdir(outside);
+
+  assert.equal(workspaceRelative(target, outside), ".riptide", "an empty .git directory is not a repository");
+
+  await writeFile(path.join(parent, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+  assert.equal(workspaceRelative(target, outside), "protocol/.riptide");
+
+  await writeFile(path.join(parent, "protocol", ".git"), "gitdir: ../.git/worktrees/protocol\n", "utf8");
+  assert.equal(workspaceRelative(target, outside), ".riptide", "a .git file marks a worktree root");
+});

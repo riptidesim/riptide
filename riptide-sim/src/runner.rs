@@ -12,6 +12,7 @@ use solana_sdk::pubkey::Pubkey;
 use crate::{
     firing::{FiringCheck, FiringCheckOutcome, FiringCheckReport, FiringResult},
     rng::{seed_from_hex, seed_to_hex},
+    world::{LoadedProgram, LoadedSnapshot},
     TxOutcome, World,
 };
 
@@ -49,6 +50,12 @@ pub trait RiptideSimulation: Default {
     /// can name accounts the sim created.
     fn __riptide_violations(&mut self) -> Vec<FiringCheck> {
         Vec::new()
+    }
+
+    /// Judge the invariants checked after every flow step, declared by a
+    /// `#[check]` method, once flow `step` and the services after it have run.
+    fn __riptide_check_step(&mut self, _step: u64) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -210,6 +217,9 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
     pub fn run(&self) -> Result<()> {
         let mut artifact = GuidedSimRunArtifact::new(&self.config);
         let mut first_error: Option<String> = None;
+        let mut programs: BTreeMap<String, LoadedProgram> = BTreeMap::new();
+        let mut snapshots: BTreeMap<String, LoadedSnapshot> = BTreeMap::new();
+        let mut program_changed = false;
         let mut metrics_artifact_filename: Option<PathBuf> = None;
 
         let sweeping = self.config.sweep.is_some();
@@ -230,16 +240,33 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 iteration,
                 seed_to_hex(&seed)
             );
+            let coordinate = sweep_point
+                .iter()
+                .flatten()
+                .map(|(name, value)| format!(" at {name}={value}"))
+                .collect::<String>();
             let report = self.run_iteration(iteration, seed, sweep_point);
+            artifact.evidence.instructions |= report.names_instructions;
+            // One program id, one set of bytes: a .so rebuilt mid-run would
+            // mix results from two programs into one surface.
+            let changed = merge_programs(&mut programs, &report.programs)
+                .or_else(|| merge_snapshots(&mut snapshots, &report.snapshots));
+            if let Some(changed) = changed {
+                artifact.iterations.push(report.artifact);
+                first_error = Some(changed);
+                program_changed = true;
+                break;
+            }
             if metrics_artifact_filename.is_none() {
                 metrics_artifact_filename = report.metrics_artifact_filename.clone();
             }
             if let Some(error) = &report.error {
                 eprintln!(
-                    "riptide sim failure iteration={} seed={}",
+                    "riptide sim failure iteration={} seed={}{coordinate}",
                     iteration,
                     seed_to_hex(&seed)
                 );
+                eprintln!("riptide sim iteration_error {}", error.replace('\n', " "));
                 if artifact.retained_failing_seed.is_none() {
                     artifact.retained_failing_seed = Some(seed_to_hex(&seed));
                 }
@@ -254,7 +281,26 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             artifact.iterations.push(report.artifact);
         }
 
+        artifact.programs = programs
+            .into_iter()
+            .map(|(program_id, program)| GuidedSimProgramArtifact {
+                program_id,
+                path: program.path,
+                sha256: program.sha256,
+            })
+            .collect();
+        artifact.snapshots = snapshots
+            .into_values()
+            .map(|snapshot| GuidedSimSnapshotArtifact {
+                path: snapshot.path,
+                sha256: snapshot.sha256,
+            })
+            .collect();
         artifact.finalize();
+        // A sweep cut short by a changed program did not run to completion.
+        if program_changed {
+            artifact.status = "failed".to_owned();
+        }
         if let Some(out_dir) = &self.config.out_dir {
             write_run_artifact(out_dir, &artifact)?;
         } else if let Some(filename) = metrics_artifact_filename {
@@ -275,6 +321,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
     ) -> IterationRun {
         let mut simulation = T::default();
         simulation.world().set_rng_seed(seed);
+        let swept = sweep_point.is_some();
         if let Some(coordinate) = sweep_point {
             // Inject every axis value of the active sweep coordinate before
             // init/flows so flows can read each via `world.sweep_value(name)`,
@@ -356,6 +403,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                     expected_errors: 0,
                     unexpected_errors: 0,
                     failure_message: None,
+                    metrics_after: BTreeMap::new(),
                 });
                 let trace_idx = flow_trace.len() - 1;
                 active_trace_idx.set(Some(trace_idx));
@@ -363,7 +411,19 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 let name = flow.name.to_owned();
                 *flow_counts.entry(name).or_insert(0) += 1;
                 dispatched_flows = dispatched_flows.saturating_add(1);
-                if let Err(run_error) = simulation.__riptide_dispatch_flow(idx) {
+                // Judged right after the flow and again after each service, so
+                // a break one service makes and the next repairs is still seen.
+                let stepped = simulation.__riptide_dispatch_flow(idx).and_then(|()| {
+                    simulation.world().set_step_check_after(None);
+                    simulation.__riptide_check_step(step_index)?;
+                    for ordinal in 0..simulation.world().service_count() {
+                        let service = simulation.world().tick_service(ordinal);
+                        simulation.world().set_step_check_after(Some(service));
+                        simulation.__riptide_check_step(step_index)?;
+                    }
+                    Ok(())
+                });
+                if let Err(run_error) = stepped {
                     let failure_message = format!("{run_error:#}");
                     finalize_flow_trace_step(
                         &mut flow_trace[trace_idx],
@@ -382,7 +442,6 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                     active_trace_idx.set(None);
                     return Err(run_error);
                 }
-                simulation.world().tick_services();
                 finalize_flow_trace_step(
                     &mut flow_trace[trace_idx],
                     simulation.world(),
@@ -416,11 +475,11 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         match result {
             Ok(Ok(())) => {
                 if self.config.debug {
-                    dump_tx_log(simulation.world());
+                    dump_tx_log(simulation.world(), &flow_trace);
                 }
             }
             Ok(Err(run_error)) => {
-                dump_tx_log(simulation.world());
+                dump_tx_log(simulation.world(), &flow_trace);
                 error = Some(format!("{run_error:#}"));
             }
             Err(payload) => {
@@ -450,7 +509,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                         ));
                     }
                 }
-                dump_tx_log(simulation.world());
+                dump_tx_log(simulation.world(), &flow_trace);
                 panic = true;
                 error = Some(panic_error);
             }
@@ -485,9 +544,19 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             .flatten()
             .map(PathBuf::from);
         let parameters = world.iteration_parameters().clone();
+        let sweep_axes_read = swept.then(|| world.sweep_axes_read());
+        let recipe_sweep_values = swept.then(|| world.recipe_sweep_values());
         let metrics = world.iteration_metrics().clone();
         let invariant_fires = world.iteration_invariant_fires().to_vec();
+        let invariant_steps = world.iteration_invariant_steps().to_vec();
+        let step_checked_invariants = world.iteration_step_checked().to_vec();
+        let skipped = world.iteration_skips().clone();
+        let skip_reasons = world.iteration_skip_reasons();
+        let trigger_observations = world.iteration_trigger_observations();
+        let programs = world.loaded_programs().clone();
+        let snapshots = world.loaded_snapshots().clone();
         let tx_log = world.tx_log().to_vec();
+        let names_instructions = world.names_instructions();
         let status = if panic {
             "panic"
         } else if error.is_some() {
@@ -500,6 +569,9 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         IterationRun {
             error: error.clone(),
             metrics_artifact_filename,
+            names_instructions,
+            programs,
+            snapshots,
             artifact: GuidedSimIterationArtifact {
                 iteration,
                 seed: seed_to_hex(&seed),
@@ -515,8 +587,15 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
                 error,
                 panic,
                 parameters,
+                sweep_axes_read,
+                recipe_sweep_values,
                 metrics,
                 invariant_fires,
+                invariant_steps,
+                step_checked_invariants,
+                skipped,
+                skip_reasons,
+                trigger_observations,
             },
         }
     }
@@ -537,6 +616,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             .into_iter()
             .map(|check| check.invariant)
             .collect::<Vec<_>>();
+        let fired_in_flows = baseline.world().iteration_invariant_fires().to_vec();
         baseline.world().clear_invariant_fires();
         // Another invariant may already fail here; only recorded fires count.
         let _ = run_end(&mut baseline);
@@ -546,7 +626,8 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
             .enumerate()
             .map(|(index, invariant)| {
                 let quiet = !fire_without_injection.contains(&invariant);
-                self.fire(seed, index, invariant, quiet)
+                let judged_in_flow = fired_in_flows.contains(&invariant);
+                self.fire(seed, index, invariant, quiet, judged_in_flow)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(FiringCheckReport {
@@ -595,6 +676,7 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         index: usize,
         invariant: String,
         quiet_without_injection: bool,
+        judged_in_flow: bool,
     ) -> Result<FiringCheckOutcome> {
         let mut simulation = self.reach_end(seed)?;
         let check = simulation
@@ -628,6 +710,16 @@ impl<T: RiptideSimulation> SimulationRunner<T> {
         let end = run_end(&mut simulation);
         if fires(&mut simulation, &invariant) {
             return Ok(outcome(FiringResult::Fired, None));
+        }
+        if judged_in_flow {
+            return Ok(outcome(
+                FiringResult::DidNotFire,
+                Some(
+                    "a flow records this invariant's fire, but the injection lands after the flows: \
+                     record its baseline as a metric in the flow and judge it in the end-of-run check"
+                        .to_owned(),
+                ),
+            ));
         }
         // An end that fails without recording any fire checks its invariants
         // some other way than `run_expression_invariants`.
@@ -746,6 +838,34 @@ struct IterationRun {
     artifact: GuidedSimIterationArtifact,
     error: Option<String>,
     metrics_artifact_filename: Option<PathBuf>,
+    names_instructions: bool,
+    programs: BTreeMap<String, LoadedProgram>,
+    snapshots: BTreeMap<String, LoadedSnapshot>,
+}
+
+/// An account snapshot file the run started from, the same in every iteration.
+#[derive(Debug, Serialize)]
+struct GuidedSimSnapshotArtifact {
+    path: String,
+    sha256: String,
+}
+
+/// A program the run executed, the same in every iteration.
+#[derive(Debug, Serialize)]
+struct GuidedSimProgramArtifact {
+    program_id: String,
+    path: String,
+    sha256: String,
+}
+
+/// What a run's transaction outcomes can evidence, so a reader tells "nothing
+/// was sent" from "this run could not say": `instructions` when a namer was
+/// registered, `actors` always for this runtime (persona steps and `.actor`
+/// tag every outcome they send).
+#[derive(Debug, Default, Serialize)]
+struct GuidedSimEvidence {
+    instructions: bool,
+    actors: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -758,12 +878,17 @@ struct GuidedSimRunArtifact {
     base_seed: String,
     retained_failing_seed: Option<String>,
     totals: GuidedSimTotals,
+    evidence: GuidedSimEvidence,
+    /// Every program loaded from a `.so`, sorted by program id.
+    programs: Vec<GuidedSimProgramArtifact>,
+    /// Every account snapshot file loaded, sorted by path.
+    snapshots: Vec<GuidedSimSnapshotArtifact>,
     iterations: Vec<GuidedSimIterationArtifact>,
-    /// True when this artifact came from a parameter sweep. Not serialized:
-    /// it only governs the terminal-status rule (a sweep that ran to
-    /// completion is `passed` even though individual cells failed).
-    #[serde(skip)]
-    swept: bool,
+    /// The axes this run swept, in declared order; empty outside a sweep.
+    /// A sweep that ran to completion is `passed` even though cells failed,
+    /// so a reader tells a sweep from one run by this, not by `parameters`
+    /// (which a flow may record in any run).
+    sweep_axes: Vec<String>,
 }
 
 impl GuidedSimRunArtifact {
@@ -780,8 +905,18 @@ impl GuidedSimRunArtifact {
             base_seed: seed_to_hex(&config.seed),
             retained_failing_seed: None,
             totals: GuidedSimTotals::default(),
+            evidence: GuidedSimEvidence {
+                instructions: false,
+                actors: true,
+            },
+            programs: Vec::new(),
+            snapshots: Vec::new(),
             iterations: Vec::new(),
-            swept: config.sweep.is_some(),
+            sweep_axes: config
+                .sweep
+                .as_ref()
+                .map(|sweep| sweep.axes.iter().map(|axis| axis.name.clone()).collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -815,7 +950,7 @@ impl GuidedSimRunArtifact {
         // A sweep that ran to completion is `passed`: failing cells are the
         // recorded signal, not a run abort. Outside a sweep, a retained failing
         // seed means the run stopped on first failure.
-        self.status = if self.retained_failing_seed.is_some() && !self.swept {
+        self.status = if self.retained_failing_seed.is_some() && self.sweep_axes.is_empty() {
             "failed".to_owned()
         } else {
             "passed".to_owned()
@@ -857,6 +992,15 @@ struct GuidedSimIterationArtifact {
     /// byte-identical serialization (and `trace_schema_version` stays 1).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     parameters: BTreeMap<String, f64>,
+    /// In a swept iteration, every axis the sim read with `sweep_value`, even
+    /// none: a swept axis missing here varied nothing. Omitted outside a sweep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sweep_axes_read: Option<Vec<String>>,
+    /// In a swept iteration, the value each recipe `{ sweep = .. }` site
+    /// gave, by axis and site: a recipe varies an axis only if one site's
+    /// value differs between coordinates. Omitted outside a sweep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe_sweep_values: Option<BTreeMap<String, BTreeMap<String, u64>>>,
     /// Outcome metrics a flow recorded for risk-surface cell percentiles.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     metrics: BTreeMap<String, f64>,
@@ -864,6 +1008,26 @@ struct GuidedSimIterationArtifact {
     /// iteration as a surface `fail`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     invariant_fires: Vec<String>,
+    /// Each change in what the checks after every flow step found, in order:
+    /// a breach, then a recovery, reads as two entries.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    invariant_steps: Vec<crate::world::InvariantStep>,
+    /// The invariants judged after flow steps this iteration; one with no
+    /// entry in `invariant_steps` held at every step.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    step_checked_invariants: Vec<String>,
+    /// Persona actions skipped before sending, by instruction: an account
+    /// they read was gone. An instruction only ever skipped was never tested.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skipped: BTreeMap<String, u64>,
+    /// Why each was skipped: the persona, the account that was gone and the
+    /// slot that could not be derived without it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    skip_reasons: Vec<crate::world::SkipCount>,
+    /// Each trigger key an actor decided on this iteration, and whether it
+    /// ever had a value: a trigger on one that never did could not fire.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    trigger_observations: Vec<crate::world::TriggerObservation>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -879,6 +1043,10 @@ struct GuidedSimFlowTraceStep {
     expected_errors: u64,
     unexpected_errors: u64,
     failure_message: Option<String>,
+    /// The metrics recorded by the end of this step, which a replay prints so
+    /// an agent sees the state each flow left. Not written to the run artifact.
+    #[serde(skip)]
+    metrics_after: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1011,6 +1179,7 @@ fn finalize_flow_trace_step(
     step.expected_errors = expected_errors;
     step.unexpected_errors = unexpected_errors;
     step.failure_message = failure_message;
+    step.metrics_after = world.iteration_metrics().clone();
 }
 
 fn tx_error_counts(tx_log: &[TxOutcome], start: usize, end: usize) -> (u64, u64) {
@@ -1077,22 +1246,126 @@ fn write_run_artifact_file(path: &PathBuf, artifact: &GuidedSimRunArtifact) -> R
     .map_err(|error| anyhow!("write guided sim artifact {}: {error}", path.display()))
 }
 
-fn dump_tx_log(world: &mut World) {
-    for outcome in world.tx_log() {
-        eprintln!(
-            "tx label={} ok={} signature={} compute_units={}",
+fn dump_tx_log(world: &World, flow_trace: &[GuidedSimFlowTraceStep]) {
+    for line in replay_log_lines(world.tx_log(), flow_trace) {
+        eprintln!("{line}");
+    }
+    for line in flow_metric_lines(flow_trace) {
+        eprintln!("{line}");
+    }
+    for line in replay_signal_lines(world) {
+        eprintln!("{line}");
+    }
+}
+
+/// Every transaction with its error and program logs, each run of them headed
+/// by the tick it ran in: `init` before the first flow step, the step index and
+/// flow name during one, `after <n>` between steps (services), `end` after the
+/// last (the end-of-run checks). A Causal Trace cites these ticks.
+fn replay_log_lines(tx_log: &[TxOutcome], flow_trace: &[GuidedSimFlowTraceStep]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current_tick = None;
+    for (index, outcome) in tx_log.iter().enumerate() {
+        let index = index as u64;
+        let tick = match flow_trace
+            .iter()
+            .rev()
+            .find(|step| step.tx_log_start <= index)
+        {
+            None => "init".to_owned(),
+            Some(step) if index < step.tx_log_end => {
+                format!("{} flow={}", step.step_index, step.flow_name)
+            }
+            Some(step)
+                if flow_trace.last().map(|last| last.step_index) == Some(step.step_index) =>
+            {
+                "end".to_owned()
+            }
+            Some(step) => format!("after {}", step.step_index),
+        };
+        if current_tick.as_deref() != Some(tick.as_str()) {
+            lines.push(format!("riptide sim tick {tick}"));
+            current_tick = Some(tick);
+        }
+        let actor = outcome
+            .actor
+            .as_deref()
+            .map(|actor| format!(" actor={actor}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "tx label={} ok={} signature={} compute_units={}{actor}",
             outcome.label.as_deref().unwrap_or("unlabelled"),
             outcome.ok,
             outcome.signature,
             outcome.compute_units_consumed
-        );
+        ));
         if let Some(error) = &outcome.error {
-            eprintln!("  error={error}");
+            lines.push(format!("  error={error}"));
         }
-        for log in &outcome.logs {
-            eprintln!("  {log}");
+        if let Some(name) = &outcome.error_name {
+            lines.push(format!("  error_name={name}"));
         }
+        lines.extend(outcome.logs.iter().map(|log| format!("  {log}")));
     }
+    lines
+}
+
+/// The metrics each flow step left recorded, one line per step that has any:
+/// `riptide sim flow_metrics <step> name=value ...`. A flow that records the
+/// state it reads (reserves, a position) shows what each step changed.
+fn flow_metric_lines(flow_trace: &[GuidedSimFlowTraceStep]) -> Vec<String> {
+    flow_trace
+        .iter()
+        .filter(|step| !step.metrics_after.is_empty())
+        .map(|step| {
+            let metrics = step
+                .metrics_after
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("riptide sim flow_metrics {} {metrics}", step.step_index)
+        })
+        .collect()
+}
+
+/// What the iteration recorded besides its transactions, one line each, so a
+/// replay shows the parameters it ran at, its metrics and which invariants
+/// fired.
+fn replay_signal_lines(world: &World) -> Vec<String> {
+    let parameters = world
+        .iteration_parameters()
+        .iter()
+        .map(|(name, value)| format!("riptide sim parameter {name}={value}"));
+    let metrics = world
+        .iteration_metrics()
+        .iter()
+        .map(|(name, value)| format!("riptide sim metric {name}={value}"));
+    let fires = world
+        .iteration_invariant_fires()
+        .iter()
+        .map(|name| format!("riptide sim invariant_fire {name}"));
+    let steps = world.iteration_invariant_steps().iter().map(|entry| {
+        let outcome = match entry.outcome {
+            crate::world::StepOutcome::Held => "held",
+            crate::world::StepOutcome::Breached => "breached",
+            crate::world::StepOutcome::Unavailable => "unavailable",
+        };
+        let after = entry
+            .service
+            .as_deref()
+            .map(|service| format!(" after={service}"))
+            .unwrap_or_default();
+        format!(
+            "riptide sim invariant_step {} step={} {outcome}{after}",
+            entry.invariant, entry.step
+        )
+    });
+    parameters
+        .chain(metrics)
+        .chain(fires)
+        .chain(steps)
+        .collect()
 }
 
 fn panic_message(payload: &Box<dyn Any + Send>) -> String {
@@ -1211,6 +1484,54 @@ fn parse_sweep_axis(spec: &str) -> Result<SweepAxis> {
     })
 }
 
+/// Add one iteration's loaded programs to the run's; the message naming the
+/// program whose bytes differ from an earlier iteration's, if one does.
+fn merge_programs(
+    run: &mut BTreeMap<String, LoadedProgram>,
+    iteration: &BTreeMap<String, LoadedProgram>,
+) -> Option<String> {
+    for (program_id, program) in iteration {
+        match run.get(program_id) {
+            Some(earlier) if earlier.sha256 != program.sha256 => {
+                return Some(format!(
+                    "program {program_id} changed during the run: {} had sha256 {} in an earlier iteration and {} now; rebuild it before the run, not during",
+                    program.path, earlier.sha256, program.sha256
+                ));
+            }
+            Some(_) => {}
+            None => {
+                run.insert(program_id.clone(), program.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Add one iteration's snapshots to the run's. A cached snapshot read with
+/// different bytes than an earlier iteration loaded was edited mid-run; one
+/// this iteration fetched (`overwrite = true`) replaces the earlier record,
+/// since the file on disk is now what it wrote.
+fn merge_snapshots(
+    run: &mut BTreeMap<String, LoadedSnapshot>,
+    iteration: &BTreeMap<String, LoadedSnapshot>,
+) -> Option<String> {
+    for (path, snapshot) in iteration {
+        match run.get(path) {
+            Some(earlier) if earlier.sha256 != snapshot.sha256 && !snapshot.fetched => {
+                return Some(format!(
+                    "account snapshot {path} changed during the run: it had sha256 {} in an earlier iteration and {} now; edit snapshots before the run, not during",
+                    earlier.sha256, snapshot.sha256
+                ));
+            }
+            Some(earlier) if earlier.sha256 == snapshot.sha256 => {}
+            _ => {
+                run.insert(path.clone(), snapshot.clone());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1218,6 +1539,151 @@ mod tests {
     use serde_json::Value;
     use solana_account::Account;
     use solana_system_interface::instruction::transfer;
+
+    fn loaded(sha256: &str) -> LoadedProgram {
+        LoadedProgram {
+            path: "../../target/deploy/pool.so".to_owned(),
+            sha256: sha256.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_program_rebuilt_between_iterations_fails_the_run() {
+        let mut run = BTreeMap::new();
+        let first = BTreeMap::from([("Pool111".to_owned(), loaded("aa"))]);
+        assert_eq!(merge_programs(&mut run, &first), None);
+        assert_eq!(merge_programs(&mut run, &first), None);
+        let rebuilt = BTreeMap::from([("Pool111".to_owned(), loaded("bb"))]);
+        let message = merge_programs(&mut run, &rebuilt).expect("a changed program is refused");
+        assert!(
+            message.contains("program Pool111 changed during the run"),
+            "{message}"
+        );
+        assert_eq!(run["Pool111"].sha256, "aa");
+    }
+
+    #[test]
+    fn a_snapshot_edited_between_iterations_fails_the_run_but_a_refetch_does_not() {
+        let snapshot = |sha256: &str, fetched| LoadedSnapshot {
+            path: "fork-cache/mainnet/Pool.json".to_owned(),
+            sha256: sha256.to_owned(),
+            fetched,
+        };
+        let key = "fork-cache/mainnet/Pool.json".to_owned();
+        let mut run = BTreeMap::new();
+        let first = BTreeMap::from([(key.clone(), snapshot("aa", true))]);
+        assert_eq!(merge_snapshots(&mut run, &first), None);
+        let cached = BTreeMap::from([(key.clone(), snapshot("aa", false))]);
+        assert_eq!(merge_snapshots(&mut run, &cached), None);
+
+        let refetched = BTreeMap::from([(key.clone(), snapshot("bb", true))]);
+        assert_eq!(merge_snapshots(&mut run, &refetched), None);
+        assert_eq!(
+            run[&key].sha256, "bb",
+            "the record follows the file a fetch wrote"
+        );
+
+        let edited = BTreeMap::from([(key.clone(), snapshot("cc", false))]);
+        let message = merge_snapshots(&mut run, &edited).expect("an edited cache is refused");
+        assert!(message.contains("changed during the run"), "{message}");
+    }
+
+    fn tx(label: &str, ok: bool) -> TxOutcome {
+        TxOutcome {
+            label: Some(label.to_owned()),
+            ok,
+            expected_error: false,
+            signature: "sig".to_owned(),
+            error: (!ok).then(|| "custom program error: 0x1772".to_owned()),
+            logs: Vec::new(),
+            compute_units_consumed: 100,
+            instructions: Vec::new(),
+            actor: None,
+            error_name: None,
+            refusal: None,
+        }
+    }
+
+    fn step(step_index: u64, flow_name: &str, start: u64, end: u64) -> GuidedSimFlowTraceStep {
+        GuidedSimFlowTraceStep {
+            step_index,
+            flow_index: 0,
+            flow_name: flow_name.to_owned(),
+            tx_log_start: start,
+            tx_log_end: end,
+            service_ticks_before: 0,
+            service_ticks_after: 0,
+            status: "passed".to_owned(),
+            expected_errors: 0,
+            unexpected_errors: 0,
+            failure_message: None,
+            metrics_after: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_replay_prints_the_metrics_each_flow_step_left() {
+        let mut first = step(0, "trade", 0, 2);
+        first.metrics_after =
+            BTreeMap::from([("reserve_a".to_owned(), 1.5), ("reserve_b".to_owned(), 4.0)]);
+        let quiet = step(1, "trade", 2, 3);
+        assert_eq!(
+            flow_metric_lines(&[first, quiet]),
+            ["riptide sim flow_metrics 0 reserve_a=1.5 reserve_b=4"]
+        );
+    }
+
+    #[test]
+    fn replay_log_places_each_transaction_under_its_tick() {
+        let tx_log = [
+            tx("create_amm", true),
+            tx("deposit_liquidity", true),
+            tx("donate", true),
+            tx("deposit_liquidity", false),
+            tx("oracle_update", true),
+            tx("withdraw_liquidity", true),
+            tx("end_snapshot", true),
+        ];
+        let trace = [step(0, "attack", 1, 4), step(1, "exit", 5, 6)];
+        let lines = replay_log_lines(&tx_log, &trace);
+        let ticks: Vec<&str> = lines
+            .iter()
+            .filter(|line| line.starts_with("riptide sim tick "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            ticks,
+            [
+                "riptide sim tick init",
+                "riptide sim tick 0 flow=attack",
+                "riptide sim tick after 0",
+                "riptide sim tick 1 flow=exit",
+                "riptide sim tick end",
+            ]
+        );
+        assert_eq!(lines[0], "riptide sim tick init");
+        assert_eq!(
+            lines[1],
+            "tx label=create_amm ok=true signature=sig compute_units=100"
+        );
+        assert!(lines.contains(&"  error=custom program error: 0x1772".to_owned()));
+    }
+
+    #[test]
+    fn replay_signal_lines_name_parameters_metrics_and_fires() {
+        let mut world = World::default();
+        world.record_parameter("donation_multiple", 10.0);
+        world.record_metric("victim_loss_bps", 90.5);
+        world.record_invariant_fire("victim_rounding_loss_below_10_bps");
+        assert_eq!(
+            replay_signal_lines(&world),
+            [
+                "riptide sim parameter donation_multiple=10",
+                "riptide sim metric victim_loss_bps=90.5",
+                "riptide sim invariant_fire victim_rounding_loss_below_10_bps",
+            ]
+        );
+    }
 
     #[derive(Default)]
     struct CounterSim {
@@ -1270,6 +1736,11 @@ mod tests {
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["trace_schema_version"], 1);
         assert_eq!(value["status"], "passed");
+        assert_eq!(
+            value["sweep_axes"],
+            serde_json::json!([]),
+            "a run that sweeps nothing says so"
+        );
         assert_eq!(value["totals"]["iterations"], 2);
         assert_eq!(value["totals"]["flows"], 6);
         assert_eq!(value["iterations"][0]["flow_counts"]["only_flow"], 3);
@@ -1347,6 +1818,7 @@ mod tests {
         let value: Value = serde_json::from_str(&raw).unwrap();
         // 4 values x 3 seeds = 12 iterations, all retained (no break on fail).
         assert_eq!(value["totals"]["iterations"], 12);
+        assert_eq!(value["sweep_axes"], serde_json::json!(["rate_shock_bps"]));
         assert_eq!(value["status"], "passed");
         let iterations = value["iterations"].as_array().unwrap();
         assert_eq!(iterations.len(), 12);
@@ -1930,6 +2402,193 @@ mod tests {
         }
     }
 
+    /// A level that dips below 1 after the second flow and is back after the
+    /// third: only a check after every step can see it.
+    #[derive(Default)]
+    struct StepSim {
+        world: World,
+        step: usize,
+        level: u128,
+    }
+
+    #[riptide_sim]
+    impl StepSim {
+        #[init]
+        fn init(&mut self) {}
+
+        #[flow]
+        fn shift(&mut self) {
+            self.level = [1, 0, 1, 1][self.step % 4];
+            self.step += 1;
+        }
+
+        #[end]
+        fn end(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        #[check]
+        fn check_step(&mut self, step: u64) -> Result<()> {
+            if self.level > 1 {
+                anyhow::bail!("level {} is not a level", self.level);
+            }
+            let mut descriptor = crate::kernel::semantics::SemanticsDescriptor::new();
+            descriptor.invariant(
+                "level_floor",
+                "level >= 1",
+                crate::kernel::semantics::Severity::Error,
+            )?;
+            let ctx = crate::ContextBuilder::new()
+                .u128("level", self.level)
+                .build();
+            crate::check_semantics_step(&mut self.world, &descriptor, &[], ctx, step)
+        }
+    }
+
+    #[test]
+    fn a_breach_between_flows_is_recorded_with_its_step_and_recovery_and_the_run_goes_on() {
+        let runner = SimulationRunner::<StepSim>::new(RunnerConfig {
+            flows_per_iteration: 4,
+            ..RunnerConfig::default()
+        });
+        let run = runner.run_iteration(0, [7; 32], None);
+        assert_eq!(run.error, None);
+        let artifact = serde_json::to_value(&run.artifact).unwrap();
+        assert_eq!(artifact["status"], "passed");
+        assert_eq!(artifact["dispatched_flows"], 4);
+        assert_eq!(
+            artifact["invariant_fires"],
+            serde_json::json!(["level_floor"])
+        );
+        assert_eq!(
+            artifact["step_checked_invariants"],
+            serde_json::json!(["level_floor"])
+        );
+        assert_eq!(
+            artifact["invariant_steps"],
+            serde_json::json!([
+                { "invariant": "level_floor", "step": 1, "outcome": "breached" },
+                { "invariant": "level_floor", "step": 2, "outcome": "held" }
+            ])
+        );
+    }
+
+    /// Services that empty and refill the level a step check reads, which
+    /// lives in the world's metrics so a service can change it.
+    struct Drain;
+    struct Refill;
+
+    impl crate::Service for Drain {
+        fn tick(&mut self, world: &mut World) {
+            world.record_metric("level", 0.0);
+        }
+    }
+
+    impl crate::Service for Refill {
+        fn tick(&mut self, world: &mut World) {
+            world.record_metric("level", 1.0);
+        }
+    }
+
+    #[test]
+    fn a_break_one_service_makes_and_the_next_repairs_is_recorded_after_that_service() {
+        #[derive(Default)]
+        struct ServiceStepSim {
+            world: World,
+        }
+
+        #[riptide_sim]
+        impl ServiceStepSim {
+            #[init]
+            fn init(&mut self) {
+                self.world.record_metric("level", 1.0);
+                self.world.add_service(Drain);
+                self.world.add_service(Refill);
+            }
+
+            #[flow]
+            fn hold(&mut self) {}
+
+            #[end]
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+
+            #[check]
+            fn check_step(&mut self, step: u64) -> Result<()> {
+                let level = self.world.iteration_metrics()["level"] as u128;
+                let mut descriptor = crate::kernel::semantics::SemanticsDescriptor::new();
+                descriptor.invariant(
+                    "level_floor",
+                    "level >= 1",
+                    crate::kernel::semantics::Severity::Error,
+                )?;
+                let ctx = crate::ContextBuilder::new().u128("level", level).build();
+                crate::check_semantics_step(&mut self.world, &descriptor, &[], ctx, step)
+            }
+        }
+
+        let runner = SimulationRunner::<ServiceStepSim>::new(RunnerConfig {
+            flows_per_iteration: 1,
+            ..RunnerConfig::default()
+        });
+        let run = runner.run_iteration(0, [7; 32], None);
+        assert_eq!(run.error, None);
+        let artifact = serde_json::to_value(&run.artifact).unwrap();
+        assert_eq!(artifact["service_ticks"], 2);
+        assert_eq!(
+            artifact["invariant_fires"],
+            serde_json::json!(["level_floor"])
+        );
+        assert_eq!(
+            artifact["invariant_steps"],
+            serde_json::json!([
+                { "invariant": "level_floor", "step": 0, "outcome": "breached", "service": "Drain" },
+                { "invariant": "level_floor", "step": 0, "outcome": "held", "service": "Refill" }
+            ])
+        );
+    }
+
+    #[test]
+    fn a_step_check_that_errors_fails_that_step() {
+        #[derive(Default)]
+        struct BrokenCheck {
+            world: World,
+            inner: StepSim,
+        }
+
+        #[riptide_sim]
+        impl BrokenCheck {
+            #[init]
+            fn init(&mut self) {}
+
+            #[flow]
+            fn shift(&mut self) {
+                self.inner.level = 7;
+            }
+
+            #[end]
+            fn end(&mut self) -> Result<()> {
+                Ok(())
+            }
+
+            #[check]
+            fn check_step(&mut self, step: u64) -> Result<()> {
+                self.inner.check_step(step)
+            }
+        }
+
+        let runner = SimulationRunner::<BrokenCheck>::new(RunnerConfig {
+            flows_per_iteration: 2,
+            ..RunnerConfig::default()
+        });
+        let run = runner.run_iteration(0, [7; 32], None);
+        assert_eq!(run.error.as_deref(), Some("level 7 is not a level"));
+        let artifact = serde_json::to_value(&run.artifact).unwrap();
+        assert_eq!(artifact["dispatched_flows"], 1);
+        assert_eq!(artifact["flow_trace"][0]["status"], "returned_error");
+    }
+
     #[test]
     fn firing_check_reports_each_declared_invariant() {
         let report = SimulationRunner::<FiringSim>::new(RunnerConfig::default())
@@ -1965,6 +2624,53 @@ mod tests {
             .as_deref()
             .unwrap()
             .starts_with("the violation could not be applied: account "));
+    }
+
+    #[derive(Default)]
+    struct FlowJudgedSim {
+        world: World,
+    }
+
+    #[riptide_sim]
+    impl FlowJudgedSim {
+        #[init]
+        fn init(&mut self) {}
+
+        #[flow]
+        fn attack(&mut self) {
+            self.world.record_invariant_fire("attack_unprofitable");
+        }
+
+        #[end]
+        fn end(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        #[violations]
+        fn violations(&mut self) -> Vec<FiringCheck> {
+            vec![FiringCheck::new(
+                "attack_unprofitable",
+                crate::Violation::custom("credit the attacker", |_| Ok(())),
+            )]
+        }
+    }
+
+    #[test]
+    fn firing_check_names_an_invariant_judged_inside_a_flow() {
+        let report = SimulationRunner::<FlowJudgedSim>::new(RunnerConfig::default())
+            .firing_check()
+            .unwrap();
+        let outcome = &report.invariants[0];
+        assert_eq!(outcome.result, FiringResult::DidNotFire);
+        assert!(
+            outcome
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("judge it in the end-of-run check"),
+            "{:?}",
+            outcome.detail
+        );
     }
 
     #[test]

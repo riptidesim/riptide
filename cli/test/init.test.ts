@@ -23,6 +23,8 @@ import { runInit } from "../src/commands/init.js";
 import { detectPrograms, renderAdapterStub, scaffold } from "../src/init/index.js";
 import { validateAdapter } from "../src/schemas/adapter.js";
 
+const REPO_ROOT = path.resolve(process.cwd(), "..");
+
 async function mkTempRepo(): Promise<string> {
   return mkdtemp(path.join(os.tmpdir(), "riptide-init-test-"));
 }
@@ -579,4 +581,159 @@ test("init: non-lending protocol emits no invariant templates", async () => {
   const parsed = TOML.parse(adapterBody) as Record<string, unknown>;
   assert.equal("invariants" in parsed, false);
   assert.equal("semantics" in parsed, false);
+});
+
+test("detectPrograms: an Anchor.toml that only lists [programs.devnet] still names the program", async () => {
+  const cwd = await mkTempRepo();
+  await writeAnchor(
+    cwd,
+    `[toolchain]\nanchor_version = "1.2.1"\n\n[programs.devnet]\nswap_example = "AsGVFxWqEn8icRBFQApxJe68x3r9zvfSbmiEzYFATGYn"\n\n[provider]\ncluster = "localnet"\n`
+  );
+  assert.deepEqual(
+    detectPrograms(cwd).map((entry) => entry.programName),
+    ["swap-example"]
+  );
+});
+
+test("detectPrograms: an Anchor.toml with no program table falls back to the built artifacts", async () => {
+  const cwd = await mkTempRepo();
+  await writeAnchor(cwd, `[provider]\ncluster = "localnet"\n`);
+  await writeArtifacts(cwd, [{ soName: "widget_factory", idl: WIDGET_FACTORY_IDL }]);
+  const detected = detectPrograms(cwd);
+  assert.deepEqual(detected.map((entry) => entry.programName), ["widget-factory"]);
+  assert.equal(detected[0]?.source, "artifacts");
+});
+
+test("init: accounts the IDL derives and a signer of any name do not block a mapping", async () => {
+  // A crowdfunding program whose instructions take PDA, associated-token and
+  // has_one accounts, signed by a `contributor` or `maker`.
+  const cwd = await mkTempRepo();
+  await writeAnchor(cwd, '[programs.localnet]\nfundraiser = "Eoiuq1dXvHxh6dLx3wh9gj8kSAUpga11krTrbfF5XYsC"\n');
+  const idl = JSON.parse(await readFile(path.join(REPO_ROOT, "fixtures", "idls", "fundraiser.json"), "utf8"));
+  await writeArtifacts(cwd, [{ soName: "fundraiser", idl }]);
+  assert.equal(await runInit({ force: false, dir: cwd }), 0);
+
+  const body = await readAdapter(cwd, "fundraiser");
+  const adapter = validateAdapterAt(cwd, "fundraiser", body);
+  assert.deepEqual(Object.keys(adapter.instructions).sort(), ["check_contributions", "contribute"]);
+  assert.equal(adapter.instructions.contribute?.amount, "amount");
+  // Only the account `resolve` cannot derive is declared.
+  assert.deepEqual(Object.keys(adapter.accounts), ["fundraiser"]);
+  const unsupported = adapter.lineage!.unsupported_fields.join("\n");
+  assert.match(unsupported, /`initialize` — account slot\(s\) `mint_to_raise`/);
+  assert.match(unsupported, /`refund` — account slot\(s\) `maker`/);
+});
+
+function nativeVaultIdl(account: Record<string, unknown>, slot = "vault"): unknown {
+  return {
+    address: "11111111111111111111111111111111",
+    metadata: { name: "native_vault", version: "0.1.0", spec: "0.1.0" },
+    instructions: [
+      {
+        name: "deposit",
+        discriminator: [3],
+        accounts: [
+          { name: "owner", signer: true },
+          { name: slot, writable: true }
+        ],
+        args: [{ name: "amount", type: "u64" }]
+      }
+    ],
+    accounts: [{ name: "Vault", ...account }],
+    types: [
+      {
+        name: "Vault",
+        type: { kind: "struct", fields: [{ name: "owner", type: "pubkey" }, { name: "amount", type: "u64" }] }
+      }
+    ]
+  };
+}
+
+test("init: an account the IDL gives an empty discriminator is its struct alone; an omitted one is Anchor's", async () => {
+  const space = async (account: Record<string, unknown>) => {
+    const cwd = await mkTempRepo();
+    await writeArtifacts(cwd, [{ soName: "native_vault", idl: nativeVaultIdl(account) }]);
+    assert.equal(await runInit({ force: false, dir: cwd }), 0);
+    return (TOML.parse(await readAdapter(cwd, "native-vault")) as { accounts: { vault: { space: number } } }).accounts.vault.space;
+  };
+  // A native program's account is the Borsh struct itself: a longer one fails its try_from_slice.
+  assert.equal(await space({ discriminator: [] }), 40);
+  assert.equal(await space({}), 48);
+});
+
+test("init: a slot no IDL account type is named after is reported, with the types there are", async () => {
+  const cwd = await mkTempRepo();
+  await writeArtifacts(cwd, [{ soName: "native_vault", idl: nativeVaultIdl({ discriminator: [] }, "user_vault") }]);
+  const stderr = await captureStderr(async () => {
+    assert.equal(await runInit({ force: false, dir: cwd }), 0);
+  });
+  assert.match(stderr, /declares no instructions Riptide can map by itself/);
+  assert.match(stderr, /instruction `deposit` — account slot\(s\) `user_vault` could not be resolved from the IDL \(a slot is matched to the IDL account type of the same name; this IDL's types are `Vault`\)/);
+});
+
+function keypairPoolIdl(poolSeat: Record<string, unknown>, swapArgs = ["amount_in"]): unknown {
+  const u64 = (name: string) => ({ name, type: "u64" });
+  return {
+    address: "11111111111111111111111111111111",
+    metadata: { name: "keypair_pool", version: "0.1.0", spec: "0.1.0" },
+    instructions: [
+      {
+        name: "create",
+        discriminator: [0],
+        // OpenBook's order: the new account comes before its payer.
+        accounts: [{ name: "pool", writable: true, signer: true, ...poolSeat }, { name: "payer", writable: true, signer: true }],
+        args: [u64("reserve")]
+      },
+      {
+        name: "swap",
+        discriminator: [1],
+        accounts: [{ name: "user", signer: true }, { name: "pool", writable: true }],
+        args: swapArgs.map(u64)
+      }
+    ],
+    accounts: [{ name: "Pool", discriminator: [1, 2, 3, 4, 5, 6, 7, 8] }],
+    types: [{ name: "Pool", type: { kind: "struct", fields: [u64("reserve_x"), u64("reserve_y")] } }]
+  };
+}
+
+test("init: a data account that signs only its own creation is declared, and the creating instruction is left to setup", async () => {
+  const cwd = await mkTempRepo();
+  await writeArtifacts(cwd, [{ soName: "keypair_pool", idl: keypairPoolIdl({}) }]);
+  assert.equal(await runInit({ force: false, dir: cwd }), 0);
+
+  const adapter = validateAdapterAt(cwd, "keypair-pool", await readAdapter(cwd, "keypair-pool"));
+  assert.deepEqual(Object.keys(adapter.accounts), ["pool"]);
+  assert.equal(adapter.accounts.pool?.space, 24);
+  // `create` as an action would sign as the actor for both the pool and its payer.
+  assert.deepEqual(Object.keys(adapter.instructions), ["swap"]);
+  assert.match(
+    adapter.lineage!.unsupported_fields.join("\n"),
+    /instruction `create` — creates `pool`, which signs with its own new key: call it in tick-0 setup/
+  );
+});
+
+test("init: a signer the program never writes stays a wallet, even when a type shares its name", async () => {
+  const cwd = await mkTempRepo();
+  await writeArtifacts(cwd, [{ soName: "keypair_pool", idl: keypairPoolIdl({ writable: false }) }]);
+  const stderr = await captureStderr(async () => {
+    assert.equal(await runInit({ force: false, dir: cwd }), 0);
+  });
+  assert.doesNotMatch(stderr, /creates `pool`/);
+  const body = await readAdapter(cwd, "keypair-pool");
+  assert.doesNotMatch(body, /^\[accounts\.pool\]/m);
+});
+
+test("init: a created account whose other instructions need more args names those args, not the account", async () => {
+  const cwd = await mkTempRepo();
+  await writeArtifacts(cwd, [{ soName: "keypair_pool", idl: keypairPoolIdl({}, ["amount_in", "min_out"]) }]);
+  assert.equal(await runInit({ force: false, dir: cwd }), 0);
+  const adapter = TOML.parse(await readAdapter(cwd, "keypair-pool")) as {
+    accounts: { pool: { space: number } };
+    lineage: { unsupported_fields: string[] };
+  };
+  // Mapping `swap` by hand still needs the size init worked out.
+  assert.equal(adapter.accounts.pool.space, 24);
+  const unsupported = adapter.lineage.unsupported_fields.join("\n");
+  assert.match(unsupported, /instruction `swap` — takes 2 args \(`amount_in`, `min_out`\)/);
+  assert.doesNotMatch(unsupported, /`pool` could not be resolved/);
 });

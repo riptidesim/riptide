@@ -33,7 +33,13 @@ export function healthFailure(report: HealthReport): CommandError {
       .map((c) => ({ subject: c.label, hint: c.hint })),
     ...report.adapters
       .filter((a) => effectiveAdapterStatus(a) === "fail")
-      .map((a) => ({ subject: `adapter ${a.name}`, hint: a.hint })),
+      .map((a) => {
+        const finding = a.findings?.find((f) => f.level === "fail");
+        const hint = finding
+          ? `${finding.subject}: ${finding.message}${finding.hint ? ` ${oneLine(finding.hint)}` : ""}`
+          : a.hint;
+        return { subject: `adapter ${a.name}`, hint };
+      }),
   ];
   const first = failed.find((f) => f.hint) ?? failed[0];
   return {
@@ -139,6 +145,11 @@ function formatAdapterLine(a: HealthAdapter, colorize: Colorizer, cwd: string): 
   noteParts.push(`lint=${plainStatus(a.lint, colorize)}`);
   if (a.note) noteParts.push(a.note);
   lines.push(`      ${noteParts.join("  ·  ")}`);
+  for (const f of a.findings ?? []) {
+    lines.push(`      ${f.level === "fail" ? "FAIL" : "WARN"}  ${f.code}  ${f.subject}`);
+    lines.push(`            ${f.message}`);
+    if (f.hint) lines.push(`            ${colorize.dim("fix:")} ${oneLine(f.hint)}`);
+  }
   if (a.hint) {
     lines.push(`      ${colorize.dim("hint:")} ${a.hint}`);
   }
@@ -246,4 +257,8 @@ function plainStatus(status: HealthStatus, colorize: Colorizer): string {
     case "fail":
       return colorize.red("fail");
   }
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s*\n\s*/g, " ").trim();
 }

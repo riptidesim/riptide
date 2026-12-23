@@ -1,4 +1,5 @@
 import type { SweepSummary } from "../run/sweep-summary.js";
+import { compareCodePoints } from "../compare.js";
 
 export function renderSweepNarrative(summary: SweepSummary): string {
   const lines: string[] = [];
@@ -21,7 +22,7 @@ export function renderSweepNarrative(summary: SweepSummary): string {
   lines.push("## Invariant fire frequency");
   lines.push("");
   const frequencies = Object.entries(summary.invariant_fire_frequency).sort(([a], [b]) =>
-    a.localeCompare(b)
+    compareCodePoints(a, b)
   );
   if (frequencies.length === 0) {
     lines.push("No invariant fires observed in completed cells.");

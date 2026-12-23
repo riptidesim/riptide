@@ -24,6 +24,7 @@ import {
   runSimRun,
   runSimSurface,
 } from "../src/commands/sim.js";
+import { proveRun } from "./proven-run.js";
 
 const AMM_ADAPTER = path.resolve(process.cwd(), "..", "fixtures", "adapters", "amm.toml");
 const GAPS_ADAPTER = path.resolve(
@@ -227,12 +228,20 @@ test("command io: sim run and sim debug pipe the sim crate's output into the inj
 
   const ran = await drive(cwd, (io) => runSimRun(".riptide/sim", { flows: "3" }, io));
   assert.equal(ran.exitCode, 0, ran.stderr);
-  assert.match(ran.stdout, /sim stdout: --flows 3\n/);
+  // Without --out the runner still writes its document, to a folder in the
+  // crate's target that is gone once the run is summarized.
+  const out = /sim stdout: --flows 3 --out (\S+)\n/.exec(ran.stdout)?.[1];
+  assert.ok(out, ran.stdout);
+  assert.match(out, /[\\/]\.riptide[\\/]sim[\\/]target[\\/]riptide-run-[^\\/]+$/);
+  assert.equal(existsSync(out), false);
   assert.match(ran.stderr, /sim stderr\n/);
 
   const debugged = await drive(cwd, (io) => runSimDebug(".riptide/sim", { seed: "ab" }, io));
   assert.equal(debugged.exitCode, 0, debugged.stderr);
-  assert.match(debugged.stdout, /sim stdout: --iterations 1 --seed ab --debug\n/);
+  // A replay gets a temporary folder too, so it never writes a [sim.metrics] file.
+  const debugOut = /sim stdout: --iterations 1 --seed ab --debug --out (\S+)\n/.exec(debugged.stdout)?.[1];
+  assert.ok(debugOut, debugged.stdout);
+  assert.equal(existsSync(debugOut), false);
 });
 
 /** A minimal Workspace holding one guided-sim sweep run and its manifest. */
@@ -289,6 +298,7 @@ async function writeGuidedSimWorkspace(cwd: string): Promise<void> {
     }),
     "utf8"
   );
+  await proveRun(runDir, simDir);
 }
 
 /** A dependency-free crate standing in for a sim crate: it echoes its args. */

@@ -80,7 +80,7 @@ impl Evaluator<'_> {
             .get(&joined)
             .copied()
             .map(EvalValue::Value)
-            .ok_or_else(|| {
+            .ok_or({
                 if path.len() == 1 {
                     EvalError::UnknownIdentifier { name: joined, span }
                 } else {
@@ -688,7 +688,7 @@ fn compare_ratio_to_u128(ratio: Ratio, whole: u128) -> Ordering {
     let quotient = ratio.numerator / ratio.denominator;
     match quotient.cmp(&whole) {
         Ordering::Equal => {
-            if ratio.numerator % ratio.denominator == 0 {
+            if ratio.numerator.is_multiple_of(ratio.denominator) {
                 Ordering::Equal
             } else {
                 Ordering::Greater

@@ -47,6 +47,8 @@ adapter. By default it lands at `.riptide/sim/`:
     ├── main.rs
     ├── types.rs
     ├── accounts.rs
+    ├── executor.rs
+    ├── semantics.rs
     ├── flows.rs
     ├── invariants.rs
     ├── violations.rs
@@ -123,8 +125,11 @@ accounts through `World::set_account`.
 program and account snapshot files, checks Solana pubkeys, rejects bad
 base64 account data, catches duplicate bootstrap addresses, verifies
 cached snapshot `pubkey` values against the manifest address, and fails
-unsupported loader declarations. It does not build programs, fetch RPC
-accounts, or run the simulation.
+unsupported loader declarations. It also warns on each line of an authored
+source file (`src/`, generated files skipped) that reads an instruction
+account by position, such as `instruction().accounts[9]`: read it by name
+with `builder.resolved_accounts()?.<account>.pubkey`. It does not build
+programs, fetch RPC accounts, or run the simulation.
 
 Schema reference:
 
@@ -133,7 +138,7 @@ Schema reference:
 | `[[sim.programs]]` | `address`, `program`, `loader` | `program` is a local `.so`. `address` is optional only when loading the primary program from the sibling keypair. `loader` defaults to `direct`; other loader declarations fail lint. |
 | `[[sim.accounts]]` | `address`, `filename` | `filename` points to a base64 account snapshot. Top-level snapshot `pubkey`, when present, must match `address`. |
 | `[[sim.fork]]` | `address`, `cluster`, `filename`, `overwrite` | `cluster` accepts `mainnet`, `m`, `devnet`, `d`, `testnet`, `t`, or a custom RPC URL. Missing cache files warn because the first run may fetch them. |
-| `[sim.metrics]` | `enabled`, `filename` | Enables guided-run metrics in the JSON artifact. `sim run --out <dir>` chooses a stable directory; `filename` lets the manifest choose the JSON file path. |
+| `[sim.metrics]` | `enabled`, `filename` | Enables guided-run metrics in the JSON artifact. `sim run --out <dir>` chooses a stable directory, and wins; without `--out`, `filename` is where the run document stays, resolved from the crate folder, unless that folder holds another run's `run-provenance.json`. The kept file is the document alone: `sim surface` needs a run folder from `--out`. |
 | `[sim.regression]` | `enabled`, `accounts`, `state_hashes` | Hashes selected accounts in the JSON artifact. Accounts must be valid pubkeys; duplicate regression accounts fail lint. |
 | `[sim.coverage]` | `enabled` | Coverage is declared but unavailable here. `enabled = true` fails lint until guided runs emit coverage output. |
 
@@ -183,7 +188,14 @@ message. When the failure happened inside a flow step,
 `first_failing_flow_step` copies that non-passed trace entry; failures
 from `init`, flow selection, `end`, or regression hashing keep
 `first_failing_flow_step` null so the artifact does not misattribute a
-non-flow failure to a flow. These fields are additive: older
+non-flow failure to a flow. `programs` lists every program the run
+loaded from a `.so`: its id, its path relative to the sim crate, and the
+sha256 of the bytes loaded. A program whose bytes differ between
+iterations (rebuilt during the run) fails the run. `snapshots` lists every
+account snapshot file the run loaded, from `[[sim.accounts]]` or a
+`[[sim.fork]]` cache, with its path and the sha256 of its bytes. A cached
+snapshot read with different bytes than an earlier iteration loaded fails
+the run; one `overwrite = true` refetched replaces the record. These fields are additive: older
 `guided-sim-run.json` artifacts that only have `schema_version`,
 `flow_counts`, `tx_outcomes`, `totals`, and `retained_failing_seed`
 remain valid review inputs.
@@ -205,11 +217,16 @@ payloads include stable `trace_summary`, `first_failure`, and
 
 `sim debug --seed <hex>` replays one retained seed with verbose labelled
 transaction logging; the Skill writes each Breach's Causal Trace from it.
+In a sweep, add `--at <axis>=<value>` per axis with the iteration's
+`parameters` from `guided-sim-run.json`: the same seed at another coordinate
+is another iteration, and `sim debug` refuses a swept sim without them.
 
 ## Refresh generated files
 
 After an IDL or adapter account-list change, `sim refresh` regenerates
-only the generated files. It replaces `types.rs` and `accounts.rs` and
+only the generated files. It replaces `types.rs`, `accounts.rs`,
+`executor.rs`, `semantics.rs`, `main.rs`, `Cargo.toml`, `Cargo.lock` and the
+vendored runtime, so they always match each other and the installed Engine, and
 preserves `flows.rs`, `invariants.rs`, `violations.rs`, `types_ext.rs`, and
 `services/`. `types_ext.rs` holds hand-written builders or IDL type overrides
 that must survive refresh. `--force-generated` also replaces the
@@ -224,3 +241,10 @@ and writes the cartography artifacts (`risk-surface.json`,
 `assess` then renders the byte-deterministic Engine Output from them, which
 the Skill composes with its Assessment Context (see
 [ADR 0002](adr/0002-deterministic-engine-output-vs-agent-context.md)).
+
+Each sweep axis may declare `control = "protocol" | "market" | "adversary"`:
+who sets the value. The surface records it on the axis. When an invariant
+fires along an `adversary` axis, `assess` derives the verdict `needs_fix`
+and reports the held values on that axis as how far the attack was pushed,
+not as bounds to recommend; only `protocol` and undeclared axes get
+recommended bounds.

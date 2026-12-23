@@ -137,6 +137,14 @@ impl AddressStorage {
         (first, second)
     }
 
+    pub fn try_get(&self, name: &str) -> Option<Pubkey> {
+        self.addresses.get(name).copied()
+    }
+
+    pub fn try_agent(&self, index: usize) -> Option<Pubkey> {
+        self.try_get(&Self::family_name("agent", index))
+    }
+
     pub fn get(&self, name: &str) -> Pubkey {
         *self
             .addresses

@@ -15,14 +15,27 @@ framing rules the gates cannot check, so following them is on you.
    fresh-and-true attestation paying exact pro-rata) and that coordinate must
    pass. Without it a flat surface is unfalsifiable. *Enforced: the
    `positive_control` gate blocks emit when the declaration is missing, the
-   coordinate never ran, or it fired an invariant.*
+   coordinate never ran, or it fired an invariant. The `sweep_read` gate
+   blocks emit when no flow read a swept axis with `world.sweep_value` and
+   no recipe `{ sweep = .. }` value on it came out different at different
+   coordinates: every coordinate then ran the same sim.*
 2. **Real-program execution — never mock.** Flows execute the target program's
    real `.so`. Constructed external-account bytes (oracle prices, attestations)
    are the stress input, not a mock of the target; the target program itself is
    never stubbed or reimplemented. A flat result is only robustness if the
    intended lifecycle actually ran on-chain. *Enforced: the `lifecycle_executed`
    gate blocks emit when declared `[sim.lifecycle] required_flows` never executed
-   successfully — "no-op, not robustness".*
+   successfully — "no-op, not robustness". The `step_checks_judged` gate blocks
+   emit when an invariant declared `check = "every_step"` could not be judged at
+   any step of any run: an account it reads never existed between flows, so it
+   was only ever checked at the end. The `personas_acted` gate warns, without
+   blocking, when the adapter declares personas that can act but no flow ever
+   stepped them: the sweep tested only the authored flows, and the Assessment
+   must frame its population as those flows, not as users acting. It warns
+   too when an actor's trigger key had no value in any run (the account read
+   never existed, or the actor's bindings name more than one account for it):
+   that trigger never fired for that actor, so the Assessment must not claim
+   the actor responded to it.*
 3. **Determinism.** Fixed seeds, fixed amounts, no wall clock, no network. The
    same command must reproduce the same bytes. *Enforced: the `determinism` gate
    re-hashes `risk-surface.json` at emit against the hash recorded at surface

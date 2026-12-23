@@ -1,4 +1,5 @@
-import type { RiskSurfaceAxisBound } from "../campaign/surface.js";
+import { partitionBoundsByControl, type RiskSurfaceAxisBound } from "../campaign/surface.js";
+import { analyzeProtocolSettings } from "./protocol-settings.js";
 
 import {
   ASSESSMENT_NARRATIVE_SCHEMA,
@@ -15,6 +16,7 @@ import {
   type CartographyAssessmentModel,
   type NarrativeProvider
 } from "./model.js";
+import { compareCodePoints } from "../compare.js";
 
 /**
  * narrative.ts — the deterministic auto-narrative generator (R3).
@@ -310,11 +312,26 @@ function buildNonFindings(model: CartographyAssessmentModel): AssessmentNonFindi
     highlights.safe_region_bounds.length > 0 &&
     safeRegionWorst === 0
   ) {
+    const { settable, market, adversary } = partitionBoundsByControl(model.surface, highlights.safe_region_bounds);
+    const conditions = [...market, ...adversary];
+    const setters = [market.length > 0 ? "market" : "", adversary.length > 0 ? "adversary" : ""]
+      .filter(Boolean)
+      .join(" and ");
+    const heldUnder = conditions.length > 0 ? ` while ${describeRegion(conditions)}` : "";
     return [
       {
-        flow: `recommended parameter region (${describeRegion(highlights.safe_region_bounds)})`,
+        flow:
+          settable.length > 0
+            ? `recommended parameter region (${describeRegion(settable)})${heldUnder}`
+            : `region the ${setters} did not push into (${describeRegion(conditions)})`,
         evidence,
-        statement: "No declared invariant fired under the inputs that fell inside the recommended bounds.",
+        statement:
+          settable.length > 0
+            ? "No declared invariant fired under the inputs that fell inside the recommended bounds" +
+              (conditions.length > 0
+                ? `; the ${setters}-controlled values held only in the stated range, which the protocol does not choose.`
+                : ".")
+            : `No declared invariant fired while the ${setters}-controlled values stayed inside this region; the ${setters} chooses them.`,
         limit:
           `Holds only within ${describeRegion(highlights.safe_region_bounds)} at or under the ` +
           `${formatRate(highlights.safe_region_threshold)} failure-rate threshold; cells outside it are covered by the finding above.`
@@ -395,6 +412,47 @@ function buildRecommendation(model: CartographyAssessmentModel): AssessmentRecom
       : primaryBound
         ? `${heldSubject} held while ${axisText} stayed ${where} and fired outside that observed region`
         : `${heldSubject} held inside the recommended bounds and fired outside them`;
+    const adversaryAxis = primaryBound
+      ? model.surface.axes.find((axis) => axis.name === primaryBound.axis)?.control === "adversary"
+      : false;
+    // The same analysis the verdict reads, so the advice matches it.
+    const analysis = analyzeProtocolSettings(model.surface);
+    const safe = analysis.settings
+      .filter((setting) => setting.status === "safe")
+      .map((setting) => `\`${setting.coords.join(", ")}\``);
+    const declaredProtocol = primaryBound
+      ? model.surface.axes.find((axis) => axis.name === primaryBound.axis)?.control === "protocol"
+      : false;
+    if (declaredProtocol) {
+      return {
+        kind: "bounded",
+        primary_axis: primary,
+        statement:
+          `${heldClause}. ${axisText} is a protocol setting: ` +
+          (safe.length > 0
+            ? `${safe.join("; ")} held at every market and adversary value swept, so keep the protocol there.`
+            : "no setting was shown to hold at every value swept; rerun with more seeds per value before choosing one."),
+        threshold,
+        bounds: highlights.safe_region_bounds
+      };
+    }
+    if (adversaryAxis) {
+      const advice = analysis.needsFix
+        ? "setting the protocol can hold: change the program so the invariant holds across the swept region, " +
+          "then rerun the same sweep."
+        : safe.length > 0
+          ? `bound the protocol can keep, but ${safe.join("; ")} held at every value the adversary was swept at: ` +
+            "keep the protocol there, or change the program so every setting holds."
+          : "bound the protocol can keep, and no protocol setting was shown either to hold or to fail everywhere: " +
+            "rerun with more seeds per value before deciding whether the program needs a fix.";
+      return {
+        kind: "bounded",
+        primary_axis: primary,
+        statement: `${heldClause}. The adversary chooses ${axisText}, so this boundary is the cost of the attack, not a ${advice}`,
+        threshold,
+        bounds: highlights.safe_region_bounds
+      };
+    }
     return {
       kind: "bounded",
       primary_axis: primary,
@@ -518,7 +576,7 @@ function buildMainLimit(model: AssessmentModel): string {
     .sort(
       (a, b) =>
         (LIMIT_STATUS_RANK[a.status] ?? 9) - (LIMIT_STATUS_RANK[b.status] ?? 9) ||
-        a.flow.localeCompare(b.flow)
+        compareCodePoints(a.flow, b.flow)
     );
   const top = candidates[0];
   if (top) {

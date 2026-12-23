@@ -16,6 +16,7 @@ import { runReadiness } from "../src/commands/readiness.js";
 import type { HealthReport } from "../src/health/index.js";
 import { runReview } from "../src/commands/review.js";
 import { runSimSurface } from "../src/commands/sim.js";
+import { proveRun } from "./proven-run.js";
 
 interface Envelope {
   schema_version: string;
@@ -186,7 +187,7 @@ test("readiness --json: a repo report is a success envelope", async () => {
     ),
     "readiness"
   );
-  assert.equal(data.schemaVersion, "readiness.v1");
+  assert.equal(data.schemaVersion, "readiness.v2");
   assert.equal((data.health as { verdict: string }).verdict, "pass");
 });
 
@@ -267,6 +268,7 @@ async function guidedSimWorkspace(withControl = true): Promise<string> {
     }),
     "utf8"
   );
+  await proveRun(runDir, simDir);
   return cwd;
 }
 
@@ -277,7 +279,7 @@ async function review(cwd: string, target: string): Promise<Driven> {
 test("review --json: a guided-sim artifact review is a success envelope", async () => {
   const cwd = await guidedSimWorkspace();
   const data = assertSuccess(await review(cwd, ".riptide/sim/artifacts/smoke"), "review");
-  assert.equal(data.schema_version, "guided-sim-review.v1");
+  assert.equal(data.schema_version, "guided-sim-review.v2");
   assert.equal(data.status, "passed");
 });
 
@@ -325,6 +327,21 @@ test("review --json: every known failure path carries a stable code and a next a
   await writeFile(path.join(campaign, "campaign-summary.json"), "{}", "utf8");
   await writeFile(path.join(campaign, "retention-manifest.json"), JSON.stringify({ entries: [] }), "utf8");
   assertFailure(await review(cwd, "campaign"), "review", "review_no_retained_cases", 2);
+
+  // A surfaced guided-sim sweep retains no cases by design: its review passes
+  // and names where the Breaches are.
+  const surfaced = path.join(cwd, "surfaced");
+  await mkdir(surfaced);
+  await writeFile(
+    path.join(surfaced, "campaign-summary.json"),
+    JSON.stringify({ campaign: { adapter: "guided-sim" }, execution_honesty: { status: "pass" } }),
+    "utf8"
+  );
+  await writeFile(path.join(surfaced, "retention-manifest.json"), JSON.stringify({ entries: [] }), "utf8");
+  const data = assertSuccess(await review(cwd, "surfaced"), "review");
+  assert.deepEqual(data.retained_cases, []);
+  assert.deepEqual(data.execution_honesty, { status: "pass" });
+  assert.match(String(data.next), /invariant_fires.*sim debug .*--flows <flows_per_iteration>/);
 });
 
 // ---------------------------------------------------------------------------
@@ -361,6 +378,78 @@ test("assess --json: every known failure path carries a stable code and a next a
     "assess_no_evidence",
     1
   );
+
+  // A sweep's run folder straight from `sim run --out`, before `sim surface`, names the surface step,
+  // and never offers the workspace as a way round it.
+  const unsurfaced = await guidedSimWorkspace(true);
+  const runOnly = assertFailure(
+    await drive(unsurfaced, (io) => runAssess(".riptide/sim/artifacts/smoke", { json: true }, io)),
+    "assess",
+    "assess_run_not_surfaced",
+    1
+  );
+  assert.match(String(runOnly.error?.next), /`riptide sim surface \.riptide\/sim\/artifacts\/smoke --out \.riptide\/sim\/artifacts\/smoke --json`/);
+  assert.doesNotMatch(String(runOnly.error?.next), /riptide assess \.riptide /);
+
+  // The workspace holding that sweep (iteration 3 breaks `solvency`) is not rated as one passed run.
+  const asRun = assertFailure(
+    await drive(unsurfaced, (io) => runAssess(".riptide", { json: true }, io)),
+    "assess",
+    "assess_sweep_needs_surface",
+    1
+  );
+  assert.match(String(asRun.error?.message), /a sweep's run document reads passed even when its cells fail/);
+  assert.match(String(asRun.error?.next), /`riptide sim surface \.riptide\/sim\/artifacts\/smoke --out \.riptide\/sim\/artifacts\/smoke --json`/);
+
+  // A surface whose crate changed after its run describes a sim that no longer exists.
+  const edited = await surfaced(true);
+  await writeFile(path.join(edited, ".riptide", "sim", "Riptide.toml"), "# edited after the run\n", { flag: "a" });
+  const stale = assertFailure(
+    await drive(edited, (io) => runAssess(".riptide", { json: true }, io)),
+    "assess",
+    "assess_evidence_stale",
+    1
+  );
+  assert.match(String(stale.error?.message), /an input of the sim crate \.riptide\/sim changed after the run/);
+  assert.match(String(stale.error?.next), /`riptide sim run \.riptide\/sim --out <run> --json`/);
+
+  // A surface built into its run's folder, whose run a later run then replaced, describes a run that is gone.
+  const rerun = await guidedSimWorkspace(true);
+  let surfaceErr = "";
+  assert.equal(
+    await runSimSurface(
+      ".riptide/sim/artifacts/smoke",
+      { sim: ".riptide/sim", out: ".riptide/sim/artifacts/smoke" },
+      { cwd: rerun, stdoutWrite: () => {}, stderrWrite: (chunk) => (surfaceErr += chunk) }
+    ),
+    0,
+    surfaceErr
+  );
+  const fresh = await drive(rerun, (io) => runAssess(".riptide/sim/artifacts/smoke", { json: true }, io));
+  assert.equal(fresh.envelope.ok, true, JSON.stringify(fresh.envelope.error));
+  const runFile = path.join(rerun, ".riptide", "sim", "artifacts", "smoke", "guided-sim-run.json");
+  await writeFile(runFile, `${await readFile(runFile, "utf8")}\n`, "utf8");
+  const replaced = assertFailure(
+    await drive(rerun, (io) => runAssess(".riptide/sim/artifacts/smoke", { json: true }, io)),
+    "assess",
+    "assess_evidence_stale",
+    1
+  );
+  assert.match(String(replaced.error?.message), /built from an earlier run than the guided-sim-run\.json beside it/);
+
+  // Provenance this CLI cannot read is refused, not skipped like a summary from before provenance.
+  const future = await surfaced(true);
+  const summaryFile = path.join(future, ".riptide", "campaign-summary.json");
+  const futureSummary = JSON.parse(await readFile(summaryFile, "utf8")) as { guided_sim_provenance: { schema_version: string } };
+  futureSummary.guided_sim_provenance.schema_version = "run-provenance.v99";
+  await writeFile(summaryFile, JSON.stringify(futureSummary), "utf8");
+  const unreadable = assertFailure(
+    await drive(future, (io) => runAssess(".riptide", { json: true }, io)),
+    "assess",
+    "assess_artifact_schema_mismatch",
+    1
+  );
+  assert.match(String(unreadable.error?.message), /records run provenance as "run-provenance\.v99"/);
 
   const cwd = await surfaced(true);
   assertFailure(

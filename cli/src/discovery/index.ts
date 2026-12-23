@@ -10,7 +10,7 @@
 // - Name = directory path relative to `.riptide/scenarios/`, with `/` as
 //   separator on every OS (Windows backslashes are normalized).
 // - `runConfigPath` is always absolute.
-// - Sort is plain lexicographic via `localeCompare(..., "en-US", { sensitivity: "variant" })`.
+// - Sort is by code point via `compareCodePoints`, the same on every machine.
 //   Deliberately NOT natural-numeric — `w100-s20` < `w25-s20`. Simpler,
 //   fewer cross-OS surprises. Document if/when users complain.
 // - Malformed run-config.json: emit a warning string, skip that scenario,
@@ -22,6 +22,7 @@
 
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { compareCodePoints } from "../compare.js";
 
 export interface DiscoveredScenario {
   name: string;
@@ -66,7 +67,7 @@ export async function discoverScenarios(
   // Stable sort: plain lexicographic, variant sensitivity. Explicit about
   // locale to keep behavior identical across user machines.
   scenarios.sort((a, b) =>
-    a.name.localeCompare(b.name, "en-US", { sensitivity: "variant" })
+    compareCodePoints(a.name, b.name)
   );
 
   return { kind: "ok", scenarios, warnings };

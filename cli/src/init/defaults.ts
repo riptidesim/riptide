@@ -17,9 +17,11 @@ import {
   normalizeIdlName,
   observationTypeFor,
   type IdlAccountFacts,
+  type IdlAccountSlot,
   type IdlFacts,
   type IdlInstructionFacts
 } from "./idl-facts.js";
+import { accountCoveredWithoutBinding } from "../sim/account-coverage.js";
 import { DEFAULT_ACTOR_PERSONA } from "./personas-catalog.js";
 
 export interface DefaultedAccount {
@@ -56,54 +58,6 @@ export interface DefaultAdapterPlan {
   unsupportedFields: string[];
 }
 
-// Instruction account slots the generic runtime already satisfies without
-// an `[accounts]` binding. Mirrors the linter's
-// `isRecognizedGenericSigner` so a defaulted adapter and `riptide lint`
-// agree on what counts as resolved.
-const RECOGNIZED_GENERIC_SIGNERS = new Set([
-  "admin",
-  "adminauthority",
-  "agent",
-  "agentauthority",
-  "authority",
-  "managerauthority",
-  "owner",
-  "payer",
-  "tokenauthority",
-  "trader",
-  "user",
-  "userauthority"
-]);
-
-// Mirrors the linter's `isWellKnownGenericAccountAlias`.
-const WELL_KNOWN_ACCOUNT_ALIASES = new Set([
-  "system",
-  "system_program",
-  "spl_token",
-  "token",
-  "token_program",
-  "spl_token_2022",
-  "token_2022",
-  "token_2022_program",
-  "associated_token",
-  "associated_token_program",
-  "ata",
-  "rent",
-  "rent_sysvar",
-  "sysvar_rent",
-  "clock",
-  "clock_sysvar",
-  "sysvar_clock",
-  "instructions_sysvar",
-  "sysvar_instructions",
-  "slot_hashes",
-  "slot_hashes_sysvar",
-  "sysvar_slot_hashes",
-  "stake_history",
-  "stake_history_sysvar",
-  "sysvar_stake_history"
-]);
-
 // Field names that make an account per-actor rather than global. The
 // signal is a declared `pubkey` field, not the account's name, so a
 // `pool` that stores an `owner` is still read as an agent account.
@@ -121,7 +75,11 @@ const AGENT_OWNER_FIELDS = new Set([
  * Plan a defaulted adapter. Returns `undefined` when the IDL declares
  * nothing init can act on — the caller then keeps the thin scaffold.
  */
-export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | undefined {
+/**
+ * The adapter init can write from the IDL alone, or, when it can map
+ * nothing, why (`unmapped`), so the warning can say so.
+ */
+export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | { unmapped: string[] } {
   const inferredAssumptions: string[] = [];
   const unsupportedFields: string[] = [];
 
@@ -129,7 +87,7 @@ export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | undefi
   const declared = new Map(accounts.map((account) => [account.name, account]));
   const instructions = planInstructions(facts, declared, unsupportedFields);
 
-  if (accounts.length === 0 && instructions.length === 0) return undefined;
+  if (accounts.length === 0 && instructions.length === 0) return { unmapped: unsupportedFields };
 
   // Only accounts an instruction actually touches stay in the adapter;
   // an unreferenced account would widen the observed surface without
@@ -139,7 +97,10 @@ export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | undefi
       .filter((instruction) => instructions.some((mapped) => mapped.name === instruction.name))
       .flatMap((instruction) => instruction.accounts.map((slot) => slot.name))
   );
-  const liveAccounts = accounts.filter((account) => touched.has(account.name));
+  // With nothing mapped yet, every account stays: whoever maps the first
+  // instruction needs its size.
+  const liveAccounts =
+    instructions.length === 0 ? accounts : accounts.filter((account) => touched.has(account.name));
 
   if (liveAccounts.length > 0) {
     inferredAssumptions.push(
@@ -153,7 +114,7 @@ export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | undefi
   }
   if (instructions.length > 0) {
     inferredAssumptions.push(
-      "Every mapped instruction resolves all of its IDL account slots against `[accounts]`, a declared address, a recognized signer seat, or a well-known program/sysvar; nothing else was mapped."
+      "Every mapped instruction resolves all of its IDL account slots against `[accounts]`, a declared address, a signer seat, a well-known program/sysvar, or the PDA seeds and `has_one` relations its generated `resolve` derives; nothing else was mapped."
     );
   }
   inferredAssumptions.push(
@@ -187,10 +148,18 @@ function planAccounts(facts: IdlFacts, unsupported: string[]): DefaultedAccount[
   const byNormalizedName = new Map(
     facts.accounts.map((account) => [normalizeIdlName(account.name), account])
   );
+  // A signer slot is a wallet, not a program-owned data account, even when its
+  // name matches an IDL account type (a `contributor` signer beside a
+  // `Contributor` record), unless it signs only to be created.
   const slotNames = new Set<string>();
+  const wallets = new Set<string>();
   for (const instruction of facts.instructions) {
-    for (const slot of instruction.accounts) slotNames.add(slot.name);
+    for (const slot of instruction.accounts) {
+      if (!slot.signer) slotNames.add(slot.name);
+      else if (!signsAsNewAccount(slot, instruction)) wallets.add(slot.name);
+    }
   }
+  for (const name of wallets) slotNames.delete(name);
 
   const planned: DefaultedAccount[] = [];
   const rejected = new Set<string>();
@@ -223,6 +192,17 @@ function planAccounts(facts: IdlFacts, unsupported: string[]): DefaultedAccount[
   return planned;
 }
 
+/**
+ * A data account created at a fresh keypair signs once, for its own creation:
+ * written, and beside the signer that pays for it. A wallet signs alone or
+ * read-only.
+ */
+function signsAsNewAccount(slot: IdlAccountSlot, instruction: IdlInstructionFacts): boolean {
+  return (
+    slot.signer && slot.writable && instruction.accounts.some((other) => other.signer && other.name !== slot.name)
+  );
+}
+
 function accountSpace(account: IdlAccountFacts, facts: IdlFacts): number | undefined {
   if (account.declaredSize !== undefined) return account.declaredSize;
   if (account.fields.length === 0) return undefined;
@@ -248,14 +228,30 @@ function planInstructions(
   const mapped: DefaultedInstruction[] = [];
 
   for (const instruction of facts.instructions) {
+    const created = instruction.accounts.filter((slot) => slot.signer && declared.has(slot.name));
+    if (created.length > 0) {
+      unsupported.push(
+        `instruction \`${instruction.name}\` — creates ${created
+          .map((slot) => `\`${slot.name}\``)
+          .join(", ")}, which signs with its own new key: call it in tick-0 setup, signed by that keypair, not as a persona action`
+      );
+      continue;
+    }
+
+    const derived = facts.derivedAccounts.get(instruction.name) ?? new Set<string>();
     const unresolved = instruction.accounts
-      .filter((slot) => !slotIsSatisfied(slot, declared))
+      .filter((slot) => !declared.has(slot.name) && !accountCoveredWithoutBinding(slot, derived))
       .map((slot) => slot.name);
     if (unresolved.length > 0) {
+      const types = facts.accounts.map((account) => `\`${account.name}\``);
       unsupported.push(
         `instruction \`${instruction.name}\` — account slot(s) ${unresolved
           .map((name) => `\`${name}\``)
-          .join(", ")} could not be resolved from the IDL`
+          .join(", ")} could not be resolved from the IDL` +
+          (types.length > 0
+            ? ` (a slot is matched to the IDL account type of the same name; this IDL's types are ${types.join(", ")}): ` +
+              "declare each under `[accounts]` with its `space`"
+            : "")
       );
       continue;
     }
@@ -265,7 +261,7 @@ function planInstructions(
       unsupported.push(
         `instruction \`${instruction.name}\` — takes ${instruction.args.length} args (${instruction.args
           .map((arg) => `\`${arg.name}\``)
-          .join(", ")}); Riptide would have to invent the non-runtime values`
+          .join(", ")}); map it with \`amount = "<arg>"\` and the other args under \`args\`, as literals or \`"@persona.<name>"\` values`
       );
       continue;
     }
@@ -292,17 +288,6 @@ function amountBinding(instruction: IdlInstructionFacts): string | undefined | "
   if (instruction.args.length > 1) return "unsupported";
   const arg = instruction.args[0]!;
   return isRuntimeAmountType(arg.type) ? arg.name : "unsupported";
-}
-
-function slotIsSatisfied(
-  slot: { name: string; signer: boolean; optional: boolean; address?: string },
-  declared: Map<string, DefaultedAccount>
-): boolean {
-  if (slot.optional) return true;
-  if (declared.has(slot.name)) return true;
-  if (slot.address !== undefined) return true;
-  if (slot.signer && RECOGNIZED_GENERIC_SIGNERS.has(normalizeIdlName(slot.name))) return true;
-  return WELL_KNOWN_ACCOUNT_ALIASES.has(slot.name);
 }
 
 function titleize(name: string): string {
@@ -392,7 +377,8 @@ ${instructionLines}
 
 ${actionBlocks}${actionBlocks.length > 0 ? "\n\n" : ""}${observationsSection}
 
-# One program-agnostic actor spread evenly across the mapped actions.
+# One program-agnostic actor spread evenly across the mapped actions: each
+# flow it draws one action in proportion to action_weights.
 # Behavioral archetypes need protocol meaning; the \`/riptide-assess\` Skill owns them.
 ${personaBlocks}${personaBlocks.length > 0 ? "\n\n" : ""}[lineage]
 idl_source = ${tomlString(idlRelPath)}

@@ -213,9 +213,25 @@ test("sim cartography: risk-surface.json bytes are stable for a fixed sweep (R6.
   assert.equal(digest, SURFACE_SHA256, "guided-sim cartography surface bytes drifted from the recorded pin");
 });
 
+test("sim cartography: a cell is judged on its completed runs, so a cell of errored runs is empty, not safe", () => {
+  const doc = syntheticSweepDoc();
+  // Every run at 0 bps errors: before, the cell read 3 runs at a 0% failure rate.
+  for (const iteration of doc.iterations) {
+    if ((iteration.parameters as Record<string, number>).rate_shock_bps === 0) iteration.status = "failed";
+  }
+  const surface = JSON.parse(buildCartographyArtifacts({ runDoc: doc, sweep: SWEEP, cartography: CARTO }).riskSurfaceJson) as {
+    cells: Array<{ coords: Array<{ bin_index: number }>; run_count: number; invariant_failure_rate: number }>;
+    warnings: string[];
+  };
+  const cell = (bin: number) => surface.cells.find((candidate) => candidate.coords[0]!.bin_index === bin)!;
+  assert.equal(cell(0).run_count, 0);
+  assert.equal(cell(1).run_count, 2, "the 100-bps cell keeps its two completed runs, not the errored third");
+  assert.ok(surface.warnings.some((warning) => /4 run\(s\) errored or were skipped and are left off the surface/.test(warning)), surface.warnings.join(" | "));
+});
+
 // Recorded gate hash for the synthetic sweep above. Regenerate intentionally if
 // the surface schema or this fixture changes.
-const SURFACE_SHA256 = "c6f363ad604426e3bb5af4d8c9d00bb376b805ea21332094ceed8cf6e2ea238e";
+const SURFACE_SHA256 = "e655d3afea7b67ffae902ac3f95c7925fa8ca674d90c0cd7d19bd0056a31d30b";
 
 /**
  * A synthetic 2-D guided-sim sweep over `rate_shock_bps` x `collateral_ratio`
@@ -332,4 +348,510 @@ test("sim cartography: a 2-D sweep maps both axes into a full 2-D surface + rows
   // row reads 0%. (Both rows present => a real 2-D grid.)
   assert.match(narrative, /\| 0 \| ░ 0\.0% \| ░ 0\.0% \| ░ 0\.0% \|/);
   assert.match(narrative, /\| 300 \| █ 100\.0% \| █ 100\.0% \| ▓ 50\.0% \|/);
+});
+
+test("sim cartography: a sweep axis declares who controls it, in both manifest forms", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-control-"));
+  try {
+    const flat = path.join(root, "flat.toml");
+    await writeFile(
+      flat,
+      '[sim.sweep]\nname = "donation_multiple"\nvalues = [0, 1, 10]\ncontrol = "adversary"\n',
+      "utf8"
+    );
+    assert.deepEqual(sweepAxes((await readSweepConfig(flat))!), [
+      { name: "donation_multiple", values: [0, 1, 10], control: "adversary" }
+    ]);
+
+    const multi = path.join(root, "multi.toml");
+    await writeFile(
+      multi,
+      [
+        "[sim.sweep]",
+        "[[sim.sweep.axes]]",
+        'name = "donation_multiple"',
+        "values = [0, 1]",
+        'control = "adversary"',
+        "[[sim.sweep.axes]]",
+        'name = "fee_bps"',
+        "values = [10, 30]",
+        'control = "protocol"',
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+    assert.deepEqual(sweepAxes((await readSweepConfig(multi))!), [
+      { name: "donation_multiple", values: [0, 1], control: "adversary" },
+      { name: "fee_bps", values: [10, 30], control: "protocol" }
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("sim cartography: the surface records a declared axis control, and only when declared", () => {
+  const plain = buildCartographyArtifacts({ runDoc: syntheticSweepDoc(), sweep: SWEEP, cartography: CARTO });
+  assert.doesNotMatch(plain.riskSurfaceJson, /"control"/);
+
+  const adversarial = buildCartographyArtifacts({
+    runDoc: syntheticSweepDoc(),
+    sweep: { ...SWEEP, control: "adversary" },
+    cartography: CARTO
+  });
+  const surface = JSON.parse(adversarial.riskSurfaceJson) as RiskSurfaceDocument;
+  assert.equal(surface.axes[0]!.control, "adversary");
+});
+
+/** A full fee x donation sweep, two seeds per cell (the surface's minimum), failing where `fails` says. */
+function feeDonationDoc(fees: number[], donations: number[], fails: (fee: number, donation: number) => boolean): GuidedSimRunDocument {
+  return gridDoc({ fee_bps: fees, donation: donations }, (point) => fails(point.fee_bps!, point.donation!));
+}
+
+async function assessedMarkdown(doc: GuidedSimRunDocument, sweep: Parameters<typeof buildCartographyArtifacts>[0]["sweep"]) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-bounds-"));
+  try {
+    await emitCartographyRoot(
+      buildCartographyArtifacts({
+        runDoc: doc,
+        sweep,
+        cartography: CARTO,
+        positiveControl: { parameter: "donation", value: 0 },
+        lifecycle: { required_flows: ["deposit"] }
+      }),
+      root
+    );
+    assert.equal(await runAssess(root, {}, { stdoutWrite: () => {}, stderrWrite: () => {}, color: false }), 0);
+    return await readFile(path.join(root, "assessment.md"), "utf8");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("sim cartography: only protocol-controlled bounds are recommended; market and adversary bounds are conditions", async () => {
+  const fees = [1, 5, 9];
+  const donations = [0, 10, 100];
+  const doc = feeDonationDoc(fees, donations, (fee, donation) => donation === 100 || (fee === 9 && donation === 10));
+  const sweepWith = (fee: "protocol" | "market", donation: "adversary" | "market") => ({
+    name: "fee_bps",
+    values: fees,
+    seedsPerValue: 1,
+    axes: [
+      { name: "fee_bps", values: fees, control: fee },
+      { name: "donation", values: donations, control: donation }
+    ]
+  });
+
+  // Mixed: the fee is recommended, the donation is only the condition it held under.
+  const mixed = await assessedMarkdown(doc, sweepWith("protocol", "adversary"));
+  assert.match(mixed, /recommended parameter region \(`fee_bps` in \{1, 5\}\) while `donation` in \{0, 10\}/);
+
+  // Market only: nothing is recommended.
+  const market = await assessedMarkdown(doc, sweepWith("market", "market"));
+  assert.match(market, /region the market did not push into/);
+  assert.match(market, /Held only under these market conditions/);
+  assert.doesNotMatch(market, /Recommended bounds/);
+  assert.doesNotMatch(market, /recommended parameter region/);
+});
+
+async function verdictOf(
+  doc: GuidedSimRunDocument,
+  sweep: Parameters<typeof buildCartographyArtifacts>[0]["sweep"],
+  positiveControl = { parameter: "donation", value: 0 }
+) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-verdict-"));
+  try {
+    await emitCartographyRoot(
+      buildCartographyArtifacts({
+        runDoc: doc,
+        sweep,
+        cartography: CARTO,
+        positiveControl,
+        lifecycle: { required_flows: ["deposit"] }
+      }),
+      root
+    );
+    let output = "";
+    const capture = (chunk: string) => {
+      output += chunk;
+    };
+    const exitCode = await runAssess(root, {}, { stdoutWrite: capture, stderrWrite: capture, color: false });
+    assert.equal(exitCode, 0, output);
+    const model = JSON.parse(await readFile(path.join(root, "assessment.json"), "utf8")) as {
+      verdict: { value: string; rationale: string };
+    };
+    // The recommendation is narrative: rendered into the report, not stored in the model.
+    return { ...model.verdict, report: await readFile(path.join(root, "assessment.md"), "utf8") };
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+/** Every combination of `axes`, `seeds` runs each, failing where `fails` says and leaving out what `runs` drops. */
+function gridDoc(
+  axes: Record<string, number[]>,
+  fails: (point: Record<string, number>) => boolean,
+  runs: (point: Record<string, number>) => number = () => 2
+): GuidedSimRunDocument {
+  const names = Object.keys(axes);
+  let points: Record<string, number>[] = [{}];
+  for (const name of names) points = points.flatMap((point) => axes[name]!.map((value) => ({ ...point, [name]: value })));
+  const iterations = [];
+  let idx = 0;
+  for (const point of points) {
+    for (let seed = 0; seed < runs(point); seed += 1) {
+      iterations.push({
+        iteration: idx,
+        seed: idx.toString(16).padStart(64, "0"),
+        status: "passed",
+        panic: false,
+        parameters: point,
+        metrics: { bad_debt: fails(point) ? 1 : 0 },
+        tx_outcomes: [{ label: "deposit", ok: true }],
+        ...(fails(point) ? { invariant_fires: ["solvency"] } : {})
+      });
+      idx += 1;
+    }
+  }
+  return { status: "passed", base_seed: "52".repeat(32), retained_failing_seed: null, iterations };
+}
+
+test("sim cartography: needs_fix only when every protocol setting is shown broken and the adversary shown to cause it", async () => {
+  const fee = { name: "fee_bps", values: [1, 5], control: "protocol" as const };
+  const donation = { name: "donation", values: [0, 10], control: "adversary" as const };
+  const sweep = { name: "fee_bps", values: fee.values, seedsPerValue: 2, axes: [fee, donation] };
+  const breaksAtFeeOne = (point: Record<string, number>) => point.fee_bps === 1 && point.donation === 10;
+
+  // Every cell ran twice and fee=5 held everywhere: tune, and the advice agrees with the verdict.
+  const full = await verdictOf(gridDoc({ fee_bps: fee.values, donation: donation.values }, breaksAtFeeOne), sweep);
+  assert.equal(full.value, "needs_campaign_tuning", full.rationale);
+  assert.match(full.report, /`fee_bps=5` held at every/);
+  assert.doesNotMatch(full.report, /change the program so the invariant holds across the swept region, then rerun/);
+
+  // fee=5 never ran at donation=10: no setting is shown to hold, but none is shown broken either.
+  const missing = await verdictOf(
+    gridDoc({ fee_bps: fee.values, donation: donation.values }, breaksAtFeeOne, (point) =>
+      point.fee_bps === 5 && point.donation === 10 ? 0 : 2
+    ),
+    sweep
+  );
+  assert.equal(missing.value, "needs_campaign_tuning", missing.rationale);
+  assert.match(missing.rationale, /no protocol setting was shown to hold: `fee_bps=5` ran too few times or left cells empty/);
+
+  // fee=5 ran once per cell where two were declared: too few to recommend it.
+  const sparse = await verdictOf(
+    gridDoc({ fee_bps: fee.values, donation: donation.values }, breaksAtFeeOne, (point) => (point.fee_bps === 5 ? 1 : 2)),
+    sweep
+  );
+  assert.equal(sparse.value, "needs_campaign_tuning", sparse.rationale);
+  assert.match(sparse.rationale, /`fee_bps=5` ran too few times/);
+
+  // A market shock breaks every cell it touches, whatever the donation: not the adversary's doing.
+  const shock = { name: "shock", values: [0, 1], control: "market" as const };
+  const marketOnly = await verdictOf(
+    gridDoc({ fee_bps: fee.values, donation: donation.values, shock: shock.values }, (point) => point.shock === 1),
+    { ...sweep, axes: [fee, donation, shock] },
+    { parameter: "shock", value: 0 }
+  );
+  assert.notEqual(marketOnly.value, "needs_fix", marketOnly.rationale);
+  assert.doesNotMatch(marketOnly.rationale, /adversary-controlled `donation` reaches/);
+
+  // The adversary breaks both fees, at the calm market only: needs_fix, naming where.
+  const shown = await verdictOf(
+    gridDoc(
+      { fee_bps: fee.values, donation: donation.values, shock: shock.values },
+      (point) => point.donation === 10 && point.shock === 0
+    ),
+    { ...sweep, axes: [fee, donation, shock] },
+    { parameter: "shock", value: 1 }
+  );
+  assert.equal(shown.value, "needs_fix", shown.rationale);
+  assert.match(shown.rationale, /`donation` reaches 10 \(at `shock=0`\)/);
+});
+
+test("sim cartography: a protocol setting that holds at every adversary value is tuning, not needs_fix", async () => {
+  const fees = [1, 5];
+  const donations = [100, 10, 0];
+  const sweep = {
+    name: "fee_bps",
+    values: fees,
+    seedsPerValue: 2,
+    axes: [
+      { name: "fee_bps", values: fees, control: "protocol" as const },
+      { name: "donation", values: donations, control: "adversary" as const }
+    ]
+  };
+
+  // Only fee=1 breaks, at donations 100 and 10: fee=5 holds against every donation.
+  const tunable = await verdictOf(feeDonationDoc(fees, donations, (fee, donation) => fee === 1 && donation >= 10), sweep);
+  assert.equal(tunable.value, "needs_campaign_tuning", tunable.rationale);
+  assert.match(tunable.rationale, /protocol setting `fee_bps=5` held at every market and adversary value swept/);
+  assert.match(tunable.report, /`fee_bps=5` held at every (market and adversary value swept, so|value the adversary was swept at:) keep the protocol there/);
+  assert.doesNotMatch(tunable.report, /not a setting the protocol can hold/);
+
+  // A fee axis that declares no control is still the protocol's to set.
+  const undeclared = {
+    ...sweep,
+    axes: [{ name: "fee_bps", values: fees }, sweep.axes[1]!]
+  };
+  const tunableUndeclared = await verdictOf(
+    feeDonationDoc(fees, donations, (fee, donation) => fee === 1 && donation >= 10),
+    undeclared
+  );
+  assert.equal(tunableUndeclared.value, "needs_campaign_tuning", tunableUndeclared.rationale);
+
+  // Both fees break: no setting holds, and the lowest breaking donation is 10,
+  // though the sweep declared 100 first.
+  const broken = await verdictOf(feeDonationDoc(fees, donations, (_fee, donation) => donation >= 10), sweep);
+  assert.equal(broken.value, "needs_fix", broken.rationale);
+  assert.match(broken.rationale, /`donation` reaches 10;/);
+});
+
+test("sim cartography: invariant failures along an adversary axis are needs_fix, not tuning", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-needs-fix-"));
+  try {
+    // Without the returned-error iteration: incomplete evidence is `blocked` first.
+    const doc = syntheticSweepDoc();
+    doc.iterations = doc.iterations.filter((iteration) => iteration.status === "passed");
+    const artifacts = buildCartographyArtifacts({
+      runDoc: doc,
+      sweep: { ...SWEEP, control: "adversary" },
+      cartography: CARTO,
+      positiveControl: { parameter: "rate_shock_bps", value: 0 },
+      lifecycle: { required_flows: ["open_swap", "settle_period", "liquidate_position"] }
+    });
+    await emitCartographyRoot(artifacts, root);
+    let stdout = "";
+    const exitCode = await runAssess(root, {}, {
+      stdoutWrite: (chunk) => {
+        stdout += chunk;
+      },
+      stderrWrite: () => {},
+      color: false
+    });
+    assert.equal(exitCode, 0, stdout);
+    const model = JSON.parse(await readFile(path.join(root, "assessment.json"), "utf8")) as {
+      verdict: { value: string; rationale: string };
+    };
+    assert.equal(model.verdict.value, "needs_fix");
+    assert.match(model.verdict.rationale, /`rate_shock_bps` reaches 300/);
+    assert.match(model.verdict.rationale, /no protocol setting/);
+    const md = await readFile(path.join(root, "assessment.md"), "utf8");
+    assert.doesNotMatch(md, /tune parameters into it/);
+    assert.doesNotMatch(md, /Recommended bounds/);
+    assert.match(md, /Held only here on adversary-controlled axes/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * The synthetic sweep with `solvency` checked after every flow step: the
+ * 300-bps runs that fire break right after a service in step 2 and recover at step 4; the 500-bps
+ * runs break at step 1 and stay broken; one 0-bps run never has the account it
+ * reads; the rest hold throughout.
+ */
+function stepCheckedDoc(): GuidedSimRunDocument {
+  const doc = syntheticSweepDoc();
+  for (const iteration of doc.iterations) {
+    const bps = (iteration.parameters as Record<string, number>).rate_shock_bps;
+    const fired = (iteration.invariant_fires ?? []).length > 0;
+    iteration.step_checked_invariants = ["solvency"];
+    if (fired && bps === 300) {
+      iteration.invariant_steps = [
+        { invariant: "solvency", step: 2, outcome: "breached", service: "OracleService" },
+        { invariant: "solvency", step: 4, outcome: "held" }
+      ];
+    } else if (fired) {
+      iteration.invariant_steps = [{ invariant: "solvency", step: 1, outcome: "breached" }];
+    } else if (bps === 0 && iteration.iteration === 0) {
+      iteration.invariant_steps = [{ invariant: "solvency", step: 0, outcome: "unavailable" }];
+    }
+  }
+  return doc;
+}
+
+test("sim cartography: the summary says, per step-checked invariant, where it first broke and whether it recovered", () => {
+  const { campaignSummary } = buildCartographyArtifacts({ runDoc: stepCheckedDoc(), sweep: SWEEP, cartography: CARTO });
+  // 12 runs, one errored (100 bps, seed 2) and left out: 11 checked.
+  assert.deepEqual(campaignSummary.guided_sim_step_checks, [
+    {
+      invariant: "solvency",
+      runs: 11,
+      breached_runs: 4,
+      first_breach_step: { min: 1, median: 1, max: 2 },
+      first_breach_after_service: { OracleService: 1 },
+      recovered_runs: 1,
+      unjudged_runs: 1
+    }
+  ]);
+  // A sweep with no step checks carries no such field.
+  const plain = buildCartographyArtifacts({ runDoc: syntheticSweepDoc(), sweep: SWEEP, cartography: CARTO });
+  assert.equal(plain.campaignSummary.guided_sim_step_checks, undefined);
+});
+
+test("sim cartography: the Assessment shows what the checks after every flow step found", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-steps-"));
+  let markdown: string;
+  try {
+    await emitCartographyRoot(
+      buildCartographyArtifacts({
+        runDoc: stepCheckedDoc(),
+        sweep: SWEEP,
+        cartography: CARTO,
+        positiveControl: { parameter: "rate_shock_bps", value: 0 },
+        lifecycle: { required_flows: ["open_swap", "settle_period", "liquidate_position"] }
+      }),
+      root
+    );
+    let stdout = "";
+    const exitCode = await runAssess(root, {}, { stdoutWrite: (chunk) => (stdout += chunk), stderrWrite: () => {}, color: false });
+    assert.equal(exitCode, 0, stdout);
+    markdown = await readFile(path.join(root, "assessment.md"), "utf8");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+  assert.match(markdown, /Invariants checked after every flow step as well as at the end\./);
+  assert.match(markdown, /\| `solvency` \| 11 \| 4 \| 1–2 \(median 1\) \| 1 \| 1 \|/);
+  assert.match(
+    markdown,
+    /`solvency` first broke right after a service rather than a flow in 1 of its 4 breaking run\(s\): `OracleService` \(1\)\./
+  );
+});
+
+test("sim cartography: an every_step invariant never judged at any step blocks the Assessment", async () => {
+  const doc = stepCheckedDoc();
+  // Its account never exists between flows: unavailable at step 0, every run.
+  for (const iteration of doc.iterations) {
+    iteration.invariant_steps = [{ invariant: "solvency", step: 0, outcome: "unavailable" }];
+  }
+  const artifacts = buildCartographyArtifacts({
+    runDoc: doc,
+    sweep: SWEEP,
+    cartography: CARTO,
+    positiveControl: { parameter: "rate_shock_bps", value: 0 },
+    lifecycle: { required_flows: ["open_swap", "settle_period", "liquidate_position"] }
+  });
+  const gate = artifacts.campaignSummary.execution_honesty!.gates.find((entry) => entry.id === "step_checks_judged");
+  assert.equal(gate?.status, "fail");
+  assert.match(gate!.detail, /`solvency` is checked after every flow step but could not be judged at any step of any run/);
+
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-step-gate-"));
+  try {
+    await emitCartographyRoot(artifacts, root);
+    let stdout = "";
+    const exitCode = await runAssess(root, { json: true }, { stdoutWrite: (chunk) => (stdout += chunk), stderrWrite: () => {}, color: false });
+    assert.notEqual(exitCode, 0);
+    const envelope = JSON.parse(stdout) as { error?: { code: string; message: string } };
+    assert.equal(envelope.error?.code, "assess_honesty_gates_blocked");
+    assert.match(envelope.error!.message, /step_checks_judged/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+
+  // Judged in some run: the gate passes. No step checks: no such gate at all.
+  const judged = buildCartographyArtifacts({ runDoc: stepCheckedDoc(), sweep: SWEEP, cartography: CARTO });
+  assert.equal(judged.campaignSummary.execution_honesty!.gates.find((entry) => entry.id === "step_checks_judged")?.status, "pass");
+  const plain = buildCartographyArtifacts({ runDoc: syntheticSweepDoc(), sweep: SWEEP, cartography: CARTO });
+  assert.equal(plain.campaignSummary.execution_honesty!.gates.some((entry) => entry.id === "step_checks_judged"), false);
+});
+
+test("sim cartography: a run that broke an invariant and then errored is a failure whose metrics are left out", async () => {
+  const doc = syntheticSweepDoc();
+  // The first 500-bps run broke solvency, then the program refused a later flow.
+  const stopped = doc.iterations.find((iteration) => iteration.parameters?.rate_shock_bps === 500)!;
+  stopped.status = "failed";
+  stopped.error = "flow liquidate_position failed: custom program error: 0x1771\nlogs follow";
+  stopped.metrics = { bad_debt: 999_999, liquidations: 99 };
+  const artifacts = buildCartographyArtifacts({
+    runDoc: doc,
+    sweep: SWEEP,
+    cartography: CARTO,
+    positiveControl: { parameter: "rate_shock_bps", value: 0 },
+    lifecycle: { required_flows: ["open_swap", "settle_period", "liquidate_position"] }
+  });
+  const summary = artifacts.campaignSummary;
+  assert.deepEqual(summary.guided_sim_stopped_after_breach, [
+    {
+      iteration: stopped.iteration,
+      parameters: { rate_shock_bps: 500 },
+      invariants: ["solvency"],
+      error: "flow liquidate_position failed: custom program error: 0x1771"
+    }
+  ]);
+  // Its partial metrics, and those of the run that errored outright, are in no figure.
+  assert.equal(summary.lending!.total_bad_debt.max, 5002);
+  assert.equal(summary.lending!.total_liquidations.max, 3);
+  assert.equal(summary.lending!.completed_runs_with_metrics, 10);
+  const surface = JSON.parse(artifacts.riskSurfaceJson) as {
+    warnings: string[];
+    cells: Array<{
+      coords: Array<{ bin_index: number }>;
+      run_count: number;
+      invariant_failure_rate: number;
+      metrics: Record<string, { count: number }>;
+    }>;
+  };
+  // 500 bps is the fourth bin.
+  const cell = surface.cells.find((entry) => entry.coords[0]!.bin_index === 3)!;
+  assert.equal(cell.run_count, 3);
+  assert.equal(cell.invariant_failure_rate, 1);
+  assert.equal(cell.metrics.bad_debt!.count, 2);
+  assert.ok(surface.warnings.some((warning) => /1 run\(s\) broke an invariant and then stopped with an error/.test(warning)));
+
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-stopped-"));
+  try {
+    await emitCartographyRoot(artifacts, root);
+    let stdout = "";
+    const exitCode = await runAssess(root, {}, { stdoutWrite: (chunk) => (stdout += chunk), stderrWrite: () => {}, color: false });
+    assert.equal(exitCode, 0, stdout);
+    const markdown = await readFile(path.join(root, "assessment.md"), "utf8");
+    assert.match(markdown, /1 run\(s\) broke an invariant and then stopped with an error\. They count as failures/);
+    assert.match(markdown, /- Run 9 at `rate_shock_bps` = 500: broke `solvency`, then stopped: flow liquidate_position failed: custom program error: 0x1771\n/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("sim cartography: skipped actions say who skipped them, which account was gone and what it was needed for", async () => {
+  const doc = syntheticSweepDoc();
+  for (const iteration of doc.iterations.slice(0, 2)) {
+    iteration.skipped = { take_offer: 3 };
+    iteration.skip_reasons = [
+      { instruction: "take_offer", persona: "taker", missing: "offer", needed_for: "maker", count: 2 },
+      { instruction: "take_offer", persona: "whale", missing: "offer", needed_for: "maker", count: 1 },
+      { instruction: "take_offer", persona: "whale", missing: "offer", needed_for: "offer", unassigned: true, count: 1 }
+    ];
+  }
+  const artifacts = buildCartographyArtifacts({
+    runDoc: doc,
+    sweep: SWEEP,
+    cartography: CARTO,
+    positiveControl: { parameter: "rate_shock_bps", value: 0 },
+    lifecycle: { required_flows: ["open_swap", "settle_period", "liquidate_position"] }
+  });
+  assert.deepEqual(artifacts.campaignSummary.guided_sim_skips, [
+    {
+      instruction: "take_offer",
+      count: 6,
+      reasons: [
+        { persona: "taker", missing: "offer", needed_for: "maker", count: 4 },
+        { persona: "whale", missing: "offer", needed_for: "maker", count: 2 },
+        { persona: "whale", missing: "offer", needed_for: "offer", unassigned: true, count: 2 }
+      ]
+    }
+  ]);
+  const root = await mkdtemp(path.join(os.tmpdir(), "carto-skips-"));
+  try {
+    await emitCartographyRoot(artifacts, root);
+    let stdout = "";
+    const exitCode = await runAssess(root, {}, { stdoutWrite: (chunk) => (stdout += chunk), stderrWrite: () => {}, color: false });
+    assert.equal(exitCode, 0, stdout);
+    const markdown = await readFile(path.join(root, "assessment.md"), "utf8");
+    assert.match(
+      markdown,
+      /\| `take_offer` \| 6 \| `offer` gone, needed for `maker` \(`taker`, 4\); `offer` gone, needed for `maker` \(`whale`, 2\); `offer` never given to the actor: no export or binding \(`whale`, 2\) \| 0 \| — \|/
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

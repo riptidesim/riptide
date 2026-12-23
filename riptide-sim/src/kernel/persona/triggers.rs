@@ -31,15 +31,19 @@ fn matches_observation_value(
     expected: &TriggerValue,
 ) -> bool {
     match (observed, expected) {
-        (ObservationValue::Int(left), TriggerValue::Int(right)) => compare_i64(*left, op, *right),
+        // i128 holds every i64 and u64, so a balance above i64::MAX compares
+        // as the large number it is rather than wrapping negative.
+        (ObservationValue::Int(left), TriggerValue::Int(right)) => {
+            compare_int(i128::from(*left), op, i128::from(*right))
+        }
         (ObservationValue::Int(left), TriggerValue::UInt(right)) => {
-            compare_i64(*left, op, *right as i64)
+            compare_int(i128::from(*left), op, i128::from(*right))
         }
         (ObservationValue::UInt(left), TriggerValue::Int(right)) => {
-            compare_i64(*left as i64, op, *right)
+            compare_int(i128::from(*left), op, i128::from(*right))
         }
         (ObservationValue::UInt(left), TriggerValue::UInt(right)) => {
-            compare_i64(*left as i64, op, *right as i64)
+            compare_int(i128::from(*left), op, i128::from(*right))
         }
         (ObservationValue::Bool(left), TriggerValue::Bool(right)) => {
             matches!(op, ComparisonOp::Eq) && left == right
@@ -51,7 +55,7 @@ fn matches_observation_value(
     }
 }
 
-fn compare_i64(left: i64, op: ComparisonOp, right: i64) -> bool {
+fn compare_int(left: i128, op: ComparisonOp, right: i128) -> bool {
     match op {
         ComparisonOp::Lt => left < right,
         ComparisonOp::Gt => left > right,
@@ -95,7 +99,7 @@ pub fn evaluate_trigger(
         condition_label: label(&trigger.condition),
         score_boost: trigger
             .weight_boost
-            .unwrap_or_else(|| trigger.severity as f64 * 0.1),
+            .unwrap_or(trigger.severity as f64 * 0.1),
     })
 }
 
@@ -129,6 +133,26 @@ mod tests {
             },
             1_000.0,
         )
+    }
+
+    #[test]
+    fn an_unsigned_value_above_i64_max_compares_as_large() {
+        let huge = ObservationValue::UInt(u64::MAX);
+        assert!(matches_observation_value(
+            &huge,
+            ComparisonOp::Gt,
+            &TriggerValue::UInt(0)
+        ));
+        assert!(matches_observation_value(
+            &huge,
+            ComparisonOp::Gt,
+            &TriggerValue::Int(-1)
+        ));
+        assert!(!matches_observation_value(
+            &huge,
+            ComparisonOp::Lt,
+            &TriggerValue::Int(0)
+        ));
     }
 
     #[test]

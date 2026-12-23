@@ -53,6 +53,7 @@ function deriveRepoRootFromAdapterPath(adapterPath: string): string | null {
   return null;
 }
 import type { Adapter, AdapterLineage, AccountOwner } from "../schemas/adapter.js";
+import { accountCoveredWithoutBinding, derivedAccountsFromRawIdl } from "../sim/account-coverage.js";
 import { lintSemantics } from "./semantics.js";
 import { lintSemanticsBreadth } from "./semantics_breadth.js";
 
@@ -113,6 +114,7 @@ interface IdlAccountSlot {
   writable?: boolean;
   optional?: boolean;
   address?: string;
+  relations?: string[];
 }
 
 interface IdlInstruction {
@@ -276,7 +278,7 @@ export async function lintAdapter(input: LintInput): Promise<LintReport> {
     };
   }
 
-  const coverage = lintAdapterAgainstJsonIdl(adapter, adapterName, idl, findings);
+  const coverage = lintAdapterAgainstJsonIdl(adapter, adapterName, idl, findings, derivedAccountsFromRawIdl(JSON.parse(raw)));
 
   return {
     adapterPath,
@@ -293,7 +295,8 @@ export function lintAdapterAgainstJsonIdl(
   adapter: Adapter,
   adapterName: string,
   idl: JsonIdl,
-  findings: LintFinding[]
+  findings: LintFinding[],
+  resolveDerived: ReadonlyMap<string, ReadonlySet<string>> = new Map()
 ): CoverageReport {
   const idlInstructionsByName = new Map(idl.instructions.map((ix) => [ix.name, ix]));
   const idlAccountsByName = new Map(idl.accounts.map((a) => [a.name, a]));
@@ -337,9 +340,11 @@ export function lintAdapterAgainstJsonIdl(
       }
     }
 
+    // The same coverage rule `riptide init` maps by (account-coverage.ts).
+    const derived = resolveDerived.get(idlIx.name) ?? new Set<string>();
     const missingAccounts = uniqueSorted(
       idlIx.accounts
-        .filter((account) => !idlInstructionAccountIsSatisfied(adapter, account))
+        .filter((account) => !(account.name in adapter.accounts) && !accountCoveredWithoutBinding(account, derived))
         .map((account) => account.name)
     );
     if (missingAccounts.length > 0) {
@@ -348,7 +353,7 @@ export function lintAdapterAgainstJsonIdl(
         code: "instruction-account-not-declared",
         subject: `[instructions].${ixName}`,
         message:
-          `adapter maps instruction \`${ixName}\`, but required IDL account(s) ${formatList(missingAccounts)} are not declared under [accounts] and are not recognized signers or well-known program/sysvar accounts.`,
+          `adapter maps instruction \`${ixName}\`, but required IDL account(s) ${formatList(missingAccounts)} are not declared under [accounts] and are neither the instruction's first signer (the persona actor), a recognized signer alias nor a well-known program/sysvar account.`,
         hint: `Add account bindings such as:\n${missingAccounts.map(suggestAccountStub).join("\n\n")}`,
       });
     }
@@ -700,64 +705,6 @@ function isValidExternalOwner(owner: AccountOwner | undefined): boolean {
   return false;
 }
 
-function idlInstructionAccountIsSatisfied(adapter: Adapter, account: IdlAccountSlot): boolean {
-  if (account.optional === true) return true;
-  if (account.name in adapter.accounts) return true;
-  if (account.address !== undefined && account.address.trim().length > 0) return true;
-  if (account.signer === true && isRecognizedGenericSigner(account.name)) return true;
-  return isWellKnownGenericAccountAlias(account.name);
-}
-
-function isRecognizedGenericSigner(value: string): boolean {
-  switch (normalizeIdlName(value)) {
-    case "admin":
-    case "adminauthority":
-    case "agent":
-    case "agentauthority":
-    case "authority":
-    case "managerauthority":
-    case "owner":
-    case "payer":
-    case "tokenauthority":
-    case "trader":
-    case "user":
-    case "userauthority":
-      return true;
-    default:
-      return false;
-  }
-}
-
-function isWellKnownGenericAccountAlias(value: string): boolean {
-  return [
-    "system",
-    "system_program",
-    "spl_token",
-    "token",
-    "token_program",
-    "spl_token_2022",
-    "token_2022",
-    "token_2022_program",
-    "associated_token",
-    "associated_token_program",
-    "ata",
-    "rent",
-    "rent_sysvar",
-    "sysvar_rent",
-    "clock",
-    "clock_sysvar",
-    "sysvar_clock",
-    "instructions_sysvar",
-    "sysvar_instructions",
-    "slot_hashes",
-    "slot_hashes_sysvar",
-    "sysvar_slot_hashes",
-    "stake_history",
-    "stake_history_sysvar",
-    "sysvar_stake_history",
-  ].includes(value);
-}
-
 function suggestAccountStub(accountName: string): string {
   const kind = guessAccountKind(accountName);
   const extra = guessAccountExtra(accountName);
@@ -989,6 +936,7 @@ function parseIdlInstructionAccounts(accountsRaw: unknown[]): IdlAccountSlot[] {
         isMut?: unknown;
         optional?: unknown;
         address?: unknown;
+        relations?: unknown;
       };
       if (Array.isArray(record.accounts)) {
         visit(record.accounts);
@@ -1001,6 +949,9 @@ function parseIdlInstructionAccounts(accountsRaw: unknown[]): IdlAccountSlot[] {
         writable: boolValue(record.writable) ?? boolValue(record.isMut),
         optional: boolValue(record.optional),
         address: typeof record.address === "string" ? record.address : undefined,
+        relations: Array.isArray(record.relations)
+          ? record.relations.filter((value): value is string => typeof value === "string")
+          : undefined,
       });
     }
   };

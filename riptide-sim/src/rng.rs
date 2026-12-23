@@ -75,8 +75,10 @@ pub fn seed_from_hex(raw: &str) -> anyhow::Result<[u8; 32]> {
             trimmed.len()
         );
     }
-    if trimmed.len() % 2 != 0 {
-        anyhow::bail!("seed hex must have an even number of characters");
+    if !trimmed.len().is_multiple_of(2) {
+        anyhow::bail!(
+            "seed `{trimmed}` has an odd number of hex digits: a seed is whole bytes, so pass `0{trimmed}`"
+        );
     }
     let mut seed = [0u8; 32];
     for (idx, chunk) in trimmed.as_bytes().chunks(2).enumerate() {
@@ -97,6 +99,13 @@ fn hex_nibble(byte: u8) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_odd_length_seed_names_the_whole_byte_form() {
+        let err = seed_from_hex("1").unwrap_err().to_string();
+        assert!(err.contains("pass `01`"), "{err}");
+        assert_eq!(seed_from_hex("01").unwrap()[0], 1);
+    }
 
     #[test]
     fn seeded_rng_reproduces_values() {

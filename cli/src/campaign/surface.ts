@@ -1,6 +1,7 @@
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 
-import type { JsonScalar, ParameterDistribution } from "./schema.js";
+import type { AxisControl, JsonScalar, ParameterDistribution } from "./schema.js";
+import { compareCodePoints } from "../compare.js";
 
 /**
  * risk-surface.v1 — quantitative risk-surface contract (Phase 1: types only).
@@ -47,7 +48,7 @@ import type { JsonScalar, ParameterDistribution } from "./schema.js";
  * order, filesystem order, or `Map`/`Object` insertion order:
  *
  * 1. **Axis order** — swept axes are sorted ascending by `name`
- *    (`localeCompare`), matching `campaign-summary.v1`'s `parameters` ordering.
+ *    (`compareCodePoints`), matching `campaign-summary.v1`'s `parameters` ordering.
  * 2. **Bin order** — `bins[].index` is 0-based in the canonical bin order
  *    described per {@link RiskSurfaceBinningPolicy} below.
  * 3. **Cell order** — `cells[]` is sorted by the tuple of `coords[].bin_index`
@@ -212,6 +213,8 @@ export interface RiskSurfaceAxis {
   distribution: string;
   /** Optional unit carried from the parameter distribution. */
   unit?: string;
+  /** Who sets this parameter, when the sweep declares it. */
+  control?: AxisControl;
   kind: RiskSurfaceAxisKind;
   binning: RiskSurfaceBinningPolicy;
   /** Bins in canonical order; `bins[i].index === i`. */
@@ -271,6 +274,32 @@ export interface RiskSurfaceCell {
 }
 
 /** A cell's coordinate on one axis. */
+/**
+ * A safe region's bounds split by who sets each axis. Only `settable` bounds
+ * (protocol-controlled, or with no declared control) are settings an operator
+ * can keep; market and adversary bounds are the conditions the evidence held
+ * under, chosen by someone else.
+ */
+/** Who sets an axis: one with no declared control is a protocol setting. */
+export function effectiveControl(axis: Pick<RiskSurfaceAxis, "control">): AxisControl {
+  return axis.control ?? "protocol";
+}
+
+export function partitionBoundsByControl(
+  doc: Pick<RiskSurfaceDocument, "axes">,
+  bounds: RiskSurfaceAxisBound[]
+): { settable: RiskSurfaceAxisBound[]; market: RiskSurfaceAxisBound[]; adversary: RiskSurfaceAxisBound[] } {
+  const control = (bound: RiskSurfaceAxisBound) => {
+    const axis = doc.axes.find((entry) => entry.name === bound.axis);
+    return axis ? effectiveControl(axis) : "protocol";
+  };
+  return {
+    settable: bounds.filter((bound) => control(bound) === "protocol"),
+    market: bounds.filter((bound) => control(bound) === "market"),
+    adversary: bounds.filter((bound) => control(bound) === "adversary")
+  };
+}
+
 export interface RiskSurfaceCellCoord {
   axis: string;
   bin_index: number;
@@ -420,8 +449,10 @@ export interface RiskSurfaceRunInput {
   tvl: number | null;
   /** Lending available-liquidity floor (`EnrichedRun.metrics.minAvailableLiquidity`). */
   availableLiquidity: number | null;
-  /** Deterministic risk score (`EnrichedRun.metrics.riskScore`); generic-class metric. */
-  riskScore: number;
+  /** Deterministic risk score (`EnrichedRun.metrics.riskScore`); generic-class metric; null when the run did not finish. */
+  riskScore: number | null;
+  /** A run that broke an invariant and then stopped with an error: a failure, with no metrics. */
+  stoppedAfterBreach?: boolean;
 }
 
 /** Optional overrides for the surface-config thresholds; each defaults to its constant. */
@@ -468,8 +499,24 @@ export function buildRiskSurfaceDocument(input: BuildRiskSurfaceInput): RiskSurf
   // Place each run onto the grid. Runs missing a swept-axis coordinate cannot
   // be positioned and are excluded (never silently — a warning is emitted).
   const placements = new Map<string, RiskSurfaceRunInput[]>();
+  // Only completed runs are evidence about the protocol. A run that errored or
+  // was skipped says nothing about whether the invariants hold, so counting it
+  // in a cell's denominator would make a cell of errors look safe.
+  const evidence = input.runs.filter((run) => run.status === "pass" || run.status === "fail");
+  const withheld = input.runs.length - evidence.length;
+  if (withheld > 0) {
+    warnings.push(
+      `${withheld} run(s) errored or were skipped and are left off the surface: a cell's run count and failure rate cover completed runs only`
+    );
+  }
+  const stopped = evidence.filter((run) => run.stoppedAfterBreach).length;
+  if (stopped > 0) {
+    warnings.push(
+      `${stopped} run(s) broke an invariant and then stopped with an error: they count as failures, but their metrics are left out because the run did not finish`
+    );
+  }
   let unplaceable = 0;
-  for (const run of input.runs) {
+  for (const run of evidence) {
     const coord = placeRun(run, axes);
     if (!coord) {
       unplaceable += 1;
@@ -522,7 +569,7 @@ export function buildRiskSurfaceDocument(input: BuildRiskSurfaceInput): RiskSurf
     );
   }
 
-  const sensitivity = buildSensitivity(axes, input.runs);
+  const sensitivity = buildSensitivity(axes, evidence);
   const safeRegion = buildSafeRegion(axes, cells, config.safe_region_failure_rate_threshold);
 
   const document: Omit<RiskSurfaceDocument, "surface_digest"> = {
@@ -583,7 +630,7 @@ function buildAxes(
   defaultContinuousBinCount: number
 ): RiskSurfaceAxis[] {
   const axes: RiskSurfaceAxis[] = [];
-  for (const name of Object.keys(parameters).sort((a, b) => a.localeCompare(b))) {
+  for (const name of Object.keys(parameters).sort((a, b) => compareCodePoints(a, b))) {
     const distribution = parameters[name]!;
     const axis = buildAxis(name, distribution, defaultContinuousBinCount);
     if (axis && axis.bins.length >= 2) axes.push(axis);
@@ -599,7 +646,8 @@ function buildAxis(
   const base = {
     name,
     distribution: distributionLabel(distribution),
-    ...(distribution.unit !== undefined ? { unit: distribution.unit } : {})
+    ...(distribution.unit !== undefined ? { unit: distribution.unit } : {}),
+    ...(distribution.control !== undefined ? { control: distribution.control } : {})
   };
   if (distribution.distribution === "fixed" || distribution.distribution === "discrete") {
     const values = distribution.distribution === "fixed"
@@ -776,7 +824,7 @@ function buildSensitivity(
   entries.sort(
     (a, b) =>
       compareNumbersDesc(a.failure_rate_spread, b.failure_rate_spread) ||
-      a.axis.localeCompare(b.axis)
+      compareCodePoints(a.axis, b.axis)
   );
   const ranking = entries.map((entry, index) => ({ ...entry, rank: index + 1 }));
   return { method: SENSITIVITY_METHOD, ranking };
@@ -910,9 +958,12 @@ function buildSafeRegion(
   return {
     threshold,
     status: "found",
-    message:
-      `Recommended bounds are a single representable region whose populated cells stayed at or under the ` +
-      `${formatRate(threshold)} failure-rate threshold within this declared, fixed-seed parameter region.`,
+    message: axes.some((axis) => axis.control === "adversary" || axis.control === "market")
+      ? `The safe region is a single representable region whose populated cells stayed at or under the ` +
+        `${formatRate(threshold)} failure-rate threshold within this declared, fixed-seed parameter region; ` +
+        "on market- and adversary-controlled axes it is the conditions the evidence held under, not a bound to keep."
+      : `Recommended bounds are a single representable region whose populated cells stayed at or under the ` +
+        `${formatRate(threshold)} failure-rate threshold within this declared, fixed-seed parameter region.`,
     bounds: axes.map((axis, position) => axisBoundForIndices(axis, region.intervals[position]?.indices ?? [])),
     worst_case_failure_rate: region.worst
   };

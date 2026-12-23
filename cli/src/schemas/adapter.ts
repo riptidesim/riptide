@@ -8,7 +8,9 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import { z } from "zod";
+import { ArgLiteralSchema } from "./arg-literal.js";
 import { ProgramErrorEntrySchema } from "./errors.js";
+import { GenesisSchema, genesisProblems } from "./genesis.js";
 
 export const LENDING_ACTIONS = [
   "deposit",
@@ -200,16 +202,7 @@ function hasNonEmptyRuntimePath(value: string | undefined): boolean {
   return value !== undefined && value.trim().length > 0;
 }
 
-// literal-bound IDL args for multi-arg dispatch.
-// Accepts natural TOML primitives: numbers (integer literals, no
-// floats), booleans, and strings (used for base58-encoded pubkey
-// literals). Mirrors `engine/src/adapter/schema.rs::ArgLiteral`.
-export const ArgLiteralSchema = z.union([
-  z.boolean(),
-  z.number().int(),
-  z.string()
-]);
-export type ArgLiteral = z.infer<typeof ArgLiteralSchema>;
+export { ArgLiteralSchema, type ArgLiteral } from "./arg-literal.js";
 
 export const InstructionMappingSchema = z.object({
   action: z.string().min(1),
@@ -220,8 +213,11 @@ export const InstructionMappingSchema = z.object({
   // integers; bool as boolean; pubkey as base58 string). Empty by default so
   // every single-arg adapter continues to parse byte-for-byte.
   args: z.record(z.string(), ArgLiteralSchema).default({}),
-  bindings: z.record(z.string(), ArgLiteralSchema).optional()
-});
+  bindings: z.record(z.string(), ArgLiteralSchema).optional(),
+  // Accounts of this instruction that must exist for the action to be sent:
+  // without one it is a skip naming it, not a send the program refuses.
+  requires: z.array(z.string().min(1)).optional()
+}).strict();
 type ParsedInstructionMapping = z.infer<typeof InstructionMappingSchema>;
 export type InstructionMapping = Omit<ParsedInstructionMapping, "bindings"> & {
   bindings?: ParsedInstructionMapping["bindings"];
@@ -253,8 +249,13 @@ export const ACCOUNT_DECODER_PRESETS = [
 ] as const;
 export const LAYOUT_FIELD_TYPES = [
   "u8",
+  "u16",
+  "u32",
   "u64",
   "u128",
+  "i8",
+  "i16",
+  "i32",
   "i64",
   "i128",
   "bool",
@@ -287,18 +288,25 @@ export const AccountDefinitionSchema = z.object({
   pda: PdaDefinitionSchema.optional(),
   owner: AccountOwnerSchema.optional(),
   decoder: AccountDecoderSchema.optional(),
-});
+}).strict();
 
 export const ActionDefinitionSchema = z.object({
   label: z.string().min(1).optional(),
   takes: z.array(z.string().min(1)).default([]),
-});
+}).strict();
 
 export const ObservationTypeSchema = z.enum(["int", "uint", "bool", "pubkey", "map"]);
 const ObservationShapeSchema = z.object({
   label: z.string().min(1).optional(),
   type: ObservationTypeSchema,
-});
+  /** `<[accounts] role>.<field>`: the generated sim reads the observation from that account. */
+  from: z.string().min(1).optional(),
+  /**
+   * `"zero"`: an account `from` names that does not exist reads as 0 (a token
+   * balance). Without it the observation is unavailable, and no trigger on it fires.
+   */
+  missing: z.literal("zero").optional(),
+}).strict();
 const AutoObservationDefinitionSchema = z.object({
   accounts: z.array(z.string().min(1)).default([]),
 }).strict();
@@ -312,7 +320,7 @@ export const PersonaTriggerSchema = z.object({
   if: z.string().min(1),
   then: z.string().min(1),
   weight_boost: z.number().finite(),
-});
+}).strict();
 
 export const PersonaDefinitionSchema = z.object({
   label: z.string().min(1).optional(),
@@ -327,7 +335,7 @@ export const PersonaDefinitionSchema = z.object({
   // variant. Empty by default to preserve byte-stable parsing of
   // adapters.
   persona_args: z.record(z.string(), ArgLiteralSchema).default({})
-});
+}).strict();
 
 // declarative invariants block. Flat `{ name?, field, op,
 // value }` triples evaluated by the engine after every tick snapshot.
@@ -340,7 +348,7 @@ export const InvariantSchema = z.object({
   field: z.string().min(1),
   op: InvariantOpSchema,
   value: z.number().finite(),
-});
+}).strict();
 export type Invariant = z.infer<typeof InvariantSchema>;
 
 // generic oracle injection. Adapters can declare
@@ -358,7 +366,7 @@ export const OracleDefinitionSchema = z.object({
   base_price: z.number().finite().default(100),
   exponent: z.number().int().min(-128).max(127).default(0),
   confidence: z.number().int().nonnegative().optional(),
-});
+}).strict();
 export type OracleDefinition = z.infer<typeof OracleDefinitionSchema>;
 
 // engine-triggered scheduled actions. Each entry tells
@@ -370,25 +378,40 @@ export const ScheduledActionSchema = z.object({
   interval_ticks: z.number().int().positive(),
   accounts: z.array(z.string().min(1)).default([]),
   args: z.record(z.string(), z.unknown()).default({}),
-});
+}).strict();
 export type ScheduledAction = z.infer<typeof ScheduledActionSchema>;
 
-export const SemanticFieldTypeSchema = z.enum(["u64", "u128", "i64", "i128", "bool", "pubkey"]);
+export const SemanticFieldTypeSchema = z.enum(LAYOUT_FIELD_TYPES);
 export type SemanticFieldType = z.infer<typeof SemanticFieldTypeSchema>;
 
 export const SemanticRoleSchema = z.object({
   source: z.string().min(1),
   fields: z.record(z.string(), SemanticFieldTypeSchema),
+  /**
+   * What the role's fields are while its account does not exist: `zero` (a
+   * closed token account holds nothing) or `unavailable` (a position that is
+   * not open has no health factor; invariants reading it are not judged).
+   */
+  missing: z.enum(["zero", "unavailable"]).optional(),
 }).strict();
 export type SemanticRole = z.infer<typeof SemanticRoleSchema>;
 
 export const SemanticInvariantSeveritySchema = z.enum(["error", "warn"]);
 export type SemanticInvariantSeverity = z.infer<typeof SemanticInvariantSeveritySchema>;
 
+/**
+ * When an invariant is judged: `end` once the iteration's flows have run, or
+ * `every_step` after each flow step as well (a breach is recorded and the run
+ * goes on, so a later step can show the recovery; the end check still runs).
+ */
+export const InvariantCheckSchema = z.enum(["end", "every_step"]);
+export type InvariantCheck = z.infer<typeof InvariantCheckSchema>;
+
 export const SemanticInvariantSchema = z.object({
   name: z.string().min(1),
   expr: z.string().min(1),
   severity: SemanticInvariantSeveritySchema.default("error"),
+  check: InvariantCheckSchema.optional(),
   description: z.string().min(1).optional(),
 }).strict();
 export type SemanticInvariant = z.infer<typeof SemanticInvariantSchema>;
@@ -422,6 +445,8 @@ export const SemanticsSchema = z.object({
   roles: z.record(z.string(), SemanticRoleSchema).default({}),
   derived: z.record(z.string(), z.string().min(1)).default({}),
   invariants: z.array(SemanticInvariantSchema).default([]),
+  /** When the family's Floor Invariants are judged, unless one is declared with its own `check`. */
+  floors: InvariantCheckSchema.optional(),
   extensions: z.record(z.string(), z.unknown()).default({}),
   oracles: z.record(z.string(), z.array(OracleBindingSchema)).default({}),
   collections: z.record(z.string(), CollectionDefSchema).default({}),
@@ -451,6 +476,10 @@ export const AdapterLineageSchema = z.object({
 export type AdapterLineage = z.infer<typeof AdapterLineageSchema>;
 
 export const AdapterSchema = z.object({
+  // 2 marks a recipe adapter: `[genesis]` builds tick 0 and the state table
+  // is spelled `[state]`. Absent is format 1.
+  format: z.union([z.literal(1), z.literal(2)]).optional(),
+  genesis: GenesisSchema.optional(),
   protocol: ProtocolSchema.optional(),
   instructions: z.record(z.string(), InstructionMappingSchema),
   state_mapping: z.record(z.string(), z.string()),
@@ -467,7 +496,7 @@ export const AdapterSchema = z.object({
   semantics: SemanticsSchema.optional(),
   errors: z.array(ProgramErrorEntrySchema).default([]),
   lineage: AdapterLineageSchema.optional(),
-});
+}).strict();
 export type RawAdapter = z.infer<typeof AdapterSchema>;
 export type AccountDefinition = Omit<z.infer<typeof AccountDefinitionSchema>, "space"> & {
   space: number;
@@ -633,6 +662,11 @@ function validateAdapterIdentifiers(adapter: Adapter, path: string): void {
     if (isObservationShapeDefinition(definition) && definition.label !== undefined) {
       checkLabel(path, `${scope}.label`, definition.label);
     }
+    if (isObservationShapeDefinition(definition) && definition.from !== undefined) {
+      checkObservationSource(path, scope, definition, adapter.accounts);
+    } else if (isObservationShapeDefinition(definition) && definition.missing !== undefined) {
+      throw new Error(`${path}: \`${scope}.missing\`: it says how an account \`from\` names reads when it does not exist, so it needs a \`from\``);
+    }
   }
   for (const [personaName, persona] of Object.entries(adapter.personas)) {
     checkIdentifier(path, `[personas].${personaName}`, personaName);
@@ -649,37 +683,167 @@ function validateAdapterIdentifiers(adapter: Adapter, path: string): void {
   }
 }
 
+/**
+ * The weight key for doing nothing: a persona draws it against its actions'
+ * weights, so `{ refund_offer = 1, no_op = 3 }` acts in about a quarter of
+ * flows. Without it a persona acts nearly every flow.
+ */
+export const NO_OP_ACTION = "no_op";
+
+/**
+ * A schema issue in words an author can act on. An unknown key, which the
+ * adapter would otherwise silently drop (a `require` meant as `requires`, a
+ * `[semantic]` table), names the keys that are allowed there and the closest.
+ */
+function issueMessage(issue: z.core.$ZodIssue): string {
+  if (issue.code !== "unrecognized_keys") return issue.message;
+  const known = knownKeysAt(issue.path);
+  return issue.keys
+    .map((key) => {
+      const near = closest(key, known);
+      const personaArg = known.includes("persona_args")
+        ? `a value an instruction reads as \`@persona.${key}\` goes in \`persona_args = { ${key} = ... }\``
+        : undefined;
+      const hint =
+        near && personaArg
+          ? `; did you mean \`${near}\`? Or ${personaArg}`
+          : near
+            ? `; did you mean \`${near}\`?`
+            : personaArg
+              ? `; ${personaArg}`
+              : "";
+      return `unknown key \`${key}\`${hint} (allowed here: ${known.map((name) => `\`${name}\``).join(", ")})`;
+    })
+    .join("; ");
+}
+
+/** The keys the adapter schema allows at `path`, walking records and arrays by their values. */
+function knownKeysAt(path: readonly PropertyKey[]): string[] {
+  let schema: unknown = AdapterSchema;
+  const unwrap = (current: unknown): unknown => {
+    for (;;) {
+      const def = (current as { _zod?: { def?: { type?: string; innerType?: unknown; in?: unknown } } })._zod?.def;
+      if (!def) return current;
+      if (def.innerType !== undefined && ["optional", "default", "nullable", "readonly", "catch", "prefault"].includes(def.type ?? "")) {
+        current = def.innerType;
+      } else if (def.type === "pipe") {
+        current = def.in;
+      } else {
+        return current;
+      }
+    }
+  };
+  for (const segment of path) {
+    const def = (unwrap(schema) as { _zod: { def: { type: string; shape?: Record<string, unknown>; valueType?: unknown; element?: unknown } } })._zod.def;
+    if (def.type === "object") schema = def.shape?.[String(segment)];
+    else if (def.type === "record") schema = def.valueType;
+    else if (def.type === "array") schema = def.element;
+    else return [];
+    if (schema === undefined) return [];
+  }
+  const def = (unwrap(schema) as { _zod?: { def?: { type?: string; shape?: Record<string, unknown> } } })._zod?.def;
+  return def?.type === "object" && def.shape ? Object.keys(def.shape).sort() : [];
+}
+
+/** The known key within two edits of `key` (or containing it), if any. */
+function closest(key: string, known: string[]): string | undefined {
+  let best: { name: string; distance: number } | undefined;
+  for (const name of known) {
+    const distance = editDistance(key, name);
+    if (distance <= 2 && (!best || distance < best.distance)) best = { name, distance };
+  }
+  return best?.name ?? known.find((name) => name.startsWith(key) || key.startsWith(name));
+}
+
+/**
+ * The adapter as the schema reads it: a format-2 adapter's `[state]` becomes
+ * `state_mapping`. Refuses the spellings that would mean something else in
+ * the other format: `[genesis]` or `[state]` without `format = 2`, and
+ * `[state_mapping]` in format 2. Every released Engine requires
+ * `state_mapping`, so it rejects a format-2 adapter instead of ignoring its
+ * recipe.
+ */
+export function normalizeAdapterFormat(raw: unknown, path: string): unknown {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const table = raw as Record<string, unknown>;
+  const has = (key: string) => Object.prototype.hasOwnProperty.call(table, key);
+  if (table.format === 2) {
+    if (has("state_mapping")) {
+      throw new Error(`${path}: \`state_mapping\`: a format-2 adapter spells this table \`[state]\``);
+    }
+    // A recipe that maps no state needs no `[state]` table.
+    if (!has("state")) return { ...table, state_mapping: {} };
+    const { state, ...rest } = table;
+    return { ...rest, state_mapping: state };
+  }
+  if (has("genesis")) {
+    throw new Error(`${path}: \`genesis\`: a recipe needs \`format = 2\` at the top of the adapter (and its state table spelled \`[state]\`)`);
+  }
+  if (has("state")) {
+    throw new Error(
+      `${path}: \`state\`: \`[state]\` is the format-2 spelling; add \`format = 2\`, or rename it \`[state_mapping]\``
+    );
+  }
+  return raw;
+}
+
 export function validateAdapter(raw: unknown, path: string): Adapter {
-  const parsed = AdapterSchema.safeParse(raw);
+  const parsed = AdapterSchema.safeParse(normalizeAdapterFormat(raw, path));
   if (!parsed.success) {
-    const first = parsed.error.issues[0];
-    const key = first.path.join(".");
-    throw new Error(`${path}: \`${key || "(root)"}\`: ${first.message}`);
+    throw adapterProblems(
+      path,
+      parsed.error.issues.map((issue) => `${path}: \`${issue.path.join(".") || "(root)"}\`: ${issueMessage(issue)}`)
+    );
   }
   const adapter = parsed.data;
 
+  // Inference rewrites the adapter the checks below read, so its failure stops here.
   normalizeGenericInference(adapter, path);
   const normalized = adapter as Adapter;
 
-  validateAdapterIdentifiers(normalized, path);
-  validateLineage(normalized, path);
-  validateSemantics(normalized, path);
-  validateErrors(normalized, path);
-  validateAccountBindings(normalized, path);
-  validateAccountOwners(normalized, path);
-  validateAccountDecoders(normalized, path);
-
-  const runtime = validateRuntimeSelection(normalized, path);
-  if (runtime === "lending") {
-    validateLending(normalized, path);
-  } else {
-    validateGeneric(normalized, path);
+  // The structural checks are independent of each other: report them all in
+  // one pass. The runtime checks read declarations the structural ones vet (a
+  // state mapping reads decoder fields), so they run only once those pass:
+  // otherwise one mistake would be reported again as its consequences.
+  const problems: string[] = [];
+  const check = (validate: () => void): void => {
+    try {
+      validate();
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error));
+    }
+  };
+  check(() => validateAdapterIdentifiers(normalized, path));
+  check(() => validateLineage(normalized, path));
+  check(() => validateSemantics(normalized, path));
+  check(() => validateErrors(normalized, path));
+  check(() => validateAccountBindings(normalized, path));
+  check(() => validateAccountOwners(normalized, path));
+  check(() => validateAccountDecoders(normalized, path));
+  if (normalized.genesis) {
+    problems.push(...genesisProblems(normalized.genesis, normalized).map((problem) => `${path}: ${problem}`));
   }
-
-  validateOracles(normalized, path, runtime);
-  validateScheduledActions(normalized, path, runtime);
+  if (problems.length === 0) {
+    const runtime = validateRuntimeSelection(normalized, path);
+    if (runtime === "lending") {
+      validateLending(normalized, path);
+    } else {
+      validateGeneric(normalized, path);
+    }
+    validateOracles(normalized, path, runtime);
+    validateScheduledActions(normalized, path, runtime);
+  }
+  if (problems.length > 0) throw adapterProblems(path, problems);
 
   return normalized;
+}
+
+/** One error carrying every problem; a single problem keeps its own message. */
+function adapterProblems(path: string, problems: string[]): Error {
+  if (problems.length === 1) return new Error(problems[0]);
+  const prefix = `${path}: `;
+  const lines = problems.map((problem) => `  - ${problem.startsWith(prefix) ? problem.slice(prefix.length) : problem}`);
+  return new Error(`${problems.length} problems in ${path}:\n${lines.join("\n")}`);
 }
 
 function validateRuntimeSelection(adapter: Adapter, path: string): Protocol {
@@ -736,9 +900,27 @@ function isAutoObservationDefinition(value: unknown): value is { accounts: strin
   return value !== null && typeof value === "object" && !Array.isArray(value) && "accounts" in value && !("type" in value);
 }
 
+function checkObservationSource(
+  path: string,
+  scope: string,
+  definition: { type: string; from?: string },
+  accounts: Record<string, unknown>
+): void {
+  const [role, field, ...rest] = (definition.from ?? "").split(".");
+  if (!role || !field || rest.length > 0) {
+    throw new Error(`${path}: \`${scope}.from\`: write it as \`<account role>.<field>\`, such as \`vault.amount\``);
+  }
+  if (!(role in accounts)) {
+    throw new Error(`${path}: \`${scope}.from\`: \`${role}\` is not an [accounts] role; declare it there or name one that is`);
+  }
+  if (definition.type !== "uint" && definition.type !== "int") {
+    throw new Error(`${path}: \`${scope}.from\`: an observation read from an account is a number, so its type is \`uint\` or \`int\``);
+  }
+}
+
 function isObservationShapeDefinition(
   value: unknown
-): value is { type: z.infer<typeof ObservationTypeSchema>; label?: string } {
+): value is { type: z.infer<typeof ObservationTypeSchema>; label?: string; from?: string; missing?: "zero" } {
   return value !== null && typeof value === "object" && !Array.isArray(value) && "type" in value;
 }
 
@@ -1082,6 +1264,18 @@ function validateSemantics(adapter: Adapter, path: string): void {
   for (const [roleName, role] of Object.entries(semantics.roles)) {
     checkSemanticName(path, `[semantics.roles].${roleName}`, roleName);
     validateSemanticSource(path, `[semantics.roles].${roleName}.source`, role.source);
+    const sourceAccount = role.source.startsWith("account.") ? role.source.slice("account.".length).split(".")[0]! : undefined;
+    if (
+      sourceAccount !== undefined &&
+      inferAdapterRuntime(adapter) === "generic" &&
+      !(sourceAccount in adapter.accounts)
+    ) {
+      const closest = closestName(sourceAccount, Object.keys(adapter.accounts));
+      throw new Error(
+        `${path}: \`[semantics.roles].${roleName}.source\`: account \`${escapeDiagnostic(sourceAccount)}\` is not declared in [accounts]` +
+          (closest ? `; did you mean \`${closest}\`?` : `; declare it there or source the role from one of ${JSON.stringify(Object.keys(adapter.accounts))}`)
+      );
+    }
     if (Object.keys(role.fields).length === 0) {
       throw new Error(
         `${path}: \`[semantics.roles].${roleName}.fields\`: semantic role must declare at least one typed field`
@@ -1536,8 +1730,15 @@ function accountDecoderPresetFields(name: string): Record<string, LayoutField> |
 function layoutFieldTypeSize(type: string): number | undefined {
   switch (type) {
     case "u8":
+    case "i8":
     case "bool":
       return 1;
+    case "u16":
+    case "i16":
+      return 2;
+    case "u32":
+    case "i32":
+      return 4;
     case "u64":
     case "i64":
       return 8;
@@ -1698,7 +1899,7 @@ function validateGeneric(adapter: Adapter, path: string): void {
   requireNonEmptyBlock(path, "[observations]", adapter.observations, "generic adapters must declare at least one observation");
   requireNonEmptyBlock(path, "[personas]", adapter.personas, "generic adapters must declare at least one persona");
   for (const [accountName, account] of Object.entries(adapter.accounts)) {
-    if (typeof account.space !== "number" || !Number.isInteger(account.space) || account.space <= 0) {
+    if (typeof account.space !== "number" || !Number.isInteger(account.space) || account.space < 0) {
       throw new Error(
         `${path}: \`[accounts].${accountName}.space\`: account space could not be resolved; set \`space = <bytes>\` or \`space = "auto"\` with a readable \`idl_path\``
       );
@@ -1778,7 +1979,7 @@ function validateGeneric(adapter: Adapter, path: string): void {
 
   for (const [personaName, persona] of Object.entries(adapter.personas)) {
     for (const actionName of Object.keys(persona.action_weights)) {
-      if (!(actionName in adapter.actions)) {
+      if (actionName !== NO_OP_ACTION && !(actionName in adapter.actions)) {
         throw new Error(
           `${path}: \`[personas].${personaName}.action_weights.${actionName}\`: unknown generic action \`${actionName}\`; expected one of ${JSON.stringify(Object.keys(adapter.actions))}`
         );
@@ -1844,4 +2045,28 @@ function validateTriggerCondition(
       `${path}: \`[personas].${personaName}.triggers[${index}].if\`: unsupported generic trigger operator \`${parts[1]}\`; expected one of ["<", ">", "=="]`
     );
   }
+}
+
+/** The candidate within a few edits of `name`, for a did-you-mean hint. */
+function closestName(name: string, candidates: string[]): string | undefined {
+  let best: { candidate: string; distance: number } | undefined;
+  for (const candidate of candidates) {
+    const distance = editDistance(name, candidate);
+    if (distance <= Math.max(2, Math.floor(name.length / 4)) && (!best || distance < best.distance)) {
+      best = { candidate, distance };
+    }
+  }
+  return best?.candidate;
+}
+
+function editDistance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j++) {
+      current[j] = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+    previous = current;
+  }
+  return previous[b.length]!;
 }

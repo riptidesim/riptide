@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rand::{rngs::StdRng, SeedableRng};
+use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 
-use crate::kernel::types::{ObservationValue, Policy};
+use crate::kernel::types::ObservationValue;
 
 use super::{
-    policy::{choose_best, score_actions, Decision, RuntimeAction},
+    policy::{choose, score_actions, Decision, RuntimeAction},
     state::Agent,
     triggers::{evaluate_trigger, FiredTrigger},
 };
@@ -23,6 +23,9 @@ pub struct AgentObservation {
     pub liquidation_threshold: f64,
     pub can_liquidate: bool,
     pub custom_observations: BTreeMap<String, ObservationValue>,
+    /// Observations declared but unavailable this step (the account they are
+    /// read from does not exist): a trigger on one does not fire.
+    pub unavailable_observations: BTreeSet<String>,
 }
 
 impl AgentObservation {
@@ -44,6 +47,7 @@ impl AgentObservation {
             liquidation_threshold: DEFAULT_LIQUIDATION_THRESHOLD,
             can_liquidate: false,
             custom_observations: BTreeMap::new(),
+            unavailable_observations: BTreeSet::new(),
         }
     }
 
@@ -85,42 +89,22 @@ impl AgentRuntime {
         }
     }
 
-    pub fn observe(
-        &self,
-        tick: u32,
-        policy: &Policy,
-        agent: &Agent,
-        oracle_price: f64,
-        start_price: f64,
-        utilization: f64,
-        available_liquidity: f64,
-        custom_observations: BTreeMap<String, ObservationValue>,
-    ) -> AgentObservation {
-        let equity = agent.equity(oracle_price);
-        let drawdown = if agent.peak_equity <= 0.0 {
-            0.0
-        } else {
-            ((agent.peak_equity - equity) / agent.peak_equity).max(0.0)
-        };
-        let exposure_limit = policy.max_exposure.max(0.01);
-        // TODO: Replace this market-wide liquidation proxy with target-specific
-        // health-factor checks once the harness exposes counterparties.
-        let can_liquidate = utilization > exposure_limit && oracle_price < start_price;
+    /// The persona runtime of one iteration, seeded from the iteration's seed:
+    /// every seed draws its own persona choices, and replaying the seed draws
+    /// the same ones.
+    /// The order `agents` roster members act in this step, drawn from the
+    /// runtime's seed: who reaches a contested account first (one offer, one
+    /// unhealthy position) is not fixed by the order personas were declared.
+    pub fn acting_order(&mut self, agents: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..agents).collect();
+        order.shuffle(&mut self.rng);
+        order
+    }
 
-        AgentObservation {
-            tick,
-            oracle_price,
-            utilization,
-            price_drop_from_start: if start_price > 0.0 {
-                ((start_price - oracle_price) / start_price).max(0.0)
-            } else {
-                0.0
-            },
-            portfolio_drawdown: drawdown,
-            available_liquidity,
-            liquidation_threshold: DEFAULT_LIQUIDATION_THRESHOLD,
-            can_liquidate,
-            custom_observations,
+    pub fn for_iteration(seed: [u8; 32]) -> Self {
+        Self {
+            rng: StdRng::from_seed(seed),
+            cooldowns: HashMap::new(),
         }
     }
 
@@ -150,7 +134,7 @@ impl AgentRuntime {
             }
         }
 
-        fired.sort_by(|left, right| right.severity.cmp(&left.severity));
+        fired.sort_by_key(|trigger| std::cmp::Reverse(trigger.severity));
         fired
     }
 
@@ -161,15 +145,8 @@ impl AgentRuntime {
         available_actions: &[RuntimeAction],
     ) -> Decision {
         let fired = self.evaluate_triggers(agent, observation);
-        let scores = score_actions(
-            &agent.policy,
-            available_actions,
-            agent,
-            observation,
-            &fired,
-            &mut self.rng,
-        );
-        choose_best(&scores, fired)
+        let scores = score_actions(&agent.policy, available_actions, agent, observation, &fired);
+        choose(&scores, fired, &mut self.rng)
     }
 }
 
@@ -214,25 +191,69 @@ mod tests {
     }
 
     #[test]
-    fn different_policies_choose_different_actions() {
-        let mut runtime_a = AgentRuntime::new(42);
-        let mut runtime_b = AgentRuntime::new(42);
-        let mut agent_a = Agent::new("a", policy("cautious", 0.9, 0.1), 1_000.0);
-        let mut agent_b = Agent::new("b", policy("aggressive", 0.1, 0.9), 1_000.0);
-        let observation = AgentObservation::new(1, 100.0, 0.4, 0.0, 0.0, 10_000.0);
+    fn different_policies_favour_different_actions() {
+        let deposits = |weights: (f64, f64)| {
+            let mut runtime = AgentRuntime::new(42);
+            let mut agent = Agent::new("a", policy("persona", weights.0, weights.1), 1_000.0);
+            let observation = AgentObservation::new(1, 100.0, 0.4, 0.0, 0.0, 10_000.0);
+            (0..500)
+                .filter(|_| {
+                    runtime
+                        .decide(
+                            &mut agent,
+                            &observation,
+                            crate::kernel::persona::policy::LENDING_RUNTIME_ACTIONS,
+                        )
+                        .chosen
+                        == super::super::policy::RuntimeAction::Deposit
+                })
+                .count()
+        };
 
-        let decision_a = runtime_a.decide(
-            &mut agent_a,
-            &observation,
-            crate::kernel::persona::policy::LENDING_RUNTIME_ACTIONS,
-        );
-        let decision_b = runtime_b.decide(
-            &mut agent_b,
-            &observation,
-            crate::kernel::persona::policy::LENDING_RUNTIME_ACTIONS,
-        );
+        assert!(deposits((0.9, 0.1)) > 3 * deposits((0.1, 0.9)));
+    }
 
-        assert_ne!(decision_a.chosen, decision_b.chosen);
+    #[test]
+    fn each_iteration_seed_draws_its_own_choices() {
+        let decisions = |seed: u8| {
+            let mut runtime = AgentRuntime::for_iteration([seed; 32]);
+            let mut agent = Agent::new("a", policy("persona", 0.5, 0.5), 1_000.0);
+            let observation = AgentObservation::new(1, 100.0, 0.4, 0.0, 0.0, 10_000.0);
+            (0..50)
+                .map(|_| {
+                    runtime
+                        .decide(
+                            &mut agent,
+                            &observation,
+                            crate::kernel::persona::policy::LENDING_RUNTIME_ACTIONS,
+                        )
+                        .chosen
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(decisions(1), decisions(1));
+        assert_ne!(decisions(1), decisions(2));
+    }
+
+    #[test]
+    fn the_same_seed_makes_the_same_decisions() {
+        let decisions = || {
+            let mut runtime = AgentRuntime::new(9);
+            let mut agent = Agent::new("a", policy("persona", 0.5, 0.5), 1_000.0);
+            let observation = AgentObservation::new(1, 100.0, 0.4, 0.0, 0.0, 10_000.0);
+            (0..50)
+                .map(|_| {
+                    runtime
+                        .decide(
+                            &mut agent,
+                            &observation,
+                            crate::kernel::persona::policy::LENDING_RUNTIME_ACTIONS,
+                        )
+                        .chosen
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(decisions(), decisions());
     }
 
     #[test]
@@ -297,23 +318,5 @@ mod tests {
         let observation = AgentObservation::new(1, 5.0, 0.4, 0.0, 0.0, 1_000.0);
 
         assert_eq!(observation.exposure_ratio(&agent), f64::INFINITY);
-    }
-
-    #[test]
-    fn price_drop_from_start_uses_actual_start_price() {
-        let runtime = AgentRuntime::new(11);
-        let agent = Agent::new("agent", policy("panic", 0.4, 0.4), 500.0);
-        let observation = runtime.observe(
-            1,
-            &agent.policy,
-            &agent,
-            0.25,
-            0.5,
-            0.4,
-            1_000.0,
-            BTreeMap::new(),
-        );
-
-        assert_eq!(observation.price_drop_from_start, 0.5);
     }
 }

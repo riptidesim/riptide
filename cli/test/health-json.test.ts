@@ -14,8 +14,8 @@ import { buildHealthReport } from "../src/health/index.js";
 const HEALTHY_VERSIONS: Record<string, string | undefined> = {
   node: "v24.11.1",
   npm: "11.6.2",
-  rustc: "rustc 1.91.1 (abc123 2026-04-01)",
-  cargo: "cargo 1.91.1 (def456 2026-04-01)",
+  rustc: "rustc 1.97.1 (abc123 2026-04-01)",
+  cargo: "cargo 1.97.1 (def456 2026-04-01)",
   solana: "solana-cli 3.0.13 (channel: stable)",
   "cargo-build-sbf": "solana-cargo-build-sbf 3.0.13",
 };
@@ -140,7 +140,7 @@ test("readiness --json health: a passing report is one success envelope on stdou
   assert.equal(envelope.command, "readiness");
   assert.equal(envelope.ok, true);
   assert.equal(envelope.error, undefined);
-  assert.equal(envelope.data?.schemaVersion, "readiness.v1");
+  assert.equal(envelope.data?.schemaVersion, "readiness.v2");
   assert.equal(envelope.data?.health.verdict, "pass");
   assert.ok(envelope.data?.health.environment.some((check) => check.id === "cargo-build-sbf"));
 });
@@ -172,7 +172,7 @@ test("readiness --json health: a missing prerequisite is the error shape with a 
   assert.equal(envelope.error?.code, "health_checks_failed");
   assert.match(envelope.error?.message ?? "", /cargo-build-sbf/);
   assert.match(envelope.error?.next ?? "", /cargo-build-sbf/);
-  assert.equal(envelope.data?.schemaVersion, "readiness.v1");
+  assert.equal(envelope.data?.schemaVersion, "readiness.v2");
   assert.equal(envelope.data?.health.verdict, "fail");
 });
 
@@ -206,7 +206,7 @@ test("readiness --json health: the files --out writes stay readiness-only", asyn
     string,
     unknown
   >;
-  assert.equal(file.schemaVersion, "readiness.v1");
+  assert.equal(file.schemaVersion, "readiness.v2");
   assert.equal(file.health, undefined);
   const { health: _health, ...readiness } = envelope.data!;
   assert.deepEqual(file, readiness);
@@ -232,4 +232,29 @@ test("readiness --json health: checks the inspected repo, not the caller's direc
     envelope.data?.health.adapters.map((adapter) => adapter.name),
     ["simple"]
   );
+});
+
+test("readiness --json on an unbuilt program: error.next is the build, not an adapter edit", async () => {
+  const repo = await mkdtemp(path.join(os.tmpdir(), "riptide-readiness-unbuilt-"));
+  await writeFile(path.join(repo, "Anchor.toml"), "[programs.localnet]\nvault = \"11111111111111111111111111111111\"\n");
+  await mkdir(path.join(repo, "programs", "vault", "src"), { recursive: true });
+  await writeFile(path.join(repo, "programs", "vault", "src", "lib.rs"), "// program\n");
+  // What `riptide init` writes before the IDL exists.
+  await mkdir(path.join(repo, ".riptide", "adapters"), { recursive: true });
+  await writeFile(
+    path.join(repo, ".riptide", "adapters", "vault.toml"),
+    'protocol = "generic"\nprogram_so = "target/deploy/vault.so"\nidl_path = "target/idl/vault.json"\n'
+  );
+  let stdout = "";
+  const exitCode = await runReadiness(repo, { json: true }, {
+    cwd: repo,
+    stdoutWrite: (chunk) => {
+      stdout += chunk;
+    },
+    stderrWrite: () => {},
+    buildHealth: probing(HEALTHY_VERSIONS),
+  });
+  const envelope = JSON.parse(stdout) as { ok: boolean; error?: { next: string } };
+  assert.equal(exitCode, 2);
+  assert.match(envelope.error!.next, /`anchor build`/);
 });

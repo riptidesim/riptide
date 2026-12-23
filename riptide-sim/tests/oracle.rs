@@ -101,8 +101,8 @@ fn try_deserialize(data: &[u8]) -> Result<PriceUpdateV2, String> {
 
 /// Read the price back the way a consuming program does and decide whether a
 /// loan is underwater. Mirrors the SDK's
-/// `get_price_no_older_than_with_custom_verification_level` (verification + feed
-/// + freshness checks). `Ok(true)` = liquidation triggers; `Ok(false)` = it
+/// `get_price_no_older_than_with_custom_verification_level` (verification, feed
+/// and freshness checks). `Ok(true)` = liquidation triggers; `Ok(false)` = it
 /// rejects; `Err` = the SDK read would have errored.
 fn liquidation_would_trigger(data: &[u8], clock_unix_timestamp: i64) -> Result<bool, String> {
     let update = try_deserialize(data)?;

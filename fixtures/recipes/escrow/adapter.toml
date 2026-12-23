@@ -1,0 +1,175 @@
+# The escrow example (solana-developers/program-examples, tokens/escrow/anchor)
+# as a format-2 recipe adapter: Ana and Carla each open an offer, and Ben and
+# Dan are each bound to one of them, so each taker's first take_offer lands and
+# a second is a skip naming the closed offer. The program binary is not in the
+# repo; build it from program-examples to run the sim.
+format = 2
+protocol = "generic"
+program_so = "escrow.so"
+idl_path = "../../idls/escrow.json"
+
+[accounts.offer]
+kind = "shared"
+space = 121
+
+[accounts.token_mint_a]
+kind = "shared"
+space = 82
+decoder = "spl_mint"
+
+[accounts.token_mint_b]
+kind = "shared"
+space = 82
+decoder = "spl_mint"
+
+[accounts.vault]
+kind = "shared"
+space = 165
+decoder = "spl_token_account"
+
+[accounts.maker_token_account_a]
+kind = "agent"
+space = 165
+decoder = "spl_token_account"
+
+[semantics]
+class = "token.v1"
+
+[semantics.roles.source_account]
+source = "account.maker_token_account_a"
+fields.amount = "u64"
+
+[semantics.roles.destination_account]
+source = "account.vault"
+fields.amount = "u64"
+
+[semantics.roles.mint]
+source = "account.token_mint_a"
+fields.supply = "u64"
+
+[semantics.derived]
+source_balance = "source_account.amount"
+destination_balance = "destination_account.amount"
+mint_supply = "mint.supply"
+
+[instructions]
+refund_offer = { action = "refund_offer" }
+take_offer = { action = "take_offer" }
+
+[state]
+
+[actions.refund_offer]
+label = "Refund Offer"
+takes = []
+
+[actions.take_offer]
+label = "Take Offer"
+takes = []
+
+[observations.auto]
+accounts = ["offer"]
+
+# Read from accounts by the generated sim: the open offer's escrowed tokens
+# (unavailable once the vault closes), and each actor's own token A balance
+# (0 while that token account does not exist).
+[observations.vault_a]
+type = "uint"
+from = "vault.amount"
+
+[observations.my_a_balance]
+type = "uint"
+from = "maker_token_account_a.amount"
+missing = "zero"
+
+[personas.maker]
+label = "Maker refunding its offer"
+action_rate_multiplier = 1
+action_weights = { refund_offer = 1, no_op = 3 }
+triggers = [{ if = "my_a_balance < 1", then = "refund_offer", weight_boost = 2 }]
+
+[personas.taker]
+label = "Taker"
+action_rate_multiplier = 1
+action_weights = { take_offer = 1, no_op = 1 }
+triggers = [{ if = "vault_a > 0", then = "take_offer", weight_boost = 2 }]
+
+[[genesis.actors]]
+id = "ana"
+persona = "maker"
+[[genesis.actors]]
+id = "carla"
+persona = "maker"
+[[genesis.actors]]
+id = "ben"
+persona = "taker"
+[[genesis.actors]]
+id = "dan"
+persona = "taker"
+
+[[genesis.fixtures]]
+id = "a"
+kind = "mint"
+decimals = 6
+[[genesis.fixtures]]
+id = "b"
+kind = "mint"
+decimals = 6
+# take_offer pays into the taker's A account and the maker's B account, so
+# every actor holds both rather than rely on an init_if_needed.
+[[genesis.fixtures]]
+id = "a_ata"
+kind = "token_account"
+mint = "@a"
+ata = true
+for_each = ["ana", "carla", "ben", "dan"]
+owner = "$actor"
+amount = 10_000_000
+[[genesis.fixtures]]
+id = "b_ata"
+kind = "token_account"
+mint = "@b"
+ata = true
+for_each = ["ana", "carla", "ben", "dan"]
+owner = "$actor"
+amount = 10_000_000
+
+[[genesis.steps]]
+id = "offer"
+instruction = "make_offer"
+for_each = ["ana", "carla"]
+signers = { maker = "$actor" }
+accounts = { token_mint_a = "@a", token_mint_b = "@b" }
+args = { id = { gen = "u64", name = "offer_id" }, token_a_offered_amount = 1_000_000, token_b_wanted_amount = 2_000_000 }
+expect = [
+  { account = "@offer[$actor].offer", exists = true, owner = "program" },
+  { account = "@offer[$actor].vault", owner = "token", mint = "@a", amount = 1_000_000 },
+]
+
+[[genesis.exports]]
+role = "token_mint_a"
+from = "@a"
+[[genesis.exports]]
+role = "vault"
+from = "@offer[ana].vault"
+[[genesis.exports]]
+role = "maker_token_account_a"
+from = "@a_ata[$actor]"
+per_actor = true
+
+# Each taker takes one fixed offer; each maker refunds its own.
+[[genesis.bindings]]
+actor = "ben"
+instruction = "take_offer"
+accounts = { maker = "ana", offer = "@offer[ana].offer", vault = "@offer[ana].vault" }
+[[genesis.bindings]]
+actor = "dan"
+instruction = "take_offer"
+accounts = { maker = "carla", offer = "@offer[carla].offer", vault = "@offer[carla].vault" }
+[[genesis.bindings]]
+actor = "ana"
+instruction = "refund_offer"
+accounts = { offer = "@offer[ana].offer", vault = "@offer[ana].vault" }
+[[genesis.bindings]]
+actor = "carla"
+instruction = "refund_offer"
+accounts = { offer = "@offer[carla].offer", vault = "@offer[carla].vault" }

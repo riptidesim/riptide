@@ -43,8 +43,8 @@ function fakeProbe(versions: Record<string, string | undefined>) {
 const HEALTHY_VERSIONS = {
   node: "v24.11.1",
   npm: "11.6.2",
-  rustc: "rustc 1.91.1 (abc123 2026-04-01)",
-  cargo: "cargo 1.91.1 (def456 2026-04-01)",
+  rustc: "rustc 1.97.1 (abc123 2026-04-01)",
+  cargo: "cargo 1.97.1 (def456 2026-04-01)",
   solana: "solana-cli 3.0.13 (channel: stable)",
   "cargo-build-sbf": "solana-cargo-build-sbf 3.0.13",
 };
@@ -593,6 +593,34 @@ test("readiness health: drifted Rust version → WARN, no FAIL", async () => {
   assert.doesNotMatch(out, /Verdict: FAIL/);
 });
 
+test("readiness health: rustc 1.91, below riptide-sim's 1.97.1, → WARN naming the pin", async () => {
+  const { cwd } = await setupRepo({ layout: "monorepo" });
+  let out = "";
+  const exit = await runReadiness(
+    ".",
+    {},
+    {
+      cwd,
+      stdoutWrite: (c) => { out += c; },
+      stderrWrite: () => {},
+      color: false,
+      buildHealth: (input) =>
+        buildHealthReport({
+          ...input,
+          probeTool: fakeProbe({
+            ...HEALTHY_VERSIONS,
+            rustc: "rustc 1.91.1 (ed61e7d7e 2025-11-07)",
+            cargo: "cargo 1.91.1 (ea2d97820 2025-10-10)",
+          }),
+        }),
+    }
+  );
+  assert.equal(exit, 0);
+  assert.match(out, /Verdict: WARN/);
+  assert.match(out, /WARN  rustc/);
+  assert.match(out, /1\.97\.1/);
+});
+
 test("readiness health: discovered adapter with broken instruction → lint FAIL → health exit 2", async () => {
   // Use the user-repo layout idl_path convention so the runtime-path
   // check passes and the only failure is the lint mismatch.
@@ -624,7 +652,29 @@ test("readiness health: discovered adapter with broken instruction → lint FAIL
   assert.equal(exit, 2, `expected 2, got ${exit}. stdout:\n${out}`);
   assert.match(out, /my-program/);
   assert.match(out, /lint=fail/);
-  assert.match(out, /riptide readiness \.` for the full diagnostic on my-program/);
+  // The finding itself is printed: rerunning the same command would show nothing new.
+  assert.match(out, /FAIL\s+instruction-not-in-idl\s+\[instructions\]\.ghost_ix/);
+  assert.doesNotMatch(out, /for the full diagnostic/);
+
+  let json = "";
+  await runReadiness(
+    ".",
+    { json: true },
+    {
+      cwd,
+      stdoutWrite: (c) => { json += c; },
+      stderrWrite: () => {},
+      buildHealth: (input) => buildHealthReport({ ...input, probeTool: fakeProbe(HEALTHY_VERSIONS) }),
+    }
+  );
+  const envelope = JSON.parse(json) as {
+    error: { next: string };
+    data: { health: { adapters: Array<{ findings?: Array<{ level: string; code: string; subject: string }> }> } };
+  };
+  const findings = envelope.data.health.adapters[0]!.findings!;
+  assert.ok(findings.some((f) => f.level === "fail" && f.code === "instruction-not-in-idl" && f.subject === "[instructions].ghost_ix"));
+  assert.ok(findings.every((f) => f.level === "fail" || f.level === "warn"));
+  assert.match(envelope.error.next, /ghost_ix/);
 });
 
 test("readiness health: adapter present + no IDL on disk → idl-unreadable FAIL", async () => {

@@ -19,6 +19,9 @@ SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SOURCE_SHA="$(git -C "$SOURCE_ROOT" rev-parse HEAD)"
 TMP_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/riptide-cli-clean-checkout.XXXXXX")"
 CHECKOUT="$TMP_PARENT/checkout"
+# rustup reads its default toolchain from $HOME/.rustup, so name the real
+# one before HOME moves; otherwise rustc and cargo find no toolchain.
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 # Keep install.sh's launcher + any per-user state inside the temp root
 # so the smoke never writes to the runner's real $HOME/.local/bin.
 HOME="$TMP_PARENT/home"

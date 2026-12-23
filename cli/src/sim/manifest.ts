@@ -1,8 +1,11 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
-import TOML from "toml";
+import { MAX_EXACT_DIGITS, significantDigits } from "../decimal.js";
+import { parseToml } from "../toml.js";
+
+import { AXIS_CONTROLS } from "../campaign/schema.js";
 
 export type SimManifestLevel = "pass" | "warn" | "fail";
 
@@ -36,10 +39,14 @@ const SIM_KEYS = new Set([
   "regression",
   "coverage",
   "sweep",
-  "cartography"
+  "cartography",
+  "positive_control",
+  "lifecycle"
 ]);
-const SWEEP_KEYS = new Set(["name", "values", "axes", "seeds_per_value"]);
-const SWEEP_AXIS_KEYS = new Set(["name", "values"]);
+const SWEEP_KEYS = new Set(["name", "values", "axes", "seeds_per_value", "control"]);
+const SWEEP_AXIS_KEYS = new Set(["name", "values", "control"]);
+const POSITIVE_CONTROL_KEYS = new Set(["parameter", "value"]);
+const LIFECYCLE_KEYS = new Set(["required_flows"]);
 const CARTOGRAPHY_KEYS = new Set(["class", "risk_objective"]);
 const PROGRAM_KEYS = new Set(["address", "program", "loader"]);
 const ACCOUNT_KEYS = new Set(["address", "filename"]);
@@ -47,6 +54,23 @@ const FORK_KEYS = new Set(["address", "cluster", "filename", "overwrite"]);
 const METRICS_KEYS = new Set(["enabled", "filename"]);
 const REGRESSION_KEYS = new Set(["enabled", "accounts", "state_hashes"]);
 const COVERAGE_KEYS = new Set(["enabled"]);
+
+/** The keys lint accepts in each table of a sim manifest, by table path. */
+export const SIM_MANIFEST_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "": TOP_LEVEL_KEYS,
+  sim: SIM_KEYS,
+  "sim.programs": PROGRAM_KEYS,
+  "sim.accounts": ACCOUNT_KEYS,
+  "sim.fork": FORK_KEYS,
+  "sim.metrics": METRICS_KEYS,
+  "sim.regression": REGRESSION_KEYS,
+  "sim.coverage": COVERAGE_KEYS,
+  "sim.sweep": SWEEP_KEYS,
+  "sim.sweep.axes": SWEEP_AXIS_KEYS,
+  "sim.cartography": CARTOGRAPHY_KEYS,
+  "sim.positive_control": POSITIVE_CONTROL_KEYS,
+  "sim.lifecycle": LIFECYCLE_KEYS
+};
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 export async function lintSimManifest(targetPath: string, cwd = process.cwd()): Promise<SimManifestLintReport> {
@@ -79,7 +103,7 @@ export async function lintSimManifest(targetPath: string, cwd = process.cwd()): 
 
   let parsed: unknown;
   try {
-    parsed = TOML.parse(raw);
+    parsed = parseToml(raw, manifestPath);
   } catch (err) {
     findings.push({
       level: "fail",
@@ -91,6 +115,7 @@ export async function lintSimManifest(targetPath: string, cwd = process.cwd()): 
   }
 
   validateManifestObject(parsed, manifestPath, findings);
+  lintAuthoredSources(path.dirname(manifestPath), findings);
   if (!findings.some((finding) => finding.level === "fail")) {
     findings.push({
       level: "pass",
@@ -100,6 +125,39 @@ export async function lintSimManifest(targetPath: string, cwd = process.cwd()): 
     });
   }
   return report(manifestPath, findings);
+}
+
+/**
+ * Mistakes in the crate's authored sources that compile but act on the wrong
+ * account at run time. Generated files (an `@generated` first line) are skipped.
+ */
+function lintAuthoredSources(simDir: string, findings: SimManifestFinding[]): void {
+  const srcDir = path.join(simDir, "src");
+  if (!existsSync(srcDir)) return;
+  for (const file of rustSources(srcDir)) {
+    const lines = readFileSync(file, "utf8").split("\n");
+    if (lines[0]?.includes("@generated")) continue;
+    const relative = path.relative(simDir, file).split(path.sep).join("/");
+    lines.forEach((line, index) => {
+      const positional = /\baccounts\s*\[\s*(\d+)\s*\]/.exec(line);
+      if (!positional) return;
+      findings.push({
+        level: "warn",
+        code: "positional-account",
+        path: `${relative}:${index + 1}`,
+        message: `reads instruction account ${positional[1]} by position; a change in the IDL's account order silently swaps it for another account`,
+        hint: "read it by name from the builder: `builder.resolved_accounts()?.<account>.pubkey`"
+      });
+    });
+  }
+}
+
+function rustSources(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) return rustSources(full);
+    return entry.isFile() && entry.name.endsWith(".rs") ? [full] : [];
+  });
 }
 
 export function renderSimManifestLintReport(report: SimManifestLintReport): string {
@@ -168,7 +226,16 @@ function validateManifestObject(
   validateCoverage(sim["coverage"], findings);
   validateSweep(sim["sweep"], findings);
   validateCartography(sim["cartography"], findings);
+  validatePositiveControl(sim["positive_control"], sim["sweep"], findings);
+  validateLifecycle(sim["lifecycle"], findings);
   validateDuplicateBootstrapAddresses(addresses, findings);
+}
+
+/** The failures `sim lint` reports for a `[sim.sweep]` block, so running a sweep refuses what lint refuses. */
+export function sweepFailures(value: unknown): SimManifestFinding[] {
+  const findings: SimManifestFinding[] = [];
+  validateSweep(value, findings);
+  return findings.filter((finding) => finding.level === "fail");
 }
 
 function validateSweep(value: unknown, findings: SimManifestFinding[]): void {
@@ -194,9 +261,19 @@ function validateSweep(value: unknown, findings: SimManifestFinding[]): void {
         message: "sim.sweep must use either flat name/values or axes, not both"
       });
     }
+    if (value["control"] !== undefined) {
+      findings.push({
+        level: "fail",
+        code: "sweep-mixed-form",
+        path: "sim.sweep.control",
+        message:
+          "sim.sweep.control applies only to a flat name/values sweep; with axes, set control on each [[sim.sweep.axes]] entry"
+      });
+    }
   } else {
-    stringField(value, "name", "sim.sweep.name", findings);
+    validateAxisName(stringField(value, "name", "sim.sweep.name", findings), "sim.sweep.name", findings);
     validateSweepValues(value["values"], "sim.sweep.values", findings);
+    validateAxisControl(value["control"], "sim.sweep.control", findings);
   }
 
   const seedsPerValue = value["seeds_per_value"];
@@ -238,9 +315,93 @@ function validateSweepAxes(value: unknown, findings: SimManifestFinding[]): void
       return;
     }
     rejectUnknownKeys(axis, SWEEP_AXIS_KEYS, axisPath, findings);
-    stringField(axis, "name", `${axisPath}.name`, findings);
+    validateAxisName(stringField(axis, "name", `${axisPath}.name`, findings), `${axisPath}.name`, findings);
     validateSweepValues(axis["values"], `${axisPath}.values`, findings);
+    validateAxisControl(axis["control"], `${axisPath}.control`, findings);
   });
+}
+
+function validateAxisControl(value: unknown, diagnosticPath: string, findings: SimManifestFinding[]): void {
+  if (value === undefined || (AXIS_CONTROLS as readonly unknown[]).includes(value)) return;
+  findings.push({
+    level: "fail",
+    code: "sweep-control",
+    path: diagnosticPath,
+    message: `${diagnosticPath} must be one of ${AXIS_CONTROLS.map((control) => `"${control}"`).join(", ")}`,
+    hint: "protocol: operators set it (a fee, a cap); market: prices move it; adversary: an attacker chooses it."
+  });
+}
+
+/** The declared sweep axes as name -> values, or null when the sweep is absent or malformed. */
+function declaredAxes(sweep: unknown): Map<string, unknown[]> | null {
+  if (!isRecord(sweep)) return null;
+  const axes = Array.isArray(sweep["axes"]) ? sweep["axes"] : [sweep];
+  const declared = new Map<string, unknown[]>();
+  for (const axis of axes) {
+    if (isRecord(axis) && typeof axis["name"] === "string" && Array.isArray(axis["values"])) {
+      declared.set(axis["name"], axis["values"]);
+    }
+  }
+  return declared.size > 0 ? declared : null;
+}
+
+function validatePositiveControl(value: unknown, sweep: unknown, findings: SimManifestFinding[]): void {
+  if (value === undefined) return;
+  const at = "sim.positive_control";
+  if (!isRecord(value)) {
+    findings.push({ level: "fail", code: "positive-control-shape", path: at, message: `${at} must be a TOML table` });
+    return;
+  }
+  rejectUnknownKeys(value, POSITIVE_CONTROL_KEYS, at, findings);
+  const controlValue = value["value"];
+  if (typeof controlValue !== "number" || !Number.isFinite(controlValue)) {
+    findings.push({
+      level: "fail",
+      code: "positive-control-value",
+      path: `${at}.value`,
+      message: `${at}.value must be a number: the swept value whose outcome is known-correct`
+    });
+    return;
+  }
+  const axes = declaredAxes(sweep);
+  if (axes === null) return;
+  const parameter = typeof value["parameter"] === "string" ? value["parameter"] : [...axes.keys()][0]!;
+  const swept = axes.get(parameter);
+  if (!swept || !swept.includes(controlValue)) {
+    findings.push({
+      level: "fail",
+      code: "positive-control-unswept",
+      path: at,
+      message: swept
+        ? `${at} names ${parameter} = ${controlValue}, which the sweep does not run`
+        : `${at} names ${parameter}, which the sweep does not declare`,
+      hint: `Point it at a value in [sim.sweep] (${[...axes.keys()].join(", ")}); an unswept control cannot pass.`
+    });
+  }
+}
+
+function validateLifecycle(value: unknown, findings: SimManifestFinding[]): void {
+  if (value === undefined) return;
+  const at = "sim.lifecycle";
+  if (!isRecord(value)) {
+    findings.push({ level: "fail", code: "lifecycle-shape", path: at, message: `${at} must be a TOML table` });
+    return;
+  }
+  rejectUnknownKeys(value, LIFECYCLE_KEYS, at, findings);
+  const flows = value["required_flows"];
+  if (
+    !Array.isArray(flows) ||
+    flows.length === 0 ||
+    !flows.every((flow) => typeof flow === "string" && flow.trim().length > 0)
+  ) {
+    findings.push({
+      level: "fail",
+      code: "lifecycle-required-flows",
+      path: `${at}.required_flows`,
+      message: `${at}.required_flows must be a non-empty list of transaction labels`,
+      hint: "Name the core labels the flows send with `.label(...)`, e.g. [\"deposit\", \"liquidate\"]."
+    });
+  }
 }
 
 function validateSweepValues(
@@ -270,6 +431,15 @@ function validateSweepValues(
           code: "sweep-value-type",
           path: `${diagnosticPath}[${index}]`,
           message: `${diagnosticPath}[${index}] must be a finite number`
+        });
+      } else if (significantDigits(entry) > MAX_EXACT_DIGITS) {
+        findings.push({
+          level: "fail",
+          code: "sweep-value-precision",
+          path: `${diagnosticPath}[${index}]`,
+          message:
+            `${diagnosticPath}[${index}] = ${entry} has ${significantDigits(entry)} significant digits; a sweep value ` +
+            `has at most ${MAX_EXACT_DIGITS}, the most a binary float carries exactly, so the CLI and the sim read the same value`
         });
       }
     });
@@ -795,6 +965,26 @@ function accountValue(parsed: Record<string, unknown>): unknown {
   return parsed;
 }
 
+/**
+ * An axis name is an identifier: it travels in `--sweep <name>=<v1>,<v2>` and
+ * the runtime trims it, so spaces, `=` or `,` would make the CLI and the sim
+ * name different axes.
+ */
+function validateAxisName(name: string | undefined, diagnosticPath: string, findings: SimManifestFinding[]): void {
+  if (name === undefined) return;
+  // A name every JavaScript object already has would read as an axis value that was never recorded.
+  const inherited = name === "__proto__" || name in Object.prototype;
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !inherited) return;
+  findings.push({
+    level: "fail",
+    code: "sweep-axis-name",
+    path: diagnosticPath,
+    message: inherited
+      ? `${diagnosticPath} ${JSON.stringify(name)} is a name every JavaScript object has; name the axis something else`
+      : `${diagnosticPath} ${JSON.stringify(name)} must be an identifier: letters, digits and _, not starting with a digit`
+  });
+}
+
 function stringField(
   entry: Record<string, unknown>,
   key: string,
@@ -901,7 +1091,7 @@ function decodePubkeyKey(value: string): string | null {
   return Buffer.from(bytes).toString("hex");
 }
 
-function decodeBase58(value: string): Uint8Array | null {
+export function decodeBase58(value: string): Uint8Array | null {
   if (value.length === 0) return null;
   if (/^1+$/.test(value)) return new Uint8Array(value.length);
   const bytes = [0];

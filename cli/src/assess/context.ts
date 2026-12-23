@@ -9,9 +9,12 @@ import path from "node:path";
 import { z } from "zod";
 
 import { assessmentDigestOf, type AssessmentModel } from "./model.js";
+import { generateAssessmentNarrative } from "./narrative.js";
+import { renderAssessmentMarkdown } from "./render-markdown.js";
 import { FAMILIES, FLOOR_INVARIANTS, isFloorInvariant, type Family } from "../sim/floor-invariants.js";
 import { canonicalJson, type JsonValue } from "../state-pack/json.js";
 import type { CommandError } from "../contract/index.js";
+import type { GuidedSimSkip } from "../campaign/aggregation.js";
 import { cliPackageVersion } from "../version.js";
 
 export const ASSESSMENT_CONTEXT_SCHEMA_VERSION = "assessment-context.v1" as const;
@@ -43,9 +46,31 @@ export function pinnedEngineCommand(engineVersion: string, args: string): string
   return `npx --yes ${ENGINE_PACKAGE}@${engineVersion} ${args}`;
 }
 
-/** The exact seed replay command for a Breach: `sim debug` on the Workspace's sim crate, run by the pinned Engine. */
-export function breachReplayCommand(engineVersion: string, seed: string): string {
-  return pinnedEngineCommand(engineVersion, `sim debug .riptide/sim --seed ${seed}`);
+/**
+ * The exact replay command for a Breach: `sim debug` on the Workspace's sim
+ * crate, run by the pinned Engine, at the seed and, in a sweep, the coordinate
+ * the iteration ran at, one `--at` per axis in the order the Breach names them.
+ */
+export function breachReplayCommand(
+  engineVersion: string,
+  seed: string,
+  coordinate: Record<string, number> = {},
+  flowsPerIteration?: number
+): string {
+  return pinnedEngineCommand(engineVersion, debugArgs(seed, coordinate, flowsPerIteration));
+}
+
+/**
+ * `sim debug` replaying one iteration: its seed, its sweep coordinate, and its
+ * flow count when above the runner's default of one, so the replay runs every
+ * flow the iteration ran.
+ */
+export function debugArgs(seed: string, coordinate: Record<string, number> = {}, flowsPerIteration?: number): string {
+  const at = Object.entries(coordinate)
+    .map(([axis, value]) => ` --at ${axis}=${value}`)
+    .join("");
+  const flows = flowsPerIteration !== undefined && flowsPerIteration > 1 ? ` --flows ${flowsPerIteration}` : "";
+  return `sim debug .riptide/sim --seed ${seed}${at}${flows}`;
 }
 
 /** A Causal Trace cites ticks as `T<n>` (`**T4**`, `T3–T7`). */
@@ -110,6 +135,8 @@ export const AssessmentContextSchema = z.object({
       .object({
         invariant_id: text,
         seed: z.string().regex(/^[0-9a-fA-F]+$/, "must be the hex seed the run reported"),
+        // The iteration's swept parameters; required when the run swept any axis.
+        coordinate: z.record(z.string(), z.number().finite()).optional(),
         replay_command: z.string().optional(),
         causal_trace: z.string().optional()
       })
@@ -171,12 +198,16 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
 
   const model = await checkEngineOutput(at, problems);
   const digest = model?.assessment_digest ?? null;
-  const context = await checkContext(at, problems);
+  const context = await checkContext(at, problems, model?.reproduction.flows_per_iteration);
   if (context !== null) {
     checkEngineVersion(context.engine_version, ASSESSMENT_CONTEXT_FILE, at, problems);
-    if (model !== null) checkRerunCommands(model, context.engine_version, at, problems);
+    if (model !== null) {
+      checkRerunCommands(model, context.engine_version, at, problems);
+      checkBreachCoordinates(model, context, at.rerun, problems);
+      checkCoverageEvidence(model, context, at.rerun, problems);
+    }
   }
-  await checkReport(at, digest, context, problems);
+  await checkReport(at, model, context, problems);
 
   if (problems.length > 0 || digest === null || context === null) return { ok: false, problems };
   return {
@@ -305,7 +336,8 @@ function checkRerunCommands(
 
 export async function checkContext(
   { dir, label, rerun }: CheckTarget,
-  problems: CommandError[]
+  problems: CommandError[],
+  flowsPerIteration?: number
 ): Promise<AssessmentContext | null> {
   const raw = await readOptional(path.join(dir, ASSESSMENT_CONTEXT_FILE));
   if (raw === null) {
@@ -340,7 +372,7 @@ export async function checkContext(
   const { instructions, actors } = context.coverage;
   checkGapsCover(instructions.not_exercised, actors.not_exercised, context.gaps, rerun, problems);
   checkInvariants(context, rerun, problems);
-  checkBreaches(context, rerun, problems);
+  checkBreaches(context, rerun, problems, flowsPerIteration);
   return context;
 }
 
@@ -396,12 +428,141 @@ function checkInvariants(context: AssessmentContext, rerun: string, problems: Co
 }
 
 /**
+ * The Coverage an Assessment claims is the Coverage the run produced: every
+ * instruction listed as exercised was sent by a successful transaction, and
+ * every one a successful transaction sent is listed as exercised. The
+ * evidence is the instruction names the runtime decoded from what each
+ * transaction sent, carried in the Engine Output; a run from before the
+ * runtime recorded them is not checked.
+ */
+function checkCoverageEvidence(
+  model: AssessmentModel,
+  context: AssessmentContext,
+  rerun: string,
+  problems: CommandError[]
+): void {
+  checkCoverageKind(
+    "instructions",
+    model.scope.instructions_exercised,
+    context.coverage.instructions,
+    { ran: "a successful transaction of the run sent it", seen: "sent", fix: "make a flow send it successfully" },
+    rerun,
+    problems,
+    model.scope.skips ?? []
+  );
+  checkCoverageKind(
+    "actors",
+    model.scope.actors_exercised,
+    context.coverage.actors,
+    {
+      ran: "a successful transaction of the run was sent as it",
+      seen: "sent as",
+      fix: "send a transaction as it (a persona's actions are sent as its id; tag your own with `.actor(\"<name>\")`)"
+    },
+    rerun,
+    problems
+  );
+}
+
+function checkCoverageKind(
+  kind: "instructions" | "actors",
+  evidence: string[] | undefined,
+  claimed: { exercised: string[]; not_exercised: string[] },
+  words: { ran: string; seen: string; fix: string },
+  rerun: string,
+  problems: CommandError[],
+  skips: GuidedSimSkip[] = []
+): void {
+  const listed = new Set([...claimed.exercised, ...claimed.not_exercised]);
+  if (evidence === undefined) {
+    // The run did not record what it sent, so a skipped instruction may also
+    // have run; it still has to be accounted for one way or the other.
+    for (const skip of skips.filter((entry) => !listed.has(entry.instruction))) {
+      problems.push({
+        code: "validate_coverage_understated",
+        message: `${ASSESSMENT_CONTEXT_FILE} leaves \`${skip.instruction}\` out of coverage.${kind}, but the run skipped ${skip.count} attempt${skip.count === 1 ? "" : "s"} at it because an account it reads was gone`,
+        next: `add \`${skip.instruction}\` to coverage.${kind}: to exercised if a transaction of the run sent it, otherwise to not_exercised with a Gap saying why its account was gone, ${rerun}`
+      });
+    }
+    return;
+  }
+  const ran = new Set(evidence);
+  for (const name of claimed.exercised.filter((entry) => !ran.has(entry))) {
+    problems.push({
+      code: "validate_coverage_unevidenced",
+      message: `${ASSESSMENT_CONTEXT_FILE} lists \`${name}\` as exercised, but no ${words.ran.replace(/^a /, "")} (${words.seen}: ${evidence.join(", ") || "none"})`,
+      next: `move \`${name}\` to coverage.${kind}.not_exercised with a Gap saying why it never ran, or ${words.fix} and rerun the sweep, ${rerun}`
+    });
+  }
+  for (const name of claimed.not_exercised.filter((entry) => ran.has(entry))) {
+    problems.push({
+      code: "validate_coverage_understated",
+      message: `${ASSESSMENT_CONTEXT_FILE} lists \`${name}\` as not exercised, but ${words.ran}`,
+      next: `move \`${name}\` to coverage.${kind}.exercised and drop its Gap, ${rerun}`
+    });
+  }
+  for (const skip of skips.filter((entry) => !ran.has(entry.instruction) && !listed.has(entry.instruction))) {
+    problems.push({
+      code: "validate_coverage_understated",
+      message: `${ASSESSMENT_CONTEXT_FILE} leaves \`${skip.instruction}\` out of coverage.${kind}, but the run skipped ${skip.count} attempt${skip.count === 1 ? "" : "s"} at it because an account it reads was gone, and no transaction of it succeeded, so it was never tested`,
+      next: `add \`${skip.instruction}\` to coverage.${kind}.not_exercised with a Gap saying why its account was gone (often init created the wrong address or a flow consumed it first), or fix that and rerun the sweep, ${rerun}`
+    });
+  }
+  for (const name of evidence.filter((entry) => !listed.has(entry))) {
+    problems.push({
+      code: "validate_coverage_understated",
+      message: `${ASSESSMENT_CONTEXT_FILE} leaves \`${name}\` out of coverage.${kind}, but ${words.ran}`,
+      next: `add \`${name}\` to coverage.${kind}.exercised, ${rerun}`
+    });
+  }
+}
+
+/**
  * Every breached invariant has a Breach and every Breach names a breached
  * invariant; each Breach carries the exact replay command against the pinned
  * Engine and a Causal Trace that cites ticks and the transactions of
  * exercised instructions.
  */
-function checkBreaches(context: AssessmentContext, rerun: string, problems: CommandError[]): void {
+/**
+ * A sweep iteration is a seed at a coordinate, so a Breach in a swept run
+ * names its coordinate over exactly the axes the Engine Output's surface swept;
+ * a seed alone replays the flows at no sweep value.
+ */
+function checkBreachCoordinates(
+  model: AssessmentModel,
+  context: AssessmentContext,
+  rerun: string,
+  problems: CommandError[]
+): void {
+  const swept = (model.surface?.axes ?? []).map((axis) => axis.name);
+  for (const breach of context.breaches) {
+    const named = Object.keys(breach.coordinate ?? {});
+    const missing = swept.filter((axis) => !named.includes(axis));
+    const unknown = named.filter((axis) => !swept.includes(axis));
+    if (missing.length === 0 && unknown.length === 0) continue;
+    const wrong = [
+      missing.length > 0 ? `lacks ${missing.join(", ")}` : null,
+      unknown.length > 0 ? `names ${unknown.join(", ")}, which the run did not sweep` : null
+    ]
+      .filter(Boolean)
+      .join(" and ");
+    problems.push({
+      code: "validate_breach_coordinate_mismatch",
+      message: `Breach of invariant ${JSON.stringify(breach.invariant_id)} at seed ${breach.seed} has a coordinate that ${wrong} (swept: ${swept.join(", ") || "none"})`,
+      next:
+        swept.length > 0
+          ? `set its coordinate to the iteration's \`parameters\` from guided-sim-run.json (${swept.map((axis) => `"${axis}": <value>`).join(", ")}), ${rerun}`
+          : `drop its coordinate: the run swept no axis, ${rerun}`
+    });
+  }
+}
+
+function checkBreaches(
+  context: AssessmentContext,
+  rerun: string,
+  problems: CommandError[],
+  flowsPerIteration?: number
+): void {
   const { invariants, breaches, engine_version } = context;
   const breached = new Set(breaches.map((breach) => breach.invariant_id));
   for (const inv of invariants) {
@@ -432,7 +593,7 @@ function checkBreaches(context: AssessmentContext, rerun: string, problems: Comm
       });
     }
 
-    const replay = breachReplayCommand(engine_version, breach.seed);
+    const replay = breachReplayCommand(engine_version, breach.seed, breach.coordinate, flowsPerIteration);
     if (!breach.replay_command?.trim()) {
       problems.push({
         code: "validate_breach_replay_missing",
@@ -447,7 +608,7 @@ function checkBreaches(context: AssessmentContext, rerun: string, problems: Comm
       });
     }
 
-    const debug = `riptide sim debug .riptide/sim --seed ${breach.seed} --json`;
+    const debug = `riptide ${debugArgs(breach.seed, breach.coordinate, flowsPerIteration)} --json`;
     if (!breach.causal_trace?.trim()) {
       problems.push({
         code: "validate_breach_causal_trace_missing",
@@ -480,10 +641,11 @@ function checkBreaches(context: AssessmentContext, rerun: string, problems: Comm
 
 async function checkReport(
   { dir, label, rerun }: CheckTarget,
-  digest: string | null,
+  model: AssessmentModel | null,
   context: AssessmentContext | null,
   problems: CommandError[]
 ): Promise<void> {
+  const digest = model?.assessment_digest ?? null;
   const raw = await readOptional(path.join(dir, COMPOSED_REPORT_FILE));
   if (raw === null) {
     problems.push({
@@ -504,7 +666,23 @@ async function checkReport(
     });
   }
 
-  if (context !== null && context.breaches.length > 0) checkBreachesSection(raw, context, rerun, problems);
+  // The Engine's markdown is a deterministic render of the digest-checked
+  // model, so the gate rebuilds it and requires it unchanged: the composed
+  // report can add sections around it but not reword its verdict or findings.
+  if (model !== null) {
+    const rendered = renderAssessmentMarkdown(model, generateAssessmentNarrative(model));
+    if (!raw.slice(raw.indexOf("## Engine Output")).includes(rendered)) {
+      problems.push({
+        code: "validate_report_engine_output_edited",
+        message: `${COMPOSED_REPORT_FILE} \`## Engine Output\` does not hold the Engine-rendered markdown for ${ENGINE_OUTPUT_FILE} unchanged`,
+        next: `put the markdown \`riptide assess\` rendered for this ${ENGINE_OUTPUT_FILE} under \`## Engine Output\` verbatim, after its digest line; add commentary in the sections above it, ${rerun}`
+      });
+    }
+  }
+
+  if (context !== null && context.breaches.length > 0) {
+    checkBreachesSection(raw, context, rerun, problems, model?.reproduction.flows_per_iteration);
+  }
 
   const listed = sectionBody(raw, "Invariants");
   for (const inv of context?.invariants ?? []) {
@@ -523,7 +701,8 @@ function checkBreachesSection(
   markdown: string,
   context: AssessmentContext,
   rerun: string,
-  problems: CommandError[]
+  problems: CommandError[],
+  flowsPerIteration?: number
 ): void {
   const headings = reportHeadings(markdown);
   const at = headings.indexOf("Breaches");
@@ -544,7 +723,7 @@ function checkBreachesSection(
   }
   const listed = sectionBody(markdown, "Breaches");
   for (const breach of context.breaches) {
-    const replay = breachReplayCommand(context.engine_version, breach.seed);
+    const replay = breachReplayCommand(context.engine_version, breach.seed, breach.coordinate, flowsPerIteration);
     if (!listed.includes(replay)) {
       problems.push({
         code: "validate_report_breach_unlisted",

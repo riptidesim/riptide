@@ -2,7 +2,7 @@ import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import TOML from "toml";
+import { parseToml } from "../toml.js";
 
 import { getFallbackPolicy } from "./fallback.js";
 import { PersonaIdSchema, validatePolicy, type Policy } from "./schema.js";
@@ -95,7 +95,7 @@ export async function loadPersonaDescription(personaId: string): Promise<Persona
     throw new Error(`Persona id resolves outside persona directory: ${personaId}`);
   }
   const raw = await readFile(resolved, "utf8");
-  return TOML.parse(raw) as PersonaDescription;
+  return parseToml(raw, resolved) as PersonaDescription;
 }
 
 async function compilePersona(persona: PersonaDescription, options: CompileOptions): Promise<Policy> {

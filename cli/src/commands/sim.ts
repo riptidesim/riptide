@@ -5,10 +5,10 @@
 // setup piece comes back as the error shape with a `next` action naming
 // the repair. Without `--json` the human output is unchanged.
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { existsSync, rmSync } from "node:fs";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import chalk from "chalk";
@@ -28,7 +28,8 @@ import {
   generateSim,
   SimGenerateError,
   type SimGenerateOptions,
-  type SimGenerateResult
+  type SimGenerateResult,
+  loadSimInputs
 } from "../sim/generate.js";
 import type { Family } from "../sim/floor-invariants.js";
 import {
@@ -38,8 +39,31 @@ import {
   type SimManifestLintReport
 } from "../sim/manifest.js";
 import type { SetupGapsReport } from "../sim/setup-gaps.js";
+import { generatedActingPersonas, generatedAdapter, staleGeneration } from "../sim/generated-from.js";
+import { checkSweptValues } from "../sim/swept-values.js";
+import { draftRecipe } from "../sim/draft-recipe.js";
+import { refusedActionWarnings, renderRunSummary } from "../sim/run-summary.js";
 import {
+  cratePackageName,
+  crateInputsSha256,
+  crateLockSha256,
+  crateSourcesSha256,
+  posix,
+  readRunProvenance,
+  runPrograms,
+  runSnapshots,
+  changedRunFile,
+  compiledSources,
+  type RunFile,
+  RUN_PROVENANCE_FILE,
+  RUN_PROVENANCE_SCHEMA,
+  type RunProvenance
+} from "../sim/provenance.js";
+import { sha256Hex } from "../state-pack/json.js";
+import {
+  readMetricsFile,
   readSweepConfig,
+  SweepConfigError,
   readCartographyConfig,
   formatSweepFlags,
   sweepAxes,
@@ -50,6 +74,8 @@ import {
 } from "../sim/cartography.js";
 import {
   evaluateLifecycle,
+  evaluatePersonasActed,
+  evaluateSweepRead,
   evaluatePositiveControl,
   readLifecycleConfig,
   readPositiveControlConfig,
@@ -99,6 +125,15 @@ export function createSimCommand(deps: SimCommandDeps = {}): Command {
     });
 
   command
+    .command("draft-recipe")
+    .description("Draft a [genesis] setup recipe from the adapter and the program's IDL, for the agent to finish")
+    .requiredOption("--adapter <path-or-name>", "Adapter TOML to draft a recipe for")
+    .option("--json", "Emit the result as a command envelope", false)
+    .action(async (options: { adapter: string } & JsonOption) => {
+      process.exitCode = await runSimDraftRecipe(options, deps);
+    });
+
+  command
     .command("run")
     .description("Run a generated guided simulation crate")
     .argument("[path]", "Simulation crate path", ".riptide/sim")
@@ -127,7 +162,7 @@ export function createSimCommand(deps: SimCommandDeps = {}): Command {
       "Guided-sim artifact directory or guided-sim-run.json",
       ".riptide/sim/artifacts/smoke"
     )
-    .option("--sim <path>", "Simulation crate directory holding Riptide.toml", ".riptide/sim")
+    .option("--sim <path>", "Simulation crate directory holding Riptide.toml (default: the crate the run's provenance names; must match it when given)")
     .option("--out <dir>", "Directory to write the cartography artifacts (default: the assess root that contains the run)")
     .option("--json", "Emit the result as a command envelope", false)
     .action(async (runPath: string, options: SurfaceOptions) => {
@@ -160,6 +195,13 @@ export function createSimCommand(deps: SimCommandDeps = {}): Command {
     .description("Run one seed with verbose labelled transaction logging")
     .argument("[path]", "Simulation crate path", ".riptide/sim")
     .requiredOption("--seed <hex>", "Deterministic seed as hex")
+    .option(
+      "--at <name=value>",
+      "Sweep coordinate of the iteration to replay; repeat once per [sim.sweep] axis",
+      (value: string, previous: string[]) => [...previous, value],
+      [] as string[]
+    )
+    .option("--flows <n>", "Flow calls in the replayed iteration: the run's --flows (default 1)")
     .option("--json", "Emit the result as a command envelope", false)
     .action(async (simPath: string, options: SimDebugOptions) => {
       process.exitCode = await runSimDebug(simPath, options, deps);
@@ -181,7 +223,7 @@ class SimCommandError extends Error {
 }
 
 function commandFailure(err: unknown, fallback: Omit<CommandError, "message">): CommandError {
-  if (err instanceof SimCommandError || err instanceof SimGenerateError) {
+  if (err instanceof SimCommandError || err instanceof SimGenerateError || err instanceof SweepConfigError) {
     return { code: err.code, message: oneLineMessage(err.message), next: err.next };
   }
   return { ...fallback, message: oneLineMessage(errMessage(err)) };
@@ -230,6 +272,12 @@ export async function runSimGenerate(
     stderr(dim(`  idl ${result.idlPath}\n`));
     stderr(dim(`  manifest ${result.manifestPath}\n`));
     stderr(dim(`  bootstrap ${result.bootstrapManifestPath}\n`));
+    for (const unchecked of result.uncheckedInvariants) {
+      stderr(chalk.yellow(`  warning: ${unchecked.reason}\n`));
+    }
+    for (const warning of result.warnings) {
+      stderr(chalk.yellow(`  warning: ${warning}\n`));
+    }
     return 0;
   } catch (err) {
     return reportCaughtFailure(
@@ -239,6 +287,40 @@ export async function runSimGenerate(
       json,
       { stdout, stderr }
     );
+  }
+}
+
+export async function runSimDraftRecipe(
+  options: { adapter: string } & JsonOption,
+  deps: SimCommandDeps = {}
+): Promise<number> {
+  const { stdout, stderr, cwd } = resolveCommandIO(deps);
+  try {
+    const { resolved, idl } = await loadSimInputs(cwd, options.adapter);
+    const draft = draftRecipe(resolved.adapter, idl);
+    const adapter = path.relative(cwd, resolved.path) || resolved.path;
+    const next = `fill every \`<decide: ...>\` in the recipe, append it to ${adapter} with \`format = 2\` at the top and [state_mapping] spelled [state], then run \`riptide sim generate --adapter ${adapter} --json\``;
+    if (options.json) {
+      stdout(
+        renderEnvelope(
+          successEnvelope("sim draft-recipe", {
+            adapter,
+            has_recipe: resolved.adapter.genesis !== undefined,
+            recipe: draft.toml,
+            decisions: draft.decisions,
+            next
+          })
+        )
+      );
+      return 0;
+    }
+    stdout(`# Draft [genesis] recipe for ${adapter}. Decide before generating:\n`);
+    for (const decision of draft.decisions) stdout(`#   - ${decision}\n`);
+    stdout(`\n${draft.toml}`);
+    stderr(`next: ${next}\n`);
+    return 0;
+  } catch (err) {
+    return reportCaughtFailure("sim draft-recipe", err, generateFallback("sim_draft_recipe_failed"), options.json, { stdout, stderr });
   }
 }
 
@@ -291,6 +373,8 @@ export interface SimGenerateResultJson {
     family: Family;
     invariants: Array<{ id: string; wired: boolean; expr: string }>;
   };
+  unchecked_invariants: Array<{ invariant: string; reason: string }>;
+  warnings: string[];
 }
 
 function generateResultJson(result: SimGenerateResult): SimGenerateResultJson {
@@ -305,7 +389,9 @@ function generateResultJson(result: SimGenerateResult): SimGenerateResultJson {
     floor_invariants: {
       family: result.floorInvariants.family,
       invariants: result.floorInvariants.floors
-    }
+    },
+    unchecked_invariants: result.uncheckedInvariants,
+    warnings: result.warnings
   };
 }
 
@@ -423,10 +509,15 @@ export interface RunOptions extends JsonOption {
   debug?: boolean;
   out?: string;
   firingCheck?: boolean;
+  at?: string[];
 }
 
 export interface SimDebugOptions extends JsonOption {
   seed: string;
+  /** `name=value` per swept axis: the coordinate the seed ran at. */
+  at?: string[];
+  /** Flow calls in the replayed iteration; the run's `--flows`. */
+  flows?: string;
 }
 
 export interface ForkOptions extends JsonOption {
@@ -437,7 +528,7 @@ export interface ForkOptions extends JsonOption {
 }
 
 export interface SurfaceOptions extends JsonOption {
-  sim: string;
+  sim?: string;
   out?: string;
 }
 
@@ -452,8 +543,13 @@ export async function runSimSurface(
     const runFile = resolvedRun.endsWith(".json")
       ? resolvedRun
       : path.join(resolvedRun, "guided-sim-run.json");
-    const simDir = path.resolve(baseCwd, options.sim);
+    const runDir = path.dirname(runFile);
+    const runArg = path.relative(baseCwd, runDir) || ".";
+    const provenance = await readRunProvenance(runDir);
+    const provenCrate = provenance ? path.resolve(runDir, provenance.crate) : null;
+    const simDir = options.sim ? path.resolve(baseCwd, options.sim) : (provenCrate ?? path.resolve(baseCwd, ".riptide/sim"));
     const simArg = path.relative(baseCwd, simDir) || ".";
+    const rerunSweep = `rerun the sweep with \`riptide sim run ${simArg} --out ${runArg} --json\`, then rerun sim surface`;
     if (!existsSync(runFile)) {
       throw new SimCommandError(
         `guided-sim run artifact not found at ${runFile}`,
@@ -462,13 +558,39 @@ export async function runSimSurface(
       );
     }
     let runDoc: GuidedSimRunDocument;
+    let runBytes: Buffer;
     try {
-      runDoc = JSON.parse(await readFile(runFile, "utf8")) as GuidedSimRunDocument;
+      runBytes = await readFile(runFile);
+      runDoc = JSON.parse(runBytes.toString("utf8")) as GuidedSimRunDocument;
     } catch (err) {
       throw new SimCommandError(
         errMessage(err),
         "sim_surface_run_malformed",
         `rerun the sweep to rewrite ${runFile}: \`riptide sim run ${simArg} --out ${runPath} --json\``
+      );
+    }
+
+    // The surface is attributed to the crate the run came from, never to a
+    // crate named on the command line, and only while that crate is unchanged.
+    if (!provenance || !provenCrate) {
+      throw new SimCommandError(
+        `${runFile} has no ${RUN_PROVENANCE_FILE} beside it, so nothing says which sim crate produced it`,
+        "sim_surface_run_unverified",
+        rerunSweep
+      );
+    }
+    if (sha256Hex(runBytes) !== provenance.run_sha256) {
+      throw new SimCommandError(
+        `${runFile} changed after the run wrote it: its sha256 no longer matches ${RUN_PROVENANCE_FILE}`,
+        "sim_surface_run_unverified",
+        rerunSweep
+      );
+    }
+    if (options.sim && (await realPath(simDir)) !== (await realPath(provenCrate))) {
+      throw new SimCommandError(
+        `the run came from the sim crate at ${provenCrate}, not --sim ${simDir}`,
+        "sim_surface_crate_mismatch",
+        `drop --sim, or run the sweep of ${simArg} itself: \`riptide sim run ${simArg} --out <its own run dir> --json\``
       );
     }
 
@@ -484,18 +606,72 @@ export async function runSimSurface(
     const cartography =
       (await readCartographyConfig(manifestPath)) ??
       ({ class: "generic", riskObjective: sweep.name } as const);
+    // The axes the run swept, when the runtime recorded them, are the manifest's.
+    const declaredAxes = sweepAxes(sweep).map((axis) => axis.name);
+    const ranAxes = (runDoc as { sweep_axes?: unknown }).sweep_axes;
+    if (Array.isArray(ranAxes) && JSON.stringify(ranAxes) !== JSON.stringify(declaredAxes)) {
+      throw new SimCommandError(
+        `${runFile} swept ${ranAxes.length > 0 ? ranAxes.map((axis) => `\`${String(axis)}\``).join(", ") : "nothing"}, ` +
+          `but ${manifestPath} declares ${declaredAxes.map((axis) => `\`${axis}\``).join(", ")}, so the surface would place its runs on axes they did not vary`,
+        "sim_surface_axes_mismatch",
+        rerunSweep
+      );
+    }
 
     const positiveControl = await readPositiveControlConfig(manifestPath, sweep.name);
     const lifecycle = await readLifecycleConfig(manifestPath);
+    // After the sweep checks: a sweep that no longer reads is the first thing to fix.
+    if ((await crateInputsSha256(simDir)) !== provenance.inputs_sha256) {
+      throw new SimCommandError(
+        `the sim crate at ${simDir} changed after this run, so the run no longer reflects it`,
+        "sim_surface_run_stale",
+        rerunSweep
+      );
+    }
+    const programs = runPrograms(runDoc);
+    const snapshots = runSnapshots(runDoc);
+    if (programs === null || snapshots === null) {
+      throw new SimCommandError(
+        `${runFile} was written by a riptide-sim runtime that does not record the programs and account snapshots it loads, so nothing says the run still matches them`,
+        "sim_surface_run_unverified",
+        `update the crate's riptide-sim dependency to this CLI's version, then ${rerunSweep}`
+      );
+    }
+    const changedSource = await changedRunFile(simDir, provenance.compiled);
+    if (changedSource) {
+      throw new SimCommandError(
+        `${changedSource} changed after this run's sim was compiled from it, so the run no longer reflects it`,
+        "sim_surface_run_stale",
+        rerunSweep
+      );
+    }
+    const changed = await changedRunFile(simDir, [...(programs ?? []), ...(snapshots ?? [])]);
+    if (changed) {
+      throw new SimCommandError(
+        `${changed} changed after this run loaded it, so the run no longer reflects what a rerun would load`,
+        "sim_surface_run_stale",
+        rerunSweep
+      );
+    }
 
+    const outDir = options.out ? path.resolve(baseCwd, options.out) : path.dirname(simDir);
     const artifacts = buildCartographyArtifacts({
       runDoc,
       sweep,
       cartography,
       positiveControl,
-      lifecycle
+      lifecycle,
+      actingPersonas: await generatedActingPersonas(simDir),
+      simCrate: path.relative(outDir, simDir).split(path.sep).join("/") || ".",
+      provenance: {
+        schema_version: RUN_PROVENANCE_SCHEMA,
+        inputs_sha256: provenance.inputs_sha256,
+        run_sha256: provenance.run_sha256,
+        programs,
+        snapshots,
+        compiled: provenance.compiled
+      }
     });
-    const outDir = options.out ? path.resolve(baseCwd, options.out) : path.dirname(simDir);
     await emitCartographyRoot(artifacts, outDir);
 
     const honesty = artifacts.campaignSummary.execution_honesty;
@@ -530,7 +706,7 @@ export async function runSimSurface(
         )
       );
       for (const gate of honesty.gates) {
-        const mark = gate.status === "fail" ? chalk.red("✗") : dim("✓");
+        const mark = gate.status === "fail" ? chalk.red("✗") : gate.status === "warn" ? chalk.yellow("!") : dim("✓");
         stderr(`    ${mark} ${gate.id}: ${gate.detail}\n`);
       }
       if (blocked) {
@@ -561,6 +737,13 @@ interface CargoOutcome {
   code: number;
   /** The child's stdout and stderr, captured only in `--json` mode. */
   log: string;
+  /** The signal that stopped it, when an interrupt did: nothing is reported for it. */
+  interrupted?: NodeJS.Signals;
+}
+
+/** The exit status a process stopped by `signal` has. */
+function signalExit(signal: NodeJS.Signals): number {
+  return 128 + (signal === "SIGINT" ? 2 : 15);
 }
 
 /**
@@ -575,6 +758,91 @@ async function runCargoSim(
   simPath: string,
   options: RunOptions,
   io: ResolvedCommandIO
+): Promise<number> {
+  // A run without --out still writes its document, to a folder removed once
+  // the run is reported: the summary, the gates and which iterations broke an
+  // invariant are read from it. It sits in the crate's target folder, beside
+  // the build, not in a shared /tmp.
+  // sim debug gets one too, so the runner never writes a [sim.metrics] file
+  // from a replay, over a run that file names.
+  let summaryOut: string | null = null;
+  if (options.firingCheck !== true && !options.out) {
+    const target = path.resolve(io.cwd, simPath, "target");
+    await mkdir(target, { recursive: true });
+    summaryOut = await mkdtemp(path.join(target, "riptide-run-"));
+  }
+  // Interrupted, the run stops its cargo and removes the folder before exiting as the signal asks.
+  const interrupt: Interrupt = { signal: null, children: new Set() };
+  const stopListening = summaryOut ? removeOnSignal(summaryOut, interrupt) : null;
+  try {
+    return await runCargoSimIn(command, simPath, options, io, summaryOut, interrupt);
+  } finally {
+    stopListening?.();
+    if (summaryOut) await rm(summaryOut, { recursive: true, force: true });
+  }
+}
+
+/**
+ * One command's interrupt: the signal that stopped it, and the cargo
+ * processes it started, so the interrupt stops only those. Once stopped, the
+ * command starts no more cargo, reports nothing, and returns the signal's
+ * exit status, so a host that survives the signal can run the next command.
+ */
+interface Interrupt {
+  signal: NodeJS.Signals | null;
+  children: Set<ChildProcess>;
+}
+
+/**
+ * Until the returned function is called, SIGINT or SIGTERM stops the
+ * command's cargo (forcibly after 5 s), removes `dir`, and ends the process
+ * with that signal. A second signal ends it at once.
+ */
+function removeOnSignal(dir: string, interrupt: Interrupt): () => void {
+  const handlers = new Map<NodeJS.Signals, () => void>();
+  const remove = () => {
+    for (const [signal, handler] of handlers) process.off(signal, handler);
+  };
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    const handler = () => {
+      remove();
+      interrupt.signal = signal;
+      void stopCargo(interrupt.children, signal).then(() => {
+        rmSync(dir, { recursive: true, force: true });
+        process.kill(process.pid, signal);
+      });
+    };
+    handlers.set(signal, handler);
+    process.once(signal, handler);
+  }
+  return remove;
+}
+
+async function stopCargo(children: Set<ChildProcess>, signal: NodeJS.Signals): Promise<void> {
+  await Promise.all(
+    [...children].map(
+      (child) =>
+        new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) return resolve();
+          const force = setTimeout(() => child.kill("SIGKILL"), 5_000);
+          // exit, not close: a process cargo started may hold the pipes open after cargo is gone.
+          child.once("exit", () => {
+            clearTimeout(force);
+            resolve();
+          });
+          child.kill(signal);
+        })
+    )
+  );
+}
+
+async function runCargoSimIn(
+  command: "sim run" | "sim debug",
+  simPath: string,
+  options: RunOptions,
+  io: ResolvedCommandIO,
+  summaryOut: string | null,
+  interrupt: Interrupt
 ): Promise<number> {
   const { stdout, stderr } = io;
   const json = options.json === true;
@@ -600,19 +868,72 @@ async function runCargoSim(
     return 2;
   }
 
+  const stale = await staleGeneration(cwd, simPath, io.cwd);
+  if (stale) {
+    if (json) return fail(stale, 2);
+    stderr(chalk.red(`riptide sim: ${stale.message}\n`));
+    stderr(`  next: ${stale.next}\n`);
+    return 2;
+  }
+
   const firingCheck = options.firingCheck === true;
-  const args = ["run", "--release", "--quiet", "--"];
+  // --locked: the build already resolved Cargo.lock, and the run's
+  // provenance hashes it, so the run must not re-resolve it.
+  const args = ["run", "--release", "--quiet", "--locked", "--"];
   if (firingCheck) args.push("--firing-check");
   if (options.iterations) args.push("--iterations", options.iterations);
   if (options.flows) args.push("--flows", options.flows);
   if (options.seed) args.push("--seed", options.seed);
   if (options.debug) args.push("--debug");
   if (options.out) args.push("--out", path.resolve(io.cwd, options.out));
+  else if (summaryOut) args.push("--out", summaryOut);
+
+  // A sweep iteration is a seed at a coordinate: a debug replay of a sweep
+  // runs its one seed as a one-value sweep at the coordinate `--at` names, so
+  // the flows read the same `sweep_value` they read in the run.
+  // The crate's sources as the run will see them, taken before anything reads
+  // Riptide.toml: an edit after this, during the build or the run, means the
+  // run's arguments and its provenance could describe different crates.
+  const provenanceDir = command === "sim run" && !firingCheck && options.out ? path.resolve(io.cwd, options.out) : null;
+  const sourcesAtStart = provenanceDir ? await crateSourcesSha256(cwd) : null;
+  let lockAfterBuild: string | null = null;
+  let compiledAfterBuild: Awaited<ReturnType<typeof compiledSources>> | null = null;
+  let declaredSweep: SweepConfig | null;
+  try {
+    declaredSweep = await readSweepConfig(path.join(cwd, "Riptide.toml"));
+  } catch (err) {
+    if (!(err instanceof SweepConfigError)) throw err;
+    if (json) return fail({ code: err.code, message: oneLineMessage(err.message), next: err.next }, 2);
+    stderr(chalk.red(`riptide sim: ${err.message}\n`));
+    return 2;
+  }
+  const recipe = declaredSweep && !options.debug && !firingCheck ? await generatedAdapter(cwd) : null;
+  // Before the build, a warning; the sweep_read gate judges what the run did.
+  const swept = recipe?.adapter.genesis ? checkSweptValues(recipe.adapter.genesis, declaredSweep!) : undefined;
+  if (!json) {
+    for (const value of swept?.constant ?? []) {
+      const alone = swept!.unvaried.includes(value.axis)
+        ? "nothing else the recipe sets varies with it, so unless a flow reads the axis with sweep_value the sweep_read gate fails"
+        : "other recipe values vary with it";
+      stderr(
+        chalk.yellow(
+          `  warning: the recipe's ${value.where} is ${value.value} at every ${value.axis} coordinate (scale ${value.scale}); ${alone}\n`
+        )
+      );
+    }
+  }
+  if (options.debug) {
+    const declared = declaredSweep;
+    const coordinate = resolveReplayCoordinate(declared, options.at ?? []);
+    if ("error" in coordinate) return fail(coordinate.error, 2);
+    for (const [name, value] of coordinate.axes) args.push("--sweep", `${name}=${value}`);
+    if (coordinate.axes.length > 0) args.push("--seeds-per-value", "1");
+  }
 
   // Manifest-primary parameter sweep: if Riptide.toml declares [sim.sweep],
-  // forward it to the runner. Skipped in --debug (single-seed) mode.
+  // forward it to the runner.
   const sweep =
-    options.debug || firingCheck ? null : await readSweepConfig(path.join(cwd, "Riptide.toml"));
+    options.debug || firingCheck ? null : declaredSweep;
   if (sweep) {
     for (const flag of formatSweepFlags(sweep)) args.push("--sweep", flag);
     args.push("--seeds-per-value", String(sweep.seedsPerValue));
@@ -622,12 +943,21 @@ async function runCargoSim(
   if (options.out) {
     await writeGuidedSimRerunScript(simPath, options, io.cwd);
   }
+  // A run writes provenance beside its artifact; the old run and its
+  // provenance go first, so a run that writes nothing leaves nothing to
+  // attribute to this crate.
+  if (provenanceDir) {
+    await rm(path.join(provenanceDir, RUN_PROVENANCE_FILE), { force: true });
+    await rm(path.join(provenanceDir, "guided-sim-run.json"), { force: true });
+  }
 
-  const cargo = (cargoArgs: string[]) => spawnCargo(cargoArgs, cwd, io, json);
+  const cargo = (cargoArgs: string[], human: "show" | "show-and-record" = "show") =>
+    spawnCargo(cargoArgs, cwd, io, json ? "capture" : human, interrupt);
   let build: CargoOutcome;
   let run: CargoOutcome;
   try {
     build = await cargo(["build", "--release", "--quiet"]);
+    if (build.interrupted) return signalExit(build.interrupted);
     if (build.code !== 0) {
       if (!json) return build.code;
       return fail(
@@ -640,7 +970,13 @@ async function runCargoSim(
         { crate: cwd, diagnostics: headLines(build.log, DIAGNOSTIC_LINES) }
       );
     }
-    run = await cargo(args);
+    // The run is --locked: the lockfile the build resolved is the one it must end with.
+    if (provenanceDir) {
+      lockAfterBuild = await crateLockSha256(cwd);
+      compiledAfterBuild = await compiledSources(cwd);
+    }
+    run = await cargo(args, "show-and-record");
+    if (run.interrupted) return signalExit(run.interrupted);
   } catch (err) {
     const message = `failed to start cargo: ${errMessage(err)}`;
     if (json) {
@@ -657,22 +993,101 @@ async function runCargoSim(
     return 2;
   }
 
-  const outDir = options.out ? path.resolve(io.cwd, options.out) : null;
+  // A sweep keeps going past an iteration that errors, so the runner exits 0
+  // even when no iteration completed: an errored iteration is a broken sim,
+  // not a point on the surface. One stopped by an invariant it broke is not
+  // errored: that breach is the evidence the run exists to find.
+  const runDir = options.out ? path.resolve(io.cwd, options.out) : summaryOut;
+  const breached = runDir ? await breachedIterations(runDir) : new Set<number>();
+  const errored =
+    command === "sim run" && run.code === 0 && !firingCheck
+      ? erroredIterations(run.log, simPath, options.flows).filter((entry) => !breached.has(entry.iteration))
+      : [];
+  const iterationCount = (run.log.match(/^riptide sim iteration=\d+ /gm) ?? []).length;
+  const firstErrored = errored[0];
+  const noneCompleted = firstErrored !== undefined && errored.length === iterationCount;
+
+  // Only a run that finished with evidence: one stopped by a failure, by a
+  // program that changed mid-run, or whose every iteration errored describes
+  // no single version of the crate.
+  if (provenanceDir && sourcesAtStart && run.code === 0 && !noneCompleted) {
+    if (compiledAfterBuild && "missing" in compiledAfterBuild) {
+      const error = {
+        code: "sim_run_sources_unknown",
+        message: `the run finished, but ${compiledAfterBuild.missing}, so nothing records which sources it was built from`,
+        next: `build the crate with plain \`cargo build --release\` (no other --target), then rerun \`riptide sim run ${simPath} --out ${options.out} --json\``
+      };
+      if (json) return fail(error, 2, { crate: cwd });
+      stderr(chalk.red(`riptide sim: ${error.message}\n`));
+      return 2;
+    }
+    const changed = await writeRunProvenance(
+      provenanceDir,
+      cwd,
+      sourcesAtStart,
+      lockAfterBuild,
+      compiledAfterBuild?.files ?? []
+    );
+    if (changed) {
+      const error = {
+        code: "sim_run_inputs_changed",
+        message: `the sim crate at ${cwd} changed while it ran, so the run matches neither version`,
+        next: `leave the crate unchanged until the run finishes, then rerun \`riptide sim run ${simPath} --out ${options.out} --json\``
+      };
+      if (json) return fail(error, 2, { crate: cwd });
+      stderr(chalk.red(`riptide sim: ${error.message}\n`));
+      return 2;
+    }
+  }
+
+  const outDir = runDir;
+  // The folder an envelope names: a temporary one is gone once the run is reported.
+  const reportedOut = options.out ? outDir : null;
+  // A run without --out keeps its document where [sim.metrics] says, as the runner would.
+  const kept = command === "sim run" && !options.out && summaryOut ? await keepMetricsFile(cwd, summaryOut) : { path: null };
+  const runArtifact = options.out ? outDir && path.join(outDir, "guided-sim-run.json") : kept.path;
+  const runWarnings = kept.warning ? [kept.warning] : [];
+  const runDocument = command === "sim run" && run.code === 0 && outDir ? path.join(outDir, "guided-sim-run.json") : null;
+  if (runDocument && existsSync(runDocument)) {
+    runWarnings.push(...refusedActionWarnings(JSON.parse(await readFile(runDocument, "utf8"))));
+  }
+  if (!json) {
+    if (kept.path) stderr(`  run document kept at ${path.relative(io.cwd, kept.path) || kept.path} ([sim.metrics] filename)\n`);
+    for (const warning of runWarnings) stderr(chalk.yellow(`  warning: ${warning}\n`));
+  }
   // Warn (never block) at `sim run`: evaluate the run-only honesty gates
   // (positive control + lifecycle) so authoring iterations get early feedback
   // without being stopped. Emit-time enforcement happens at `riptide assess`.
   const gateWarnings =
-    run.code === 0 && sweep && outDir ? await failedRunGates(cwd, outDir, sweep.name) : [];
+    run.code === 0 && sweep && outDir ? await failedRunGates(cwd, outDir, sweep) : [];
+
 
   if (!json) {
+    const runFile = outDir ? path.join(outDir, "guided-sim-run.json") : null;
+    if (command === "sim run" && runFile && existsSync(runFile)) {
+      const doc = JSON.parse(await readFile(runFile, "utf8")) as Parameters<typeof renderRunSummary>[0];
+      stderr("\n");
+      for (const line of renderRunSummary(doc)) stderr(`  ${line}\n`);
+      if (options.out) stderr(dim(`  artifact: ${runFile}\n`));
+      const seed = /^riptide sim failure iteration=\d+ seed=([0-9a-fA-F]+)/m.exec(run.log)?.[1];
+      const setup = run.code !== 0 && seed ? await setupFailure(outDir!, seed, cwd, simPath, options.flows) : undefined;
+      if (setup) stderr(chalk.red(`  ${setup.message}\n`) + dim(`  next: ${setup.next}\n`));
+    }
+    if (firstErrored) {
+      const headline = noneCompleted
+        ? chalk.red(`riptide sim: all ${iterationCount} iterations errored, so the run has no evidence\n`)
+        : chalk.yellow(`  warning: ${errored.length} of ${iterationCount} iterations errored\n`);
+      stderr(headline);
+      stderr(dim(`  first: ${firstErrored.error ?? "the runner gave no message"}\n  replay: ${firstErrored.replay}\n`));
+      if (noneCompleted) return 1;
+    }
     if (gateWarnings.length > 0) {
-      stderr(
-        chalk.yellow(
-          `  warning: ${gateWarnings.length} execution-honesty gate(s) would block at \`riptide assess\`:\n`
-        )
-      );
+      const blocking = gateWarnings.filter((gate) => gate.status === "fail");
+      if (blocking.length > 0) {
+        stderr(chalk.yellow(`  warning: ${blocking.length} execution-honesty gate(s) would block at \`riptide assess\`:\n`));
+      }
       for (const gate of gateWarnings) {
-        stderr(chalk.yellow(`    ✗ ${gate.id}: ${gate.detail}\n`));
+        stderr(chalk.yellow(`    ${gate.status === "fail" ? "✗" : "!"} ${gate.id}: ${gate.detail}\n`));
       }
     }
     return run.code;
@@ -680,16 +1095,22 @@ async function runCargoSim(
 
   if (firingCheck) return reportFiringCheck(run, simPath, cwd, io);
 
-  const failingSeed = /^riptide sim failure iteration=\d+ seed=([0-9a-fA-F]+)$/m.exec(run.log)?.[1];
+  const failureLine = /^riptide sim failure iteration=\d+ seed=([0-9a-fA-F]+)((?: at \S+=\S+)*)$/m.exec(run.log);
+  const failingSeed = failureLine?.[1];
+  const failingCoordinate = parseFailureCoordinate(failureLine?.[2] ?? "");
   if (command === "sim debug") {
     if (run.code === 0 || failingSeed) {
+      const signals = replaySignals(run.log);
+      const status = run.code !== 0 ? "failed" : signals.invariant_fires.length > 0 ? "breached" : "passed";
       stdout(
         renderEnvelope(
           successEnvelope("sim debug", {
             crate: cwd,
             seed: options.seed ?? null,
-            status: run.code === 0 ? "passed" : "failed",
+            status,
             failure: run.code === 0 ? null : runnerError(run.log),
+            ...signals,
+            ticks: replayTicks(run.log),
             log: lines(run.log)
           })
         )
@@ -705,32 +1126,53 @@ async function runCargoSim(
   if (run.code !== 0) {
     const data = {
       crate: cwd,
-      out: outDir,
+      out: reportedOut,
       failing_seed: failingSeed ?? null,
-      log_tail: tailLines(run.log, LOG_TAIL_LINES)
+      failing_coordinate: failingCoordinate.length > 0 ? Object.fromEntries(failingCoordinate) : null,
+      log_tail: tailLines(run.log, LOG_TAIL_LINES),
+      warnings: runWarnings
     };
     if (!failingSeed) return fail(runnerFailure(run, command, simPath), run.code, data);
+    const setup = runDir ? await setupFailure(runDir, failingSeed, cwd, simPath, options.flows) : undefined;
+    if (setup) return fail(setup, run.code, data);
+    const atFlags = failingCoordinate.map(([name, value]) => ` --at ${name}=${value}`).join("");
     return fail(
       {
         code: "sim_run_failed",
         message: `iteration failed at seed ${failingSeed}: ${runnerError(run.log) ?? `sim exited with code ${run.code}`}`,
-        next: `replay the failing seed with \`riptide sim debug ${simPath} --seed ${failingSeed} --json\`, then repair the flow or invariant its log names`
+        next: `replay the failing seed with \`riptide sim debug ${simPath} --seed ${failingSeed}${atFlags}${flowsFlag(options.flows)} --json\`, then repair the flow or invariant its log names`
       },
       run.code,
       data
     );
   }
 
+  if (noneCompleted) {
+    const setup = runDir ? await setupFailure(runDir, firstErrored.seed, cwd, simPath, options.flows) : undefined;
+    const data = { crate: cwd, out: reportedOut, errored_iterations: errored, warnings: runWarnings };
+    if (setup) return fail(setup, 1, data);
+    return fail(
+      {
+        code: "sim_run_no_iteration_completed",
+        message: `all ${iterationCount} iterations errored, so the run has no evidence; the first: ${firstErrored.error ?? "the runner gave no message"}`,
+        next: `replay it with \`${firstErrored.replay}\`, repair the init or flow its log names, then rerun \`riptide sim run ${simPath} --json\``
+      },
+      1,
+      data
+    );
+  }
   stdout(
     renderEnvelope(
       successEnvelope("sim run", {
         crate: cwd,
-        out: outDir,
+        out: reportedOut,
+        errored_iterations: errored,
         sweep: sweep
           ? { axes: sweepAxes(sweep), seeds_per_value: sweep.seedsPerValue }
           : null,
-        run: outDir ? await readRunSummary(outDir) : null,
-        execution_honesty_warnings: gateWarnings.map(({ id, detail }) => ({ id, detail }))
+        run: outDir ? await readRunSummary(outDir, runArtifact ?? null) : null,
+        warnings: runWarnings,
+        execution_honesty_warnings: gateWarnings.map(({ id, status, detail }) => ({ id, status, detail }))
       })
     )
   );
@@ -810,26 +1252,277 @@ function describeSweep(sweep: SweepConfig): string {
   return `${description} x ${sweep.seedsPerValue} seed(s)`;
 }
 
+/**
+ * The coordinate a debug replay runs its seed at: one `name=value` per axis
+ * the sim's `[sim.sweep]` declares, in declared order. A sim without a sweep
+ * takes none.
+ */
+function resolveReplayCoordinate(
+  sweep: SweepConfig | null,
+  at: string[]
+): { axes: Array<[string, number]> } | { error: CommandError } {
+  const axisNames = sweep ? sweepAxes(sweep).map((axis) => axis.name) : [];
+  const given = new Map<string, number>();
+  for (const entry of at) {
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)=(-?\d+(?:\.\d+)?(?:e-?\d+)?)$/.exec(entry);
+    const name = match?.[1];
+    const value = match ? Number(match[2]) : Number.NaN;
+    if (!name || !Number.isFinite(value) || !axisNames.includes(name)) {
+      return {
+        error: {
+          code: "sim_debug_coordinate_invalid",
+          message: `--at ${entry} does not name a declared sweep axis with a number (declared: ${axisNames.join(", ") || "none"})`,
+          next: axisNames.length > 0
+            ? `pass ${axisNames.map((axis) => `--at ${axis}=<value>`).join(" ")} with the iteration's parameters`
+            : "drop --at: this sim declares no [sim.sweep]"
+        }
+      };
+    }
+    given.set(name, value);
+  }
+  const missing = axisNames.filter((name) => !given.has(name));
+  if (missing.length > 0) {
+    return {
+      error: {
+        code: "sim_debug_coordinate_required",
+        message: `this sim sweeps ${axisNames.join(", ")}, so a seed alone does not identify an iteration; without the coordinate the replay runs the flows at no sweep value`,
+        next: `pass ${missing.map((axis) => `--at ${axis}=<value>`).join(" ")}, taking each value from the iteration's \`parameters\` in guided-sim-run.json`
+      }
+    };
+  }
+  return { axes: axisNames.map((name) => [name, given.get(name)!]) };
+}
+
+/** The parameters, metrics and invariant fires a replayed iteration recorded, from the runner's signal lines. */
+function replaySignals(log: string): {
+  parameters: Record<string, number>;
+  metrics: Record<string, number>;
+  invariant_fires: string[];
+  invariant_steps: Array<{ invariant: string; step: number; outcome: string; service?: string }>;
+} {
+  const named = (kind: string) =>
+    Object.fromEntries(
+      [...log.matchAll(new RegExp(`^riptide sim ${kind} (\\S+)=(\\S+)$`, "gm"))].map((match) => [
+        match[1]!,
+        Number(match[2])
+      ])
+    );
+  return {
+    parameters: named("parameter"),
+    metrics: named("metric"),
+    invariant_fires: [...log.matchAll(/^riptide sim invariant_fire (\S+)$/gm)].map((match) => match[1]!),
+    // Each change in what the checks after every flow step found, and the
+    // service it followed when it was not the flow itself.
+    invariant_steps: [
+      ...log.matchAll(/^riptide sim invariant_step (\S+) step=(\d+) (held|breached|unavailable)(?: after=(\S+))?$/gm)
+    ].map((match) => ({
+      invariant: match[1]!,
+      step: Number(match[2]),
+      outcome: match[3]!,
+      ...(match[4] ? { service: match[4] } : {})
+    }))
+  };
+}
+
+interface ReplayTick {
+  /** `init` before the first flow step, `flow` during one, `between` steps (services), `end` after the last. */
+  phase: "init" | "flow" | "between" | "end";
+  /** The flow step index; for `between`, the step it follows. */
+  tick: number | null;
+  flow: string | null;
+  transactions: ReplayTransaction[];
+  /** For a `flow` tick: the metrics recorded by the end of it, when any were. */
+  metrics_after?: Record<string, number>;
+}
+
+interface ReplayTransaction {
+  label: string;
+  ok: boolean;
+  error: string | null;
+  /** Who the transaction was sent as, when the runtime recorded it. */
+  actor?: string;
+  /** The refusing error's name, when the runtime could name it. */
+  error_name?: string;
+}
+
+/** The replay log's transactions grouped under the tick each ran in. */
+function replayTicks(log: string): ReplayTick[] {
+  const ticks: ReplayTick[] = [];
+  for (const line of log.split("\n")) {
+    const header = /^riptide sim tick (?:(init|end)|after (\d+)|(\d+) flow=(\S+))$/.exec(line);
+    if (header) {
+      const [, edge, after, step, flow] = header;
+      ticks.push(
+        edge
+          ? { phase: edge as "init" | "end", tick: null, flow: null, transactions: [] }
+          : after !== undefined
+            ? { phase: "between", tick: Number(after), flow: null, transactions: [] }
+            : { phase: "flow", tick: Number(step), flow: flow!, transactions: [] }
+      );
+      continue;
+    }
+    const current = ticks.at(-1);
+    if (!current) continue;
+    const tx = /^tx label=(\S+) ok=(true|false)\b(?:.* actor=(\S+))?/.exec(line);
+    if (tx) {
+      current.transactions.push({
+        label: tx[1]!,
+        ok: tx[2] === "true",
+        error: null,
+        ...(tx[3] ? { actor: tx[3] } : {})
+      });
+      continue;
+    }
+    const last = current.transactions.at(-1);
+    if (!last) continue;
+    const errorName = /^ {2}error_name=(\S+)$/.exec(line);
+    if (errorName) {
+      last.error_name = errorName[1]!;
+      continue;
+    }
+    const error = /^ {2}error=(.*)$/.exec(line);
+    if (error) last.error = error[1]!;
+  }
+  for (const [, step, pairs] of log.matchAll(/^riptide sim flow_metrics (\d+) (.*)$/gm)) {
+    const tick = ticks.find((candidate) => candidate.phase === "flow" && candidate.tick === Number(step));
+    if (!tick) continue;
+    tick.metrics_after = Object.fromEntries(
+      pairs!.split(" ").map((pair) => {
+        const at = pair.lastIndexOf("=");
+        return [pair.slice(0, at), Number(pair.slice(at + 1))];
+      })
+    );
+  }
+  return ticks;
+}
+
+interface ErroredIteration {
+  iteration: number;
+  seed: string;
+  coordinate: Record<string, number> | null;
+  error: string | null;
+  replay: string;
+}
+
+/**
+ * The failure of an iteration that stopped in `init`, before any flow ran:
+ * tick 0 was never built, so the run says nothing about the program. The
+ * crate's src/genesis.rs, when it has one, came from the adapter's recipe.
+ */
+async function setupFailure(
+  runDir: string,
+  seed: string,
+  crate: string,
+  simPath: string,
+  flows: string | undefined
+): Promise<{ code: string; message: string; next: string } | undefined> {
+  let doc: { iterations?: Array<{ seed?: unknown; first_failure?: { stage?: unknown; failure_message?: unknown } | null }> };
+  try {
+    doc = JSON.parse(await readFile(path.join(runDir, "guided-sim-run.json"), "utf8")) as typeof doc;
+  } catch {
+    return undefined;
+  }
+  const iteration = (doc.iterations ?? []).find((entry) => entry.seed === seed);
+  if (iteration?.first_failure?.stage !== "init") return undefined;
+  const reason = typeof iteration.first_failure.failure_message === "string" ? iteration.first_failure.failure_message : "init returned an error";
+  const recipe = existsSync(path.join(crate, "src", "genesis.rs"));
+  return {
+    code: "sim_setup_failed",
+    message: `tick-0 setup failed before any flow ran, so the run is no evidence about the program: ${reason.split("\n")[0]}`,
+    next: recipe
+      ? `fix the [genesis] step or expect it names in the adapter (or flows::after_genesis), rerun \`riptide sim generate\`, then \`riptide sim run ${simPath}${flowsFlag(flows)} --json\``
+      : `fix flows::init where it points, then rerun \`riptide sim run ${simPath}${flowsFlag(flows)} --json\``
+  };
+}
+
+/** The iterations of the run artifact in `runDir` that recorded an invariant fire. */
+async function breachedIterations(runDir: string): Promise<Set<number>> {
+  let doc: { iterations?: Array<{ iteration?: unknown; invariant_fires?: unknown }> };
+  try {
+    doc = JSON.parse(await readFile(path.join(runDir, "guided-sim-run.json"), "utf8")) as typeof doc;
+  } catch {
+    return new Set();
+  }
+  const breached = new Set<number>();
+  for (const entry of doc.iterations ?? []) {
+    if (typeof entry.iteration === "number" && Array.isArray(entry.invariant_fires) && entry.invariant_fires.length > 0) {
+      breached.add(entry.iteration);
+    }
+  }
+  return breached;
+}
+
+/** Each iteration the runner reported as errored, with the command that replays it. */
+function erroredIterations(log: string, simPath: string, flows: string | undefined): ErroredIteration[] {
+  const failure = /^riptide sim failure iteration=(\d+) seed=([0-9a-fA-F]+)((?: at \S+=\S+)*)\n(?:riptide sim iteration_error (.*)$)?/gm;
+  return [...log.matchAll(failure)].map((match) => {
+    const coordinate = parseFailureCoordinate(match[3] ?? "");
+    const at = coordinate.map(([name, value]) => ` --at ${name}=${value}`).join("");
+    return {
+      iteration: Number(match[1]),
+      seed: match[2]!,
+      coordinate: coordinate.length > 0 ? Object.fromEntries(coordinate) : null,
+      error: match[4] ?? null,
+      replay: `riptide sim debug ${simPath} --seed ${match[2]}${at}${flowsFlag(flows)} --json`
+    };
+  });
+}
+
+/** ` --flows N` for a replay of an iteration that ran more than the default one flow. */
+function flowsFlag(flows: string | undefined): string {
+  return flows !== undefined && Number(flows) > 1 ? ` --flows ${flows}` : "";
+}
+
+/** `[name, value]` pairs from a runner failure line's ` at name=value` suffix. */
+function parseFailureCoordinate(suffix: string): Array<[string, number]> {
+  return [...suffix.matchAll(/ at (\S+?)=(\S+)/g)].map((match) => [match[1]!, Number(match[2])]);
+}
+
 function spawnCargo(
   args: string[],
   cwd: string,
   io: ResolvedCommandIO,
-  capture: boolean
+  output: "capture" | "show" | "show-and-record",
+  interrupt: Interrupt
 ): Promise<CargoOutcome> {
   return new Promise((resolve, reject) => {
+    // An interrupt that came while the command was still preparing starts nothing.
+    if (interrupt.signal) return resolve({ code: signalExit(interrupt.signal), log: "", interrupted: interrupt.signal });
     let log = "";
     const record = (chunk: string) => {
       log += chunk;
     };
+    const handle = (show: (chunk: string) => void) =>
+      output === "capture"
+        ? record
+        : output === "show"
+          ? show
+          : (chunk: string) => {
+              record(chunk);
+              show(chunk);
+            };
     const child = spawn("cargo", args, {
       cwd,
-      stdio: capture || io.injected ? ["ignore", "pipe", "pipe"] : "inherit",
+      stdio: output === "show" && !io.injected ? "inherit" : ["ignore", "pipe", "pipe"],
       env: { ...process.env }
     });
-    child.stdout?.setEncoding("utf8").on("data", capture ? record : io.stdout);
-    child.stderr?.setEncoding("utf8").on("data", capture ? record : io.stderr);
-    child.once("error", reject);
-    child.once("close", (closeCode) => resolve({ code: closeCode ?? 1, log }));
+    interrupt.children.add(child);
+    child.stdout?.setEncoding("utf8").on("data", handle(io.stdout));
+    child.stderr?.setEncoding("utf8").on("data", handle(io.stderr));
+    child.once("error", (error) => {
+      interrupt.children.delete(child);
+      reject(error);
+    });
+    // Stopped, it is done when cargo exits: a process cargo started may hold the pipes open after.
+    child.once("exit", () => {
+      if (!interrupt.signal) return;
+      interrupt.children.delete(child);
+      resolve({ code: signalExit(interrupt.signal), log, interrupted: interrupt.signal });
+    });
+    child.once("close", (closeCode) => {
+      interrupt.children.delete(child);
+      resolve({ code: closeCode ?? 1, log, ...(interrupt.signal ? { interrupted: interrupt.signal } : {}) });
+    });
   });
 }
 
@@ -848,19 +1541,21 @@ function runnerFailure(run: CargoOutcome, command: string, simPath: string): Com
 }
 
 export interface SimRunSummaryJson {
-  artifact: string;
+  /** The run document, or null when it went to a temporary folder. */
+  artifact: string | null;
   status: unknown;
   base_seed: unknown;
   retained_failing_seed: unknown;
   totals: unknown;
 }
 
-async function readRunSummary(outDir: string): Promise<SimRunSummaryJson | null> {
+/** The run's summary; `artifact` is where its document stays, null when nowhere does. */
+async function readRunSummary(outDir: string, artifact: string | null): Promise<SimRunSummaryJson | null> {
   const runFile = path.join(outDir, "guided-sim-run.json");
   if (!existsSync(runFile)) return null;
   const doc = JSON.parse(await readFile(runFile, "utf8")) as Record<string, unknown>;
   return {
-    artifact: runFile,
+    artifact,
     status: doc.status ?? null,
     base_seed: doc.base_seed ?? null,
     retained_failing_seed: doc.retained_failing_seed ?? null,
@@ -880,12 +1575,58 @@ function tailLines(text: string, count: number): string[] {
   return lines(text).slice(-count);
 }
 
+async function realPath(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+/**
+ * Write `run-provenance.json` beside the run the runner just wrote, naming the
+ * crate and the inputs it was built and run with. True when the crate's
+ * inputs changed during the run (nothing is written then); false when there
+ * is no run file to describe or the provenance was written.
+ */
+async function writeRunProvenance(
+  runDir: string,
+  crateDir: string,
+  sourcesAtStart: string,
+  lockAfterBuild: string | null,
+  compiled: RunFile[]
+): Promise<boolean> {
+  let runBytes: Buffer;
+  try {
+    runBytes = await readFile(path.join(runDir, "guided-sim-run.json"));
+    JSON.parse(runBytes.toString("utf8"));
+  } catch {
+    return false;
+  }
+  if ((await crateSourcesSha256(crateDir)) !== sourcesAtStart) return true;
+  if ((await crateLockSha256(crateDir)) !== lockAfterBuild) return true;
+  if ((await changedRunFile(crateDir, compiled)) !== null) return true;
+  // Recorded after the run: the fork snapshots it fetched and the lockfile
+  // the build resolved are what a rerun would use.
+  const provenance: RunProvenance = {
+    schema_version: RUN_PROVENANCE_SCHEMA,
+    run_sha256: sha256Hex(runBytes),
+    crate: posix(path.relative(runDir, crateDir)) || ".",
+    package: await cratePackageName(crateDir),
+    inputs_sha256: await crateInputsSha256(crateDir),
+    compiled
+  };
+  await writeFile(path.join(runDir, RUN_PROVENANCE_FILE), `${JSON.stringify(provenance, null, 2)}\n`, "utf8");
+  return false;
+}
+
 /** The run-only honesty gates (positive control + lifecycle) that fail over a freshly written guided-sim-run.json. */
 async function failedRunGates(
   cwd: string,
   outDir: string,
-  sweepName: string
+  sweep: SweepConfig
 ): Promise<GateResult[]> {
+  const sweepName = sweep.name;
   try {
     const runFile = path.join(outDir, "guided-sim-run.json");
     if (!existsSync(runFile)) return [];
@@ -895,9 +1636,11 @@ async function failedRunGates(
     const lifecycle = await readLifecycleConfig(manifestPath);
     const gates = [
       evaluatePositiveControl(runDoc, positiveControl),
-      evaluateLifecycle(runDoc, lifecycle)
+      evaluateLifecycle(runDoc, lifecycle),
+      evaluateSweepRead(runDoc, sweepAxes(sweep).map((axis) => axis.name)),
+      evaluatePersonasActed(runDoc, await generatedActingPersonas(cwd))
     ];
-    return gates.filter((gate) => gate.status === "fail");
+    return gates.filter((gate): gate is GateResult => gate !== null && gate.status !== "pass");
   } catch {
     // Best-effort warning; never fail the run on gate-evaluation trouble.
     return [];
@@ -1157,4 +1900,31 @@ function clusterUrl(cluster: string): string {
 
 function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Copy a temporary run's document to the `[sim.metrics]` file. `path` is where
+ * it went, null when no file is named, no document was written, or the copy
+ * could not be made; `warning` says why it was not.
+ */
+async function keepMetricsFile(crateDir: string, runDir: string): Promise<{ path: string | null; warning?: string }> {
+  const target = await readMetricsFile(crateDir);
+  const runFile = path.join(runDir, "guided-sim-run.json");
+  if (!target || !existsSync(runFile)) return { path: null };
+  if (existsSync(path.join(path.dirname(target), RUN_PROVENANCE_FILE))) {
+    return {
+      path: null,
+      warning: `the run document was not kept at ${target}: that folder holds another run's evidence (${RUN_PROVENANCE_FILE}); name a [sim.metrics] filename outside it, or pass --out`
+    };
+  }
+  try {
+    await mkdir(path.dirname(target), { recursive: true });
+    await copyFile(runFile, target);
+    return { path: target };
+  } catch (error) {
+    return {
+      path: null,
+      warning: `the run document could not be kept at ${target} ([sim.metrics] filename): ${error instanceof Error ? error.message : String(error)}`
+    };
+  }
 }

@@ -35,11 +35,17 @@ pub fn violations(_attr: TokenStream, item: TokenStream) -> TokenStream {
     item
 }
 
+#[proc_macro_attribute]
+pub fn check(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    item
+}
+
 fn expand_riptide_sim(mut item: ItemImpl) -> Result<proc_macro2::TokenStream> {
     let self_ty = item.self_ty.clone();
     let mut init_method: Option<Ident> = None;
     let mut end_method: Option<Ident> = None;
     let mut violations_method: Option<Ident> = None;
+    let mut check_method: Option<Ident> = None;
     let mut flows: Vec<(Ident, Option<u64>)> = Vec::new();
 
     for impl_item in &mut item.items {
@@ -47,21 +53,17 @@ fn expand_riptide_sim(mut item: ItemImpl) -> Result<proc_macro2::TokenStream> {
             continue;
         };
         let markers = take_markers(method)?;
-        if markers.init {
-            if init_method.replace(method.sig.ident.clone()).is_some() {
-                return Err(Error::new_spanned(
-                    &method.sig.ident,
-                    "duplicate #[init] method",
-                ));
-            }
+        if markers.init && init_method.replace(method.sig.ident.clone()).is_some() {
+            return Err(Error::new_spanned(
+                &method.sig.ident,
+                "duplicate #[init] method",
+            ));
         }
-        if markers.end {
-            if end_method.replace(method.sig.ident.clone()).is_some() {
-                return Err(Error::new_spanned(
-                    &method.sig.ident,
-                    "duplicate #[end] method",
-                ));
-            }
+        if markers.end && end_method.replace(method.sig.ident.clone()).is_some() {
+            return Err(Error::new_spanned(
+                &method.sig.ident,
+                "duplicate #[end] method",
+            ));
         }
         if markers.violations
             && violations_method
@@ -73,18 +75,24 @@ fn expand_riptide_sim(mut item: ItemImpl) -> Result<proc_macro2::TokenStream> {
                 "duplicate #[violations] method",
             ));
         }
+        if markers.check && check_method.replace(method.sig.ident.clone()).is_some() {
+            return Err(Error::new_spanned(
+                &method.sig.ident,
+                "duplicate #[check] method",
+            ));
+        }
         if markers.flow {
             flows.push((method.sig.ident.clone(), markers.weight));
         }
     }
 
-    let init_method = init_method
-        .ok_or_else(|| Error::new_spanned(&item.impl_token, "missing #[init] method"))?;
+    let init_method =
+        init_method.ok_or_else(|| Error::new_spanned(item.impl_token, "missing #[init] method"))?;
     let end_method =
-        end_method.ok_or_else(|| Error::new_spanned(&item.impl_token, "missing #[end] method"))?;
+        end_method.ok_or_else(|| Error::new_spanned(item.impl_token, "missing #[end] method"))?;
     if flows.is_empty() {
         return Err(Error::new_spanned(
-            &item.impl_token,
+            item.impl_token,
             "missing #[flow] method",
         ));
     }
@@ -97,6 +105,14 @@ fn expand_riptide_sim(mut item: ItemImpl) -> Result<proc_macro2::TokenStream> {
         quote! {
             fn __riptide_violations(&mut self) -> ::std::vec::Vec<::riptide_sim::FiringCheck> {
                 self.#method()
+            }
+        }
+    });
+
+    let check = check_method.map(|method| {
+        quote! {
+            fn __riptide_check_step(&mut self, step: u64) -> ::riptide_sim::anyhow::Result<()> {
+                ::riptide_sim::IntoSimResult::into_sim_result(self.#method(step))
             }
         }
     });
@@ -135,6 +151,7 @@ fn expand_riptide_sim(mut item: ItemImpl) -> Result<proc_macro2::TokenStream> {
             }
 
             #violations
+            #check
         }
     })
 }
@@ -145,6 +162,7 @@ struct Markers {
     flow: bool,
     end: bool,
     violations: bool,
+    check: bool,
     weight: Option<u64>,
 }
 
@@ -162,6 +180,10 @@ fn take_markers(method: &mut ImplItemFn) -> Result<Markers> {
         }
         if attr.path().is_ident("violations") {
             markers.violations = true;
+            continue;
+        }
+        if attr.path().is_ident("check") {
+            markers.check = true;
             continue;
         }
         if attr.path().is_ident("flow") {

@@ -36,7 +36,7 @@ export function createValidateCommand(deps: CommandIO = {}): Command {
     .option("--json", "Emit the result as a command envelope", false)
     .action(async (dir: string, options: ValidateOptions) => {
       const exitCode = await runValidate(dir, options, deps);
-      process.exit(exitCode);
+      process.exitCode = exitCode;
     });
 }
 

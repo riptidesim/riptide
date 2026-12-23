@@ -230,7 +230,7 @@ async function fakeInspectAndAnalyze(
     },
     nextActions: [
       {
-        layer: "documentation",
+        layer: "assessment",
         action: `Record ${slug} readiness evidence.`,
       },
     ],
@@ -285,7 +285,6 @@ function fakeInspection(rootPath: string, slug: string): ReadinessInspection {
         artifact("scenario", ".riptide/scenarios/baseline/run-config.json", rootPath),
       ],
       harnesses: [],
-      slices: [],
       runCollections: [
         {
           ...artifact("run-collection", ".riptide/run-collection.json", rootPath),
@@ -321,6 +320,9 @@ function fakeInspection(rootPath: string, slug: string): ReadinessInspection {
       campaignInputs: [
         artifact("campaign-input", `.riptide/campaigns/${slug}.campaign.toml`, rootPath),
       ],
+      simCrates: [],
+      riskSurfaces: [],
+      assessments: [],
     },
     warnings: [],
   };

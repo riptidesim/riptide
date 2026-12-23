@@ -3,6 +3,7 @@ import path from "node:path";
 
 import type { ReadinessInspection } from "./inspector.js";
 import type { ReadinessReason, ReadinessReport } from "./model.js";
+import { compareCodePoints } from "../compare.js";
 
 export const READINESS_CORPUS_SCHEMA_VERSION = "case-study-readiness.v1" as const;
 export const DETERMINISTIC_GENERATED_AT = "1970-01-01T00:00:00.000Z" as const;
@@ -261,7 +262,7 @@ export async function discoverCaseStudyTargets(
       riptide_path: riptidePath,
     });
   }
-  return targets.sort((left, right) => compareStrings(left.slug, right.slug));
+  return targets.sort((left, right) => compareCodePoints(left.slug, right.slug));
 }
 
 export function createReadinessCorpusReport(
@@ -276,7 +277,7 @@ export function createReadinessCorpusReport(
     launch_claim_levels: [...LAUNCH_CLAIM_DEFINITIONS],
     rows: input.rows
       .map((row) => createReadinessCorpusRow(row))
-      .sort((left, right) => compareStrings(left.slug, right.slug)),
+      .sort((left, right) => compareCodePoints(left.slug, right.slug)),
   };
 }
 
@@ -312,7 +313,7 @@ export function createReadinessCorpusRow(
     artifacts,
     blocker,
     next_action: nextAction,
-    warnings: [...input.report.warnings].sort(compareStrings),
+    warnings: [...input.report.warnings].sort(compareCodePoints),
   };
 }
 
@@ -448,7 +449,7 @@ function skippedGate(input: {
     executed: false,
     verdict: "skipped",
     exit_code: null,
-    artifacts: [...input.artifacts].sort(compareStrings),
+    artifacts: [...input.artifacts].sort(compareCodePoints),
     blocker: null,
     next_action: input.nextAction,
   };
@@ -464,7 +465,7 @@ function observedSurfaces(inspection: ReadinessInspection): ReadinessObservedSur
     last_run: inspection.riptide.lastRun?.relativePath ?? null,
     harnesses: inspection.riptide.harnesses
       .map((entry) => entry.relativePath)
-      .sort(compareStrings),
+      .sort(compareCodePoints),
     packs: artifactPaths(inspection.riptide.packs),
     reports: artifactPaths(inspection.riptide.reports),
     runs: artifactPaths(inspection.riptide.runs),
@@ -479,7 +480,7 @@ function missingSurfaces(observed: ReadinessObservedSurfaces): string[] {
   if (observed.campaigns.length === 0) missing.push("campaigns");
   if (observed.run_collections.length === 0) missing.push("run_collections");
   if (observed.last_run === null) missing.push("last_run");
-  return missing.sort(compareStrings);
+  return missing.sort(compareCodePoints);
 }
 
 function corpusArtifacts(observed: ReadinessObservedSurfaces): string[] {
@@ -493,7 +494,7 @@ function corpusArtifacts(observed: ReadinessObservedSurfaces): string[] {
 }
 
 function artifactPaths(values: Array<{ relativePath: string }>): string[] {
-  return values.map((entry) => entry.relativePath).sort(compareStrings);
+  return values.map((entry) => entry.relativePath).sort(compareCodePoints);
 }
 
 function evidencePaths(report: ReadinessReport): string[] {
@@ -548,13 +549,10 @@ function shellQuote(value: string): string {
 }
 
 function uniqueSorted(values: string[]): string[] {
-  return [...new Set(values)].sort(compareStrings);
+  return [...new Set(values)].sort(compareCodePoints);
 }
 
 function isString(value: string | null): value is string {
   return value !== null;
 }
 
-function compareStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
