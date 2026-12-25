@@ -14,15 +14,17 @@
 // may be left out.
 
 import type {
-  GenericArg,
   GenericIdl,
   GenericInstruction,
   GenericInstructionAccount,
+  GenericTypeRef,
 } from "./idl.js";
+import { argLeaves, type ArgLeaf } from "./arg-leaves.js";
 import { AccountLayouts } from "./account-layout.js";
 
 export type SeedPart =
   | { kind: "const"; bytes: number[] }
+  /** `arg` is the arg's name, or the path of a field in an args struct. */
   | { kind: "arg"; arg: string; type: SeedArgType }
   | { kind: "account"; account: string }
   | { kind: "field"; account: string; offset: number; length: number };
@@ -183,10 +185,9 @@ function seedPart(
     }
     case "arg": {
       const path = typeof seed.path === "string" ? seed.path : undefined;
-      if (!path || path.includes(".")) return undefined;
-      const arg = instruction.args.find((candidate) => candidate.name === path);
-      const type = arg ? seedArgType(arg) : undefined;
-      return arg && type ? { kind: "arg", arg: arg.name, type } : undefined;
+      const arg = layouts.argLeaves(instruction).find((candidate) => candidate.path === path);
+      const type = arg ? seedArgType(arg.type) : undefined;
+      return arg && type ? { kind: "arg", arg: arg.path, type } : undefined;
     }
     case "account": {
       const path = typeof seed.path === "string" ? seed.path : undefined;
@@ -228,8 +229,7 @@ function programPart(
   return undefined;
 }
 
-function seedArgType(arg: GenericArg): SeedArgType | undefined {
-  const type = arg.type;
+function seedArgType(type: GenericTypeRef): SeedArgType | undefined {
   if (type === "pubkey" || type === "publicKey") return "pubkey";
   if (type === "u8") return "u8";
   if (type === "i8") return "i8";
@@ -258,7 +258,7 @@ class Layouts {
   /** Slot name to account type name, from field seeds that annotate it. */
   private readonly slotTypes = new Map<string, string>();
 
-  constructor(idl: GenericIdl) {
+  constructor(private readonly idl: GenericIdl) {
     this.layouts = new AccountLayouts(idl);
     for (const instruction of idl.instructions) {
       for (const account of instruction.accounts) {
@@ -269,6 +269,10 @@ class Layouts {
         }
       }
     }
+  }
+
+  argLeaves(instruction: GenericInstruction): ArgLeaf[] {
+    return argLeaves(instruction.args, this.idl);
   }
 
   /** Offset and byte length of `field` in the account held by slot `slot`. */

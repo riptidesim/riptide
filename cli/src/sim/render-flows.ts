@@ -10,7 +10,9 @@ import {
   type GenesisPlan,
   type GenesisSeed
 } from "./genesis.js";
-import type { GenericIdl, GenericInstruction, GenericInstructionAccount, GenericTypeRef } from "./idl.js";
+import { definedTypeOf, type GenericIdl, type GenericInstruction, type GenericInstructionAccount, type GenericTypeRef } from "./idl.js";
+import { argLeaves, structFields } from "./arg-leaves.js";
+import { rustTypeName } from "./render-types.js";
 import { planInstructionResolution, type ResolvePlan } from "./resolve-plan.js";
 import { AccountLayouts } from "./account-layout.js";
 import { placeAccountField } from "./render-invariants.js";
@@ -364,7 +366,6 @@ function analyzeExecutor(adapter: Adapter, idl: GenericIdl): ExecutorModel | und
   }
   if (mapped.length === 0) return undefined;
 
-  const idlProgramId = adapter.program_id ?? idl.address;
   const recipe = (adapter.genesis?.actors.length ?? 0) > 0;
   const boundSlots = new Map<string, Set<string>>();
   for (const binding of adapter.genesis?.bindings ?? []) {
@@ -389,7 +390,7 @@ function analyzeExecutor(adapter: Adapter, idl: GenericIdl): ExecutorModel | und
     const bound = boundSlots.get(entry.ixName) ?? new Set<string>();
     const resolution = resolveAccounts(entry, adapter, sharedFields, agentFields, resolvePlan, { recipe, bound });
     if (resolution.usesPersonaArgs) usesPersonaArgs = true;
-    const argResult = resolveArgs(entry, idlProgramId);
+    const argResult = resolveArgs(entry, idl);
     if (argResult.usesPersonaArgs) usesPersonaArgs = true;
 
     const fnName = `exec_${rustIdent(entry.ixName)}`;
@@ -577,35 +578,51 @@ function resolveOneAccount(
   };
 }
 
-function resolveArgs(
-  entry: MappedInstruction,
-  idlProgramId: string | undefined
-): { fields: ArgField[]; usesPersonaArgs: boolean } {
-  const fields: ArgField[] = [];
+function resolveArgs(entry: MappedInstruction, idl: GenericIdl): { fields: ArgField[]; usesPersonaArgs: boolean } {
   let usesPersonaArgs = false;
   const args: Record<string, ArgLiteral> = entry.mapping.args ?? {};
-  for (const arg of entry.idl.args) {
-    const ty = argRustType(arg.type);
-    const field = rustIdent(arg.name);
-    if (entry.mapping.amount === arg.name) {
-      // Persona-sized runtime amount.
-      fields.push({ field, expr: `amount as ${ty}` });
-      continue;
+  // A struct is built field by field; each value is bound by its path.
+  const valueExpr = (type: GenericTypeRef, path: string): string => {
+    const fields = structFields(type, idl);
+    if (fields) {
+      const inits = fields.map((field) => `${rustIdent(field.name)}: ${valueExpr(field.type, `${path}.${field.name}`)}`);
+      return `crate::types::${rustTypeName(definedTypeOf(idl, type)!.name)} { ${inits.join(", ")} }`;
     }
-    if (Object.prototype.hasOwnProperty.call(args, arg.name)) {
-      const value = args[arg.name];
-      const resolved = argLiteralExpr(value, ty);
-      if (resolved.usesPersonaArgs) usesPersonaArgs = true;
-      fields.push({ field, expr: resolved.expr });
-      continue;
-    }
+    const ty = argRustType(type);
+    // Persona-sized runtime amount.
+    if (entry.mapping.amount === path) return `amount as ${ty}`;
     // Unbound IDL arg — emit a typed default so the data struct still builds.
-    fields.push({ field, expr: defaultArgExpr(ty) });
-  }
-  // idlProgramId is unused in arg resolution but kept for future pubkey-literal
-  // contexts that need program-relative defaults.
-  void idlProgramId;
+    if (!Object.prototype.hasOwnProperty.call(args, path)) return isScalarArg(type) ? defaultArgExpr(ty) : "Default::default()";
+    const value = args[path]!;
+    const choice = choiceExpr(value, type, idl);
+    if (choice !== undefined) return choice;
+    const resolved = argLiteralExpr(value, ty);
+    if (resolved.usesPersonaArgs) usesPersonaArgs = true;
+    return resolved.expr;
+  };
+  const fields = entry.idl.args.map((arg) => ({ field: rustIdent(arg.name), expr: valueExpr(arg.type, arg.name) }));
   return { fields, usesPersonaArgs };
+}
+
+/** An enum's fieldless variants by name, or `"none"` for an option: the values of a non-scalar arg an adapter can write. */
+function choiceExpr(value: ArgLiteral, type: GenericTypeRef, idl: GenericIdl): string | undefined {
+  if (typeof type === "object" && "option" in type) return value === NO_VALUE ? "None" : undefined;
+  const defined = definedTypeOf(idl, type);
+  const variant = unitVariants(type, idl)?.find((name) => name === value);
+  return defined && variant ? `crate::types::${rustTypeName(defined.name)}::${rustTypeName(variant)}` : undefined;
+}
+
+const NO_VALUE = "none";
+
+function unitVariants(type: GenericTypeRef, idl: GenericIdl): string[] | undefined {
+  const defined = definedTypeOf(idl, type);
+  if (defined?.type.kind !== "enum") return undefined;
+  return defined.type.variants.filter((variant) => variant.fields.length === 0).map((variant) => variant.name);
+}
+
+/** A type an adapter writes as an integer, a bool or an address. */
+function isScalarArg(type: GenericTypeRef): boolean {
+  return typeof type === "string";
 }
 
 function argLiteralExpr(value: ArgLiteral, ty: string): { expr: string; usesPersonaArgs: boolean } {
@@ -1456,10 +1473,18 @@ export function argLiteralProblems(adapter: Adapter, idl: GenericIdl): string[] 
         );
       }
     }
-    for (const arg of instruction.args) {
-      if (!Object.prototype.hasOwnProperty.call(mapping.args ?? {}, arg.name)) continue;
-      const value = mapping.args[arg.name];
+    for (const arg of argLeaves(instruction.args, idl)) {
       const ty = argRustType(arg.type);
+      if (mapping.amount === arg.path && !(isScalarArg(arg.type) && isNumericRustType(ty))) {
+        problems.push(`[instructions].${ixName}.amount names \`${arg.path}\`, which is no integer: bind it under args instead`);
+      }
+      if (!Object.prototype.hasOwnProperty.call(mapping.args ?? {}, arg.path)) continue;
+      const value = mapping.args[arg.path];
+      if (!isScalarArg(arg.type)) {
+        const problem = choiceProblem(value!, arg.type, idl);
+        if (problem) problems.push(`[instructions].${ixName}.args.${arg.path} = ${JSON.stringify(value)} ${problem}`);
+        continue;
+      }
       if (!isNumericRustType(ty)) continue;
       const exact = typeof value === "number" ? BigInt(value) : typeof value === "string" && DECIMAL.test(value) ? BigInt(value) : null;
       if (exact === null) continue;
@@ -1467,12 +1492,24 @@ export function argLiteralProblems(adapter: Adapter, idl: GenericIdl): string[] 
       const [min, max] = ty.startsWith("u") ? [0n, (1n << bits) - 1n] : [-(1n << (bits - 1n)), (1n << (bits - 1n)) - 1n];
       if (exact < min || exact > max) {
         problems.push(
-          `[instructions].${ixName}.args.${arg.name} = ${exact} does not fit the IDL type ${ty} (${min} to ${max})`
+          `[instructions].${ixName}.args.${arg.path} = ${exact} does not fit the IDL type ${ty} (${min} to ${max})`
         );
       }
     }
   }
   return problems;
+}
+
+/** Why an adapter cannot give a non-scalar arg this value. */
+function choiceProblem(value: ArgLiteral, type: GenericTypeRef, idl: GenericIdl): string | undefined {
+  if (choiceExpr(value, type, idl) !== undefined) return undefined;
+  if (typeof type === "object" && "option" in type) {
+    return `is an option: an adapter can only leave it out, as "${NO_VALUE}"; send any other value from a hand-authored flow`;
+  }
+  const variants = unitVariants(type, idl);
+  return variants
+    ? `is not a variant of \`${definedTypeOf(idl, type)!.name}\` (${variants.map((name) => `"${name}"`).join(", ")})`
+    : "is a list or a type the adapter cannot write: send this instruction from a hand-authored flow";
 }
 
 /**
@@ -1486,12 +1523,13 @@ function personaArgProblems(adapter: Adapter, idl: GenericIdl): string[] {
   for (const [ixName, mapping] of Object.entries(adapter.instructions)) {
     const instruction = findIdlInstruction(idl, ixName);
     if (!instruction) continue;
-    for (const arg of instruction.args) {
-      const value = (mapping.args ?? {})[arg.name];
+    for (const arg of argLeaves(instruction.args, idl)) {
+      if (!isScalarArg(arg.type)) continue;
+      const value = (mapping.args ?? {})[arg.path];
       if (typeof value !== "string" || !value.startsWith("@persona.")) continue;
       const key = value.slice("@persona.".length);
       const ty = argRustType(arg.type);
-      const reads = `[instructions].${ixName}.args.${arg.name} reads \`${value}\``;
+      const reads = `[instructions].${ixName}.args.${arg.path} reads \`${value}\``;
       for (const [personaName, persona] of Object.entries(adapter.personas)) {
         const sends =
           (persona.action_weights[mapping.action] ?? 0) > 0 ||

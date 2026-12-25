@@ -130,7 +130,7 @@ function seedExpr(
     case "field":
       return `&${fieldBinding}`;
     case "arg": {
-      const value = `self.data.${ident(seed.arg)}`;
+      const value = `self.data.${seed.arg.split(".").map(ident).join(".")}`;
       switch (seed.type) {
         case "pubkey":
           return `&${value}.to_bytes()`;

@@ -53,6 +53,7 @@ function deriveRepoRootFromAdapterPath(adapterPath: string): string | null {
   return null;
 }
 import type { Adapter, AdapterLineage, AccountOwner } from "../schemas/adapter.js";
+import { argLeavesFromRawIdl } from "../sim/arg-leaves.js";
 import { flattenIdlAccounts } from "../sim/instruction-accounts.js";
 import { accountCoveredWithoutBinding, derivedAccountsFromRawIdl } from "../sim/account-coverage.js";
 import { lintSemantics } from "./semantics.js";
@@ -853,6 +854,7 @@ function parseJsonIdl(raw: string): JsonIdl {
     throw new Error("JSON IDL root is not an object");
   }
   const instructions: IdlInstruction[] = [];
+  const leaves = argLeavesFromRawIdl(parsed);
   const instructionsRaw = (parsed as { instructions?: unknown }).instructions;
   if (Array.isArray(instructionsRaw)) {
     for (const entry of instructionsRaw) {
@@ -871,7 +873,9 @@ function parseJsonIdl(raw: string): JsonIdl {
       if (Array.isArray(e.accounts)) {
         accounts.push(...parseIdlInstructionAccounts(e.accounts));
       }
-      instructions.push({ name: e.name, args, accounts });
+      // An args struct is bound by its fields' paths.
+      const bound = leaves.get(e.name)?.map((leaf): IdlArg => ({ name: leaf.path, type: leaf.type }));
+      instructions.push({ name: e.name, args: bound ?? args, accounts });
     }
   }
 

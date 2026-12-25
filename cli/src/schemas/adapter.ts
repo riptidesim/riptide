@@ -11,6 +11,7 @@ import { z } from "zod";
 import { ArgLiteralSchema } from "./arg-literal.js";
 import { ProgramErrorEntrySchema } from "./errors.js";
 import { GenesisSchema, genesisProblems } from "./genesis.js";
+import { argLeavesFromRawIdl } from "../sim/arg-leaves.js";
 
 export const LENDING_ACTIONS = [
   "deposit",
@@ -208,7 +209,8 @@ export const InstructionMappingSchema = z.object({
   action: z.string().min(1),
   amount: z.string().min(1).optional(),
   // literal constants for non-runtime IDL args of a
-  // multi-arg instruction. Keys are IDL arg names; values are
+  // multi-arg instruction. Keys are IDL arg names, or the path of a field
+  // inside an args struct (`args.min_out`); values are
   // Borsh-encodable literals (u128/i128/u64/i64/u32/u8 encoded as
   // integers; bool as boolean; pubkey as base58 string). Empty by default so
   // every single-arg adapter continues to parse byte-for-byte.
@@ -1007,16 +1009,18 @@ function collectIdlFacts(idl: unknown): IdlFacts {
       fields: inline.length > 0 ? inline : (typeFields.get(normalizeIdlName(name)) ?? [])
     });
   }
+  // An args struct is bound field by field, so its fields' paths are the args.
+  const leaves = argLeavesFromRawIdl(idl);
   const rawInstructions = Array.isArray(root?.instructions) ? root.instructions : [];
   for (const entry of rawInstructions) {
     const instruction = asRecord(entry);
     const name = stringValue(instruction?.name);
     if (!name) continue;
-    const args = Array.isArray(instruction?.args)
+    const args = leaves.get(name)?.map((leaf) => leaf.path) ?? (Array.isArray(instruction?.args)
       ? instruction.args
           .map((arg) => stringValue(asRecord(arg)?.name))
           .filter((arg): arg is string => Boolean(arg))
-      : [];
+      : []);
     instructions.set(normalizeIdlName(name), { args });
   }
   return { accounts, instructions };
