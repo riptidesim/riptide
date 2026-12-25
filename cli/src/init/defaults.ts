@@ -23,7 +23,7 @@ import {
 import { AccountEvidence, signsForItself, type AccountRole, type Evidence, type InstructionAccounts, type SlotMapping } from "./account-evidence.js";
 import { ADAPTER_LINEAGE_TEXT_MAX_LEN } from "../schemas/adapter.js";
 import type { ArgLeaf } from "../sim/arg-leaves.js";
-import { NO_ANCHOR_FACTS, type AnchorProgramFacts } from "../sim/anchor-source.js";
+import { NO_ANCHOR_FACTS, type AnchorProgramFacts, type UnlistedPda } from "../sim/anchor-source.js";
 import { DEFAULT_ACTOR_PERSONA } from "./personas-catalog.js";
 
 export interface DefaultedAccount {
@@ -47,6 +47,8 @@ export interface DefaultedInstruction {
   takes: string[];
   /** `guessed` when any slot, or the amount, is. */
   evidence: Evidence;
+  /** False when only the IDL was read: it does not list every signer rule or account a handler needs. */
+  sourceRead: boolean;
   accounts: SlotMapping[];
 }
 
@@ -119,7 +121,8 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
       continue;
     }
     resolved.push(candidate);
-    const args = planArgs(instruction, evidence.readsRemaining(instruction));
+    const args = planArgs(instruction, undecidedAccounts(instruction, accounts.mappings, evidence));
+    const sourceRead = evidence.sourceRead(instruction);
     if ("reason" in args) {
       unmapped.push({ instruction: instruction.name, accountsResolved: true, ...args });
       continue;
@@ -130,7 +133,8 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
       label: titleize(instruction.name),
       amount: args.amount,
       takes: args.amount === undefined ? [] : [args.amount],
-      evidence: args.amount !== undefined || accounts.mappings.some((mapping) => mapping.evidence === "guessed") ? "guessed" : "proven",
+      sourceRead,
+      evidence: !sourceRead || args.amount !== undefined || accounts.mappings.some((mapping) => mapping.evidence === "guessed") ? "guessed" : "proven",
       accounts: accounts.mappings
     });
   }
@@ -165,7 +169,7 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
               actionWeights: Object.fromEntries(instructions.map((instruction) => [instruction.action, 1]))
             }
           ],
-    inferredAssumptions: assumptions(accounts, instructions),
+    inferredAssumptions: assumptions(accounts, instructions, evidence.pdas),
     unsupportedFields
   };
 }
@@ -174,7 +178,7 @@ function unmappedLine(entry: UnmappedInstruction): string {
   return `instruction \`${entry.instruction}\` — ${entry.reason}: ${entry.next}`;
 }
 
-function assumptions(accounts: DefaultedAccount[], instructions: DefaultedInstruction[]): string[] {
+function assumptions(accounts: DefaultedAccount[], instructions: DefaultedInstruction[], pdas: ReadonlyMap<string, UnlistedPda>): string[] {
   const lines: string[] = [];
   const sized = accounts.filter((account) => "idlType" in account.holds);
   if (sized.length > 0) {
@@ -187,10 +191,21 @@ function assumptions(accounts: DefaultedAccount[], instructions: DefaultedInstru
   for (const account of accounts) {
     if (account.evidence === "guessed") lines.push(`GUESSED \`[accounts.${account.name}]\` is ${account.kind}: ${account.basis}.`);
   }
+  const unlisted = accounts.filter((account) => pdas.has(account.name));
+  if (unlisted.length > 0) {
+    lines.push(
+      `The source seeds ${unlisted.map((account) => `\`${account.name}\``).join(", ")} as PDAs the IDL leaves out: setup must derive their addresses, as \`setup-gaps.json\` says for each.`
+    );
+  }
+  for (const account of unlisted) {
+    const same = pdas.get(account.name)!.sameAs.filter((other) => other > account.name || !accounts.some(({ name }) => name === other));
+    for (const other of same) lines.push(`\`${account.name}\` and \`${other}\` have the same seeds: setup must give both names one address.`);
+  }
   for (const instruction of instructions) {
     const guesses = instruction.accounts.filter((mapping) => mapping.evidence === "guessed" && mapping.how !== "account");
     const said = guesses.map((mapping) => `\`${mapping.slot}\` ${GUESS_WORDING[mapping.how]} (${mapping.basis})`);
     if (instruction.amount !== undefined) said.push(`\`${instruction.amount}\` is the amount a persona sizes (its name)`);
+    if (!instruction.sourceRead) said.push("only the IDL was read, and its handler may need a signer or an account the IDL does not declare");
     if (said.length > 0) lines.push(`GUESSED \`${instruction.name}\`: ${said.join("; ")}.`);
   }
   lines.push(
@@ -312,14 +327,33 @@ const NOT_AMOUNT_WORDS = new Set([
   "min", "max", "minimum", "maximum", "bps", "fee", "fees", "rate", "ratio", "id", "index", "epoch", "slot", "time", "price", "limit", "cap", "expected", "threshold", "multiplier", "factor"
 ]);
 
-/** The arg a persona's per-decision size goes into, or what init would have to invent to send the instruction. */
-function planArgs(instruction: IdlInstructionFacts, readsRemaining: boolean): { amount?: string } | { reason: string; next: string } {
-  const { args } = instruction;
-  const amounts = args.filter(isAmount);
-  if (readsRemaining) {
+/** What about the accounts of a resolved instruction still takes a look at its handler. */
+function undecidedAccounts(instruction: IdlInstructionFacts, mappings: SlotMapping[], evidence: AccountEvidence): { reason: string; check: string } | undefined {
+  if (evidence.readsRemaining(instruction)) {
     return {
       reason: "its accounts are all known, but its handler also reads `remaining_accounts`, which neither the IDL nor the accounts struct lists",
-      next: `check which ones it needs; if it can do without, add ${mappingLine(instruction, amounts)} to [instructions] with an action and a persona weight for it`
+      check: "check which ones it needs; if it can do without"
+    };
+  }
+  const optional = mappings.filter(
+    (mapping) => mapping.how === "left_out" && instruction.accounts.some((slot) => slot.name === mapping.slot && slot.writable)
+  );
+  if (optional.length === 0) return undefined;
+  const names = optional.map((mapping) => `\`${mapping.slot}\``).join(", ");
+  return { reason: `writes ${names}, which the IDL makes optional`, check: `check when its handler needs ${names}; if a call can leave it out` };
+}
+
+/** The arg a persona's per-decision size goes into, or what init would have to invent to send the instruction. */
+function planArgs(
+  instruction: IdlInstructionFacts,
+  undecided: { reason: string; check: string } | undefined
+): { amount?: string } | { reason: string; next: string } {
+  const { args } = instruction;
+  const amounts = args.filter(isAmount);
+  if (undecided) {
+    return {
+      reason: undecided.reason,
+      next: `${undecided.check}, add ${mappingLine(instruction, amounts)} to [instructions] with an action and a persona weight for it`
     };
   }
   if (args.length === 0) return {};

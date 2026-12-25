@@ -315,7 +315,9 @@ text output without it is a debugging aid for contributors.
   adapter and the scaffold warnings. An adapter's `mappings` says, per
   mapped instruction, what fills each account slot (`how`), the `amount`
   arg, and whether each is `proven` (the IDL or the program's source
-  declares it) or `guessed` (read into a name), with its `basis`. Its
+  declares it) or `guessed` (read into a name), with its `basis`. An
+  instruction whose source was not found has `source_read: false` and is
+  never `proven` as a whole. Its
   `unmapped_instructions` covers every other instruction: `reason`,
   `next`, and `accounts_resolved` when only its args or a decision are
   missing. Its `readiness` is the verdict `riptide readiness` gives that

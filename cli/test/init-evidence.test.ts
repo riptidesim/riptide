@@ -12,11 +12,16 @@ import TOML from "toml";
 
 import { runInit } from "../src/commands/init.js";
 import { buildHealthReport } from "../src/health/index.js";
+import { loadAdapter } from "../src/adapter/resolve.js";
+import { readAnchorProgramFacts } from "../src/sim/anchor-source.js";
+import { planGenesis } from "../src/sim/genesis.js";
+import { GenericIdlSchema } from "../src/sim/idl.js";
 
 interface Mapping {
   instruction: string;
   evidence: string;
   amount: string | null;
+  source_read: boolean;
   accounts: Array<{ slot: string; how: string; evidence: string; basis: string }>;
 }
 interface AdapterJson {
@@ -398,4 +403,159 @@ test("an instruction too large to explain in one lineage entry does not get the 
   assert.ok(toml.lineage.unsupported_fields.every((line) => Buffer.byteLength(line) <= 1024));
   // The whole reason stays in the JSON.
   assert.match(unmapped(json, "sweep").reason, /entry_59/);
+});
+
+test("holding a token account does not prove who may sign", async () => {
+  const { json } = await init(BANK_IDL, BANK_RS);
+  const user = slotOf(json, "deposit", "user")!;
+  assert.equal(user.evidence, "guessed");
+  assert.match(user.basis, /a check inside the handler would not show/);
+});
+
+const DELEGATE_IDL = {
+  instructions: [
+    {
+      name: "open_ledger",
+      discriminator: [1],
+      accounts: [{ name: "owner", signer: true }, { name: "ledger", writable: true, pda: { seeds: [seed("ledger"), key("owner")] } }],
+      args: []
+    },
+    {
+      name: "spend",
+      discriminator: [2],
+      accounts: [{ name: "authority", signer: true }, { name: "ledger", writable: true, pda: { seeds: [seed("ledger"), field("ledger.owner", "Ledger")] } }],
+      args: [u64("amount")]
+    },
+    {
+      name: "collect",
+      discriminator: [3],
+      accounts: [{ name: "caller", signer: true }, { name: "ledger", writable: true, pda: { seeds: [seed("ledger"), field("ledger.owner", "Ledger")] } }],
+      args: []
+    }
+  ],
+  accounts: [{ name: "Ledger", discriminator: DISCRIMINATOR }],
+  types: [{ name: "Ledger", type: { kind: "struct", fields: [{ name: "owner", type: "pubkey" }, u64("total")] } }]
+};
+const DELEGATE_RS = `
+#[program]
+pub mod bank {
+    pub fn open_ledger(ctx: Context<OpenLedger>) -> Result<()> { Ok(()) }
+    pub fn spend(ctx: Context<Spend>, amount: u64) -> Result<()> { Ok(()) }
+    pub fn collect(ctx: Context<Collect>) -> Result<()> { Ok(()) }
+}
+#[derive(Accounts)]
+pub struct OpenLedger<'info> {
+    pub owner: Signer<'info>,
+    #[account(init_if_needed, payer = owner, space = 48, seeds = [b"ledger", owner.key().as_ref()], bump)]
+    pub ledger: Account<'info, Ledger>,
+}
+#[derive(Accounts)]
+pub struct Spend<'info> {
+    /// The owner or a session key.
+    pub authority: Signer<'info>,
+    #[account(mut, seeds = [b"ledger", ledger.owner.as_ref()], bump)]
+    pub ledger: Account<'info, Ledger>,
+}
+#[derive(Accounts)]
+pub struct Collect<'info> {
+    pub caller: Signer<'info>,
+    #[account(mut, seeds = [b"ledger", ledger.owner.as_ref()], bump)]
+    pub ledger: Account<'info, Ledger>,
+}
+`;
+
+test("an `authority` is guessed to act on its own per-user account, and any other caller is not", async () => {
+  const { json, toml } = await init(DELEGATE_IDL, DELEGATE_RS);
+  assert.equal(toml.accounts.ledger?.kind, "agent");
+  const ledger = slotOf(json, "spend", "ledger")!;
+  assert.equal(ledger.evidence, "guessed");
+  assert.match(ledger.basis, /`authority` signs/);
+  assert.match(unmapped(json, "collect").reason, /`ledger` is a `Ledger` that stores its `owner`/);
+});
+
+test("nothing read from the IDL alone is called proven for the whole instruction", async () => {
+  const { json, toml } = await init({ ...DELEGATE_IDL, instructions: DELEGATE_IDL.instructions.slice(0, 1) });
+  const [opened] = json.mappings;
+  assert.equal(opened!.evidence, "guessed");
+  assert.equal(opened!.source_read, false);
+  assert.match(toml.lineage.inferred_assumptions.join("\n"), /GUESSED `open_ledger`: only the IDL was read/);
+  const withSource = await init(DELEGATE_IDL, DELEGATE_RS);
+  assert.equal(withSource.json.mappings[0]!.source_read, true);
+});
+
+test("a written account the IDL makes optional is the agent's call, not left out silently", async () => {
+  const payout = (name: string, writable: boolean) => ({
+    name,
+    discriminator: [name.length],
+    accounts: [{ name: "caller", signer: true }, { name: "tally", writable: true }, { name: "receipt", optional: true, ...(writable ? { writable } : {}) }],
+    args: []
+  });
+  const { json } = await init({
+    instructions: [payout("settle", true), payout("inspect", false)],
+    accounts: [{ name: "Tally", discriminator: DISCRIMINATOR }],
+    types: [{ name: "Tally", type: { kind: "struct", fields: [u64("count")] } }]
+  });
+  const settle = unmapped(json, "settle");
+  assert.equal(settle.accounts_resolved, true);
+  assert.match(settle.reason, /writes `receipt`, which the IDL makes optional/);
+  assert.match(settle.next, /settle = \{ action = "settle" \}/);
+  assert.deepEqual(json.mapped_instructions, ["inspect"]);
+});
+
+test("seeds the IDL leaves out are read from the source, and two names for one address are named", async () => {
+  const tokens = (name: string) => ({
+    name,
+    discriminator: [name.length],
+    accounts: [{ name: "user", signer: true }, { name: "vault", writable: true }, { name: name === "put" ? "vault_tokens" : "vault_ata", writable: true }],
+    args: [u64("amount")]
+  });
+  const struct = (name: string, account: string) => `
+#[derive(Accounts)]
+pub struct ${name}<'info> {
+    pub user: Signer<'info>,
+    #[account(mut, seeds = [b"vault", &vault.version], bump)]
+    pub vault: Account<'info, Vault>,
+    #[account(mut, seeds = [b"tokens", &vault.version],
+        bump, token::authority = vault)]
+    pub ${account}: Account<'info, TokenAccount>,
+}`;
+  const { cwd, adapterPath, json, toml } = await init(
+    {
+      instructions: [
+        { name: "found", discriminator: [9], accounts: [{ name: "founder", signer: true }, { name: "vault_tokens", writable: true }], args: [{ name: "version", type: "u8" }] },
+        tokens("put"),
+        tokens("take")
+      ],
+      accounts: [{ name: "Vault", discriminator: DISCRIMINATOR }],
+      types: [{ name: "Vault", type: { kind: "struct", fields: [{ name: "version", type: { array: ["u8", 1] } }, u64("total")] } }]
+    },
+    `
+#[program]
+pub mod bank {
+    pub fn found(ctx: Context<Found>, version: u8) -> Result<()> { Ok(()) }
+    pub fn put(ctx: Context<Put>, amount: u64) -> Result<()> { Ok(()) }
+    pub fn take(ctx: Context<Take>, amount: u64) -> Result<()> { Ok(()) }
+}
+#[derive(Accounts)]
+pub struct Found<'info> {
+    pub founder: Signer<'info>,
+    #[account(init, payer = founder, seeds = [b"tokens", &[version]], bump, token::authority = vault)]
+    pub vault_tokens: Account<'info, TokenAccount>,
+}
+${struct("Put", "vault_tokens")}
+${struct("Take", "vault_ata")}`
+  );
+  assert.match(slotOf(json, "put", "vault_tokens")!.basis, /a PDA of `b"tokens", &vault\.version`, which the IDL leaves out/);
+  assert.match(toml.lineage.inferred_assumptions.join("\n"), /`vault_ata` and `vault_tokens`.*one address/);
+
+  const idlPath = path.join(cwd, "target", "idl", "bank.json");
+  const idl = GenericIdlSchema.parse(JSON.parse(await readFile(idlPath, "utf8")));
+  const loaded = await loadAdapter(adapterPath);
+  assert.ok(loaded.ok);
+  const { gaps } = planGenesis(loaded.value.adapter, idl, await readAnchorProgramFacts(idlPath));
+  const gap = gaps.find((entry) => entry.account === "vault_ata")!.reason;
+  assert.match(gap, /PDA of `b"tokens", &vault\.version`/);
+  assert.match(gap, /same account as `vault_tokens`/);
+  assert.match(gap, /`found` creates it/);
+  assert.doesNotMatch(gap, /never creates it/);
 });

@@ -14,7 +14,7 @@ import {
   type IdlFacts,
   type IdlInstructionFacts
 } from "./idl-facts.js";
-import type { AnchorAccountField, AnchorProgramFacts, AnchorTie } from "../sim/anchor-source.js";
+import { unlistedPdas, type AnchorAccountField, type AnchorProgramFacts, type AnchorTie, type UnlistedPda } from "../sim/anchor-source.js";
 import { WELL_KNOWN_PUBKEYS, wellKnownPubkey } from "../sim/well-known.js";
 
 export type Evidence = "proven" | "guessed";
@@ -66,10 +66,16 @@ export class AccountEvidence {
   /** Per IDL type name, what every instruction's seeds and ties say about whose it is. */
   private readonly usage = new Map<string, { seeded: boolean; singleton: boolean; perUser: boolean; opaque: boolean; usedUntied: boolean }>();
 
+  /** PDAs the source seeds and the IDL leaves out, by slot name. */
+  readonly pdas: ReadonlyMap<string, UnlistedPda>;
+
   constructor(
     private readonly facts: IdlFacts,
     private readonly source: AnchorProgramFacts
   ) {
+    this.pdas = unlistedPdas(source, (instruction, account) =>
+      facts.instructions.some((entry) => sameName(entry.name, instruction) && entry.accounts.some((slot) => sameName(slot.name, account) && slot.seeds !== undefined))
+    );
     for (const account of facts.accounts) this.usage.set(account.name, this.typeUsage(account));
   }
 
@@ -87,14 +93,24 @@ export class AccountEvidence {
     for (const slot of instruction.accounts) {
       const found = this.slot(slot, instruction);
       if ("reason" in found) problems.push(found);
-      else mappings.push(found);
+      else mappings.push(this.withUnlistedSeeds(found));
     }
     return { mappings, problems, ...(withheld ? { withheld } : {}) };
+  }
+
+  private withUnlistedSeeds(mapping: SlotMapping): SlotMapping {
+    const pda = mapping.how === "account" ? this.pdas.get(mapping.slot) : undefined;
+    return pda ? { ...mapping, basis: `${mapping.basis}; at a PDA of \`${pda.seeds}\`, which the IDL leaves out` } : mapping;
   }
 
   /** Reads accounts the IDL does not list, so the mapped list may be short. */
   readsRemaining(instruction: IdlInstructionFacts): boolean {
     return [...this.source.readsRemaining].some((name) => sameName(name, instruction.name));
+  }
+
+  /** The program's source was found and its accounts struct for this instruction read. */
+  sourceRead(instruction: IdlInstructionFacts): boolean {
+    return this.fields(instruction) !== undefined;
   }
 
   // ---------- one slot ----------
@@ -142,7 +158,10 @@ export class AccountEvidence {
     if (slot.name !== actorSlot(instruction) && slot.relations.length > 0) {
       return { slot: slot.name, reason: `is a second signer that must be the key \`${slot.relations[0]}\` stores, which the generated sim does not sign for` };
     }
-    const own = this.tiesOf(instruction, slot.name).find(({ other }) => other.includes("."));
+    // Owning a token account is what anyone can do, so it shows no right to sign.
+    const own = this.tiesOf(instruction, slot.name).find(
+      ({ other }) => other.includes(".") && !this.field(instruction, base(other))?.token
+    );
     if (own) return { slot: slot.name, how: "actor", evidence: "proven", basis: `it must be \`${own.other}\`, the actor's own record` };
     if (instruction.accounts.some((other) => seedsNaming(other, slot.name))) {
       return { slot: slot.name, how: "actor", evidence: "proven", basis: "a PDA of this instruction is seeded by it" };
@@ -240,6 +259,10 @@ export class AccountEvidence {
       const readable = this.fields(instruction) !== undefined;
       if (!readable && signers.length === 1 && !SERVICE_NAME.test(actor!)) {
         return { kind: "agent", evidence: "guessed", basis: `it stores an \`${owner}\` and one account signs` };
+      }
+      // The usual name for a seat the owner or their session key fills.
+      if (actor === "authority" && usage.perUser) {
+        return { kind: "agent", evidence: "guessed", basis: `it stores an \`${owner}\`, and \`authority\` signs for one` };
       }
       return { reason: `is a \`${type.name}\` that stores its \`${owner}\`, and nothing ties it to a signer: whose is not declared` };
     }

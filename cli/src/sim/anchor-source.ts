@@ -28,6 +28,8 @@ export interface AnchorAccountField {
   /** `init`, which fails when the account exists. */
   createsOnce: boolean;
   token?: AnchorTokenFacts;
+  /** The expressions inside `seeds = [...]`, as written. */
+  seeds?: string;
   /** What the field's Rust type says the account is. */
   holds: AnchorHolds;
 }
@@ -330,12 +332,14 @@ function structField(item: string): StructField[] {
   const type = declaration[2]!;
   const createsOnce = constraints.includes("init");
   const token = tokenFacts(type, constraints);
+  const seeds = constraints.flatMap((constraint) => /^seeds\s*=\s*\[([\s\S]*)\]$/.exec(constraint)?.[1]?.trim() ?? [])[0];
   return [{
     name,
     field: {
       creates: createsOnce || constraints.includes("init_if_needed"),
       createsOnce,
       ...(token ? { token } : {}),
+      ...(seeds ? { seeds: seeds.replace(/\s+/g, " ").replace(/,$/, "").trim() } : {}),
       holds: holdsOf(type)
     },
     ...constraintTies(name, constraints, token),
@@ -405,6 +409,33 @@ function constraintTies(
     if (token.mint) tie(`${name}.mint`, token.mint);
   }
   return { ties, unread };
+}
+
+/** A PDA the source seeds and the IDL does not describe, since Anchor leaves out seeds it cannot express. */
+export interface UnlistedPda {
+  seeds: string;
+  /** Other slot names with the same seeds: for the same inputs, the same account. */
+  sameAs: string[];
+}
+
+/** By slot name. `listed` says whether the IDL gives the slot's address in that instruction. */
+export function unlistedPdas(
+  facts: AnchorProgramFacts,
+  listed: (instruction: string, account: string) => boolean
+): ReadonlyMap<string, UnlistedPda> {
+  // An instruction that creates the account may seed it from its args; one that
+  // uses it says the seeds in terms of accounts, so that form comes first.
+  const forms = new Map<string, string[]>();
+  const fields = [...facts.instructions].flatMap(([instruction, list]) => list.map((field) => ({ instruction, field })));
+  for (const { instruction, field } of [...fields.filter(({ field }) => !field.creates), ...fields.filter(({ field }) => field.creates)]) {
+    if (field.seeds !== undefined && !listed(instruction, field.name)) forms.set(field.name, [...(forms.get(field.name) ?? []), field.seeds]);
+  }
+  return new Map(
+    [...forms].map(([name, seeds]) => [
+      name,
+      { seeds: seeds[0]!, sameAs: [...forms].filter(([other, theirs]) => other !== name && theirs.some((form) => seeds.includes(form))).map(([other]) => other).sort() }
+    ])
+  );
 }
 
 /** `*vault.key().as_ref()` is `vault`; an expression that is no plain path is undefined. */

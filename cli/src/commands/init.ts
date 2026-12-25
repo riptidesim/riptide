@@ -182,6 +182,7 @@ export interface InitResultJson {
       instruction: string;
       evidence: string;
       amount: string | null;
+      source_read: boolean;
       accounts: { slot: string; how: string; evidence: string; basis: string }[];
     }[];
     unmapped_instructions: { instruction: string; accounts_resolved: boolean; reason: string; next: string }[];
@@ -205,6 +206,7 @@ function initResultJson(result: ScaffoldResult): InitResultJson {
         instruction: entry.name,
         evidence: entry.evidence,
         amount: entry.amount ?? null,
+        source_read: entry.sourceRead,
         accounts: entry.accounts.map(({ slot, how, evidence, basis }) => ({ slot, how, evidence, basis }))
       })),
       unmapped_instructions: adapter.unmapped.map((entry) => ({

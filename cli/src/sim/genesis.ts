@@ -15,7 +15,14 @@
 // program expects.
 
 import type { AccountDefinition, Adapter, PdaDefinition } from "../schemas/adapter.js";
-import { NO_ANCHOR_FACTS, accountsCreatedByInstruction, type AnchorProgramFacts, type AnchorTokenFacts } from "./anchor-source.js";
+import {
+  NO_ANCHOR_FACTS,
+  accountsCreatedByInstruction,
+  unlistedPdas,
+  type AnchorProgramFacts,
+  type AnchorTokenFacts,
+  type UnlistedPda
+} from "./anchor-source.js";
 import { actorFillsSignerSeat } from "./signer-seats.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount } from "./idl.js";
 import { pascalCase, snakeCase } from "./render-types.js";
@@ -132,10 +139,17 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
   for (const fields of anchor.instructions.values()) {
     for (const field of fields) if (field.token && !tokens.has(field.name)) tokens.set(field.name, field.token);
   }
+  const pdas = unlistedPdas(anchor, (instruction, account) =>
+    idl.instructions.some(
+      (entry) =>
+        normalizeName(entry.name) === normalizeName(instruction) &&
+        entry.accounts.some((slot) => normalizeName(slot.name) === normalizeName(account) && slot.pda !== undefined)
+    )
+  );
   const signers = new Set(mapped.flatMap((entry) => entry.idl.accounts.filter((account) => account.signer).map((account) => account.name)));
 
   const addGap = (raw: Omit<GenesisGap, "instructions">, instruction?: string): void => {
-    const gap = withSourceFacts(raw, { creators, createdByMapped, tokens, signers });
+    const gap = withSourceFacts(raw, { creators, createdByMapped, tokens, signers, pdas });
     const existing = gaps.get(gap.seam);
     if (!existing) {
       gaps.set(gap.seam, { ...gap, instructions: instruction ? [instruction] : [] });
@@ -235,10 +249,28 @@ function withSourceFacts(
     createdByMapped: ReadonlyMap<string, string[]>;
     tokens: ReadonlyMap<string, AnchorTokenFacts>;
     signers: ReadonlySet<string>;
+    pdas: ReadonlyMap<string, UnlistedPda>;
   }
 ): Omit<GenesisGap, "instructions"> {
   const account = gap.account;
   if (account === undefined || gap.kind === "additional_signer") return gap;
+  const pda = source.pdas.get(account);
+  if (pda) {
+    const { pdas, creators, ...rest } = source;
+    const by = creators.get(account) ?? pda.sameAs.flatMap((other) => creators.get(other) ?? []).slice(0, 1);
+    const inner = withSourceFacts(gap, {
+      ...rest,
+      pdas: new Map(),
+      // Its token facts would say to create it at a fresh address.
+      tokens: new Map(),
+      creators: by.length > 0 ? new Map([[account, by]]) : new Map()
+    });
+    const twins = pda.sameAs.length > 0 ? `, the same account as ${pda.sameAs.map((other) => `\`${other}\``).join(", ")}` : "";
+    return {
+      ...inner,
+      reason: `\`${account}\` is the PDA of \`${pda.seeds}\`${twins}. The IDL leaves its seeds out: derive the address in \`init\`, and insert it for \`${account}\`. ${inner.reason}`
+    };
+  }
   const by = source.creators.get(account);
   if (by) {
     const names = by.map((name) => `\`${name}\``).join(" or ");
