@@ -53,6 +53,7 @@ function deriveRepoRootFromAdapterPath(adapterPath: string): string | null {
   return null;
 }
 import type { Adapter, AdapterLineage, AccountOwner } from "../schemas/adapter.js";
+import { flattenIdlAccounts } from "../sim/instruction-accounts.js";
 import { accountCoveredWithoutBinding, derivedAccountsFromRawIdl } from "../sim/account-coverage.js";
 import { lintSemantics } from "./semantics.js";
 import { lintSemanticsBreadth } from "./semantics_breadth.js";
@@ -922,42 +923,16 @@ function parseIdlFields(fieldsRaw: unknown[]): IdlAccountField[] {
 }
 
 function parseIdlInstructionAccounts(accountsRaw: unknown[]): IdlAccountSlot[] {
-  const accounts: IdlAccountSlot[] = [];
-
-  const visit = (entries: unknown[]) => {
-    for (const entry of entries) {
-      if (!entry || typeof entry !== "object") continue;
-      const record = entry as {
-        name?: unknown;
-        accounts?: unknown;
-        signer?: unknown;
-        isSigner?: unknown;
-        writable?: unknown;
-        isMut?: unknown;
-        optional?: unknown;
-        address?: unknown;
-        relations?: unknown;
-      };
-      if (Array.isArray(record.accounts)) {
-        visit(record.accounts);
-        continue;
-      }
-      if (typeof record.name !== "string") continue;
-      accounts.push({
-        name: record.name,
-        signer: boolValue(record.signer) ?? boolValue(record.isSigner),
-        writable: boolValue(record.writable) ?? boolValue(record.isMut),
-        optional: boolValue(record.optional),
-        address: typeof record.address === "string" ? record.address : undefined,
-        relations: Array.isArray(record.relations)
-          ? record.relations.filter((value): value is string => typeof value === "string")
-          : undefined,
-      });
-    }
-  };
-
-  visit(accountsRaw);
-  return accounts;
+  return flattenIdlAccounts(accountsRaw).map((account) => ({
+    name: account.name,
+    signer: boolValue(account.signer) ?? boolValue(account.isSigner),
+    writable: boolValue(account.writable) ?? boolValue(account.isMut),
+    optional: boolValue(account.optional) ?? boolValue(account.isOptional),
+    address: typeof account.address === "string" ? account.address : undefined,
+    relations: Array.isArray(account.relations)
+      ? account.relations.filter((value): value is string => typeof value === "string")
+      : undefined,
+  }));
 }
 
 function boolValue(value: unknown): boolean | undefined {

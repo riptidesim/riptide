@@ -10,7 +10,8 @@
 //
 // Every derivation reproduces a declared fact exactly. A seed kind or field
 // layout this module cannot reproduce byte-for-byte makes that account free
-// instead of guessed; an instruction with a nested account group gets no plan.
+// instead of guessed, and so does an account seeded by an optional one, which
+// may be left out.
 
 import type {
   GenericArg,
@@ -36,7 +37,8 @@ export type ProgramPart =
 export type ResolveStep =
   | { account: string; how: "address"; address: string }
   | { account: string; how: "pda"; seeds: SeedPart[]; program: ProgramPart }
-  | { account: string; how: "relation"; from: string; offset: number };
+  | { account: string; how: "relation"; from: string; offset: number }
+  | { account: string; how: "self_program" };
 
 export interface ResolvePlan {
   /** Accounts the caller passes, in IDL order. */
@@ -45,14 +47,29 @@ export interface ResolvePlan {
   steps: ResolveStep[];
 }
 
+/** `#[event_cpi]` appends these two; the program checks their addresses and they hold no state. */
+const EVENT_AUTHORITY_SEED = "__event_authority";
 
-/** The resolution plan for one instruction, or `undefined` when it has a nested account group. */
+/** The accounts `#[event_cpi]` added to `instruction`: none, or its event authority and the program itself. */
+export function eventCpiAccounts(instruction: GenericInstruction): { authority: string; program: string } | undefined {
+  const index = instruction.accounts.findIndex((account) => {
+    const seeds = pdaSeeds(account);
+    const bytes = seeds?.length === 1 && seeds[0]!.kind === "const" ? byteArray(seeds[0]!.value) : undefined;
+    return bytes !== undefined && String.fromCharCode(...bytes) === EVENT_AUTHORITY_SEED;
+  });
+  const program = instruction.accounts[index + 1];
+  return index >= 0 && program?.name === "program"
+    ? { authority: instruction.accounts[index]!.name, program: program.name }
+    : undefined;
+}
+
+/** The resolution plan for one instruction, or `undefined` when it takes no accounts. */
 export function planInstructionResolution(
   instruction: GenericInstruction,
   idl: GenericIdl
 ): ResolvePlan | undefined {
   const accounts = instruction.accounts;
-  if (accounts.length === 0 || accounts.some((account) => account.composite)) return undefined;
+  if (accounts.length === 0) return undefined;
 
   const layouts = new Layouts(idl);
   const steps: ResolveStep[] = [];
@@ -65,15 +82,17 @@ export function planInstructionResolution(
       known.add(account.name);
     }
   }
+  const eventProgram = eventCpiAccounts(instruction)?.program;
+  const optional = new Set(accounts.filter((account) => account.optional).map((account) => account.name));
   for (const account of accounts) {
-    if (known.has(account.name)) continue;
-    if (account.signer || account.optional || !derivableInPrinciple(account)) {
+    if (known.has(account.name) || account.name === eventProgram) continue;
+    if (account.signer || account.optional || !derivableInPrinciple(account, optional)) {
       free.add(account.name);
       known.add(account.name);
     }
   }
 
-  let pending = accounts.filter((account) => !known.has(account.name));
+  let pending = accounts.filter((account) => !known.has(account.name) && account.name !== eventProgram);
   while (pending.length > 0) {
     let progressed = false;
     for (const account of pending) {
@@ -94,16 +113,21 @@ export function planInstructionResolution(
     }
   }
 
+  if (eventProgram !== undefined) steps.push({ account: eventProgram, how: "self_program" });
+
   return {
     free: accounts.filter((account) => free.has(account.name)).map((account) => account.name),
     steps
   };
 }
 
-function derivableInPrinciple(account: GenericInstructionAccount): boolean {
+function derivableInPrinciple(account: GenericInstructionAccount, optional: ReadonlySet<string>): boolean {
   const seeds = pdaSeeds(account);
-  const selfSeeded = seeds?.some((seed) => seedAccountName(seed) === account.name) ?? false;
-  return (seeds !== undefined && !selfSeeded) || account.relations.length > 0;
+  const unusable = seeds?.some((seed) => {
+    const name = seedAccountName(seed);
+    return name === account.name || (name !== undefined && optional.has(name));
+  });
+  return (seeds !== undefined && !unusable) || account.relations.some((name) => !optional.has(name));
 }
 
 function derive(

@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 
 import { z } from "zod";
 
+import { flattenIdlAccounts } from "./instruction-accounts.js";
+
 const DefinedRefSchema = z.union([
   z.string(),
   z.object({ name: z.string().min(1) }).passthrough()
@@ -46,8 +48,7 @@ export const GenericInstructionAccountSchema = z.object({
   // `relations: ["pool"]` declares this account equal to `pool.<name>`.
   relations: z.array(z.string()).optional(),
   optional: z.boolean().optional(),
-  // A nested account group (`{ name, accounts: [...] }`), not one account.
-  accounts: z.unknown().optional()
+  isOptional: z.boolean().optional()
 }).passthrough().transform((value) => ({
   name: value.name,
   signer: value.isSigner ?? value.signer,
@@ -56,15 +57,18 @@ export const GenericInstructionAccountSchema = z.object({
   programConstrainedAddress: value.pda !== undefined && value.pda !== null,
   pda: value.pda ?? undefined,
   relations: value.relations ?? [],
-  optional: value.optional ?? false,
-  composite: value.accounts !== undefined
+  optional: value.optional ?? value.isOptional ?? false
 }));
 export type GenericInstructionAccount = z.infer<typeof GenericInstructionAccountSchema>;
 
 export const GenericInstructionSchema = z.object({
   name: z.string().min(1),
   discriminator: z.array(z.number().int().min(0).max(255)).default([]),
-  accounts: z.array(GenericInstructionAccountSchema).default([]),
+  // One entry per account the transaction takes, nested groups flattened.
+  accounts: z.preprocess(
+    (raw) => (Array.isArray(raw) ? flattenIdlAccounts(raw) : raw),
+    z.array(GenericInstructionAccountSchema).default([])
+  ),
   args: z.array(GenericArgSchema).default([])
 }).passthrough();
 export type GenericInstruction = z.infer<typeof GenericInstructionSchema>;

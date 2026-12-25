@@ -566,7 +566,10 @@ function resolveOneAccount(
     };
   }
 
-  // (7) unresolved — emit a default with a TODO so the crate still compiles.
+  // (7) optional and undeclared -> left out, which Anchor spells as the program id.
+  if (account.optional) return { pubkey: "self.program_id", consumedSigner: false };
+
+  // (8) unresolved — emit a default with a TODO so the crate still compiles.
   return {
     pubkey: `Pubkey::default()`,
     consumedSigner: false,

@@ -19,7 +19,7 @@ import { NO_ANCHOR_FACTS, accountsCreatedByInstruction, type AnchorProgramFacts,
 import { actorFillsSignerSeat } from "./signer-seats.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount } from "./idl.js";
 import { pascalCase, snakeCase } from "./render-types.js";
-import { planInstructionResolution } from "./resolve-plan.js";
+import { eventCpiAccounts, planInstructionResolution } from "./resolve-plan.js";
 import { isWellKnownAddress, wellKnownPubkey } from "./well-known.js";
 
 /** Stable seam identifiers consumed by the agent tier; do not rename in place. */
@@ -159,7 +159,9 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
     const derived = new Set(
       plan ? entry.idl.accounts.map((account) => account.name).filter((name) => !plan.free.includes(name)) : []
     );
+    const event = eventCpiAccounts(entry.idl);
     for (const account of entry.idl.accounts) {
+      if (account.name === event?.authority || account.name === event?.program) continue;
       if (account.signer !== true && createdByMapped.has(account.name) && !tokens.has(account.name)) continue;
       const classification = classifyInstructionAccount(account, adapter, signerSeen, derived.has(account.name));
       if (classification.consumedSigner) signerSeen = true;
@@ -325,6 +327,7 @@ function classifyInstructionAccount(
     if (actorFillsSignerSeat(account, { firstSignerSeen: signerSeen, declaredByAdapter: account.name in adapter.accounts })) {
       return { consumedSigner: true };
     }
+    if (account.optional && !(account.name in adapter.accounts)) return { consumedSigner: false };
     const why = (account.relations ?? []).length > 0
       ? `the IDL ties it to stored state (\`has_one\` relation to ${account.relations!.map((name) => `\`${name}\``).join(", ")}), so it must be the key the program stored`
       : "the adapter declares it as an account, which has no keypair to sign with";
@@ -372,6 +375,9 @@ function classifyInstructionAccount(
   }
 
   if (wellKnownPubkey(account.name) !== undefined) return { consumedSigner: false };
+
+  // Undeclared and optional: the executor leaves it out.
+  if (account.optional) return { consumedSigner: false };
 
   if (derivedByResolve) {
     return {

@@ -11,6 +11,7 @@
 
 import { readFileSync } from "node:fs";
 
+import { flattenIdlAccounts } from "../sim/instruction-accounts.js";
 import { derivedAccountsFromRawIdl, type DerivedAccounts } from "../sim/account-coverage.js";
 
 export interface IdlAccountSlot {
@@ -124,32 +125,14 @@ export function collectIdlFacts(parsed: unknown): IdlFacts | undefined {
     : undefined;
 }
 
-// Nested account groups (`{ name, accounts: [...] }`) are flattened the
-// same way the linter flattens them, so a grouped slot still counts as a
-// slot the adapter has to satisfy.
 function accountSlots(entries: unknown[]): IdlAccountSlot[] {
-  const slots: IdlAccountSlot[] = [];
-  const visit = (values: unknown[]): void => {
-    for (const value of values) {
-      const entry = record(value);
-      if (!entry) continue;
-      if (Array.isArray(entry.accounts)) {
-        visit(entry.accounts);
-        continue;
-      }
-      const name = nonEmptyString(entry.name);
-      if (!name) continue;
-      slots.push({
-        name,
-        signer: entry.signer === true || entry.isSigner === true,
-        writable: entry.writable === true || entry.isMut === true,
-        optional: entry.optional === true,
-        address: nonEmptyString(entry.address) ?? undefined
-      });
-    }
-  };
-  visit(entries);
-  return slots;
+  return flattenIdlAccounts(entries).map((entry) => ({
+    name: entry.name,
+    signer: entry.signer === true || entry.isSigner === true,
+    writable: entry.writable === true || entry.isMut === true,
+    optional: entry.optional === true || entry.isOptional === true,
+    address: nonEmptyString(entry.address) ?? undefined
+  }));
 }
 
 /**
