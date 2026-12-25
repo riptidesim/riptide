@@ -56,7 +56,7 @@ export type AnchorTie = readonly [string, string];
 /** A constraint this reader could not turn into a tie. */
 export interface UnreadConstraint {
   text: string;
-  /** The names in it, to see which accounts it restricts. */
+  /** The account it is on and the names in it, to see which accounts it restricts. */
   names: ReadonlySet<string>;
 }
 
@@ -402,7 +402,7 @@ function constraintTies(
               .map((part) => part.split("=="))
               .map((sides) => sides.length === 2 && tie(sides[0]!, sides[1]!))
               .every(Boolean);
-    if (!read) unread.push({ text: value.replace(/\s+/g, " "), names: new Set(value.match(/\b[a-z_]\w*/g) ?? []) });
+    if (!read) unread.push({ text: value.replace(/\s+/g, " "), names: new Set([name, ...(value.match(/\b[a-z_]\w*/g) ?? [])]) });
   }
   if (token?.kind === "token_account") {
     if (token.authority) tie(`${name}.owner`, token.authority);

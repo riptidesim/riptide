@@ -600,3 +600,24 @@ pub struct Halt<'info> {
   );
   assert.match(unmapped(json, "halt").reason, /signer `config_authority` must be the key `config\.authority` stores in `set_rate`/);
 });
+
+test("a signer whose address the source fixes to a constant is not any actor", async () => {
+  const { json } = await init(
+    {
+      instructions: [{ name: "tune", discriminator: [1], accounts: [{ name: "owner", signer: true }, { name: "config", writable: true }], args: [] }],
+      accounts: [{ name: "Config", discriminator: DISCRIMINATOR }],
+      types: [{ name: "Config", type: { kind: "struct", fields: [u64("rate")] } }]
+    },
+    `
+#[program]
+pub mod bank { pub fn tune(ctx: Context<Tune>) -> Result<()> { Ok(()) } }
+#[derive(Accounts)]
+pub struct Tune<'info> {
+    #[account(mut, address = crate::admin::ID @ BankError::NotAdmin)]
+    pub owner: Signer<'info>,
+    #[account(mut)]
+    pub config: Account<'info, Config>,
+}`
+  );
+  assert.match(unmapped(json, "tune").reason, /signer `owner` is limited by a constraint init cannot follow \(`crate::admin::ID`\)/);
+});
