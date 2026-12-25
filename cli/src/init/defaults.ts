@@ -1,4 +1,4 @@
-// Build a runnable-by-default adapter from IDL-declared facts.
+// Build the adapter init can write from IDL-declared facts.
 //
 // The rule this module enforces: write down only what the IDL declares,
 // and record everything else as a residual under `[lineage]` so the gap
@@ -50,9 +50,18 @@ export interface DefaultedPersona {
   actionWeights: Record<string, number>;
 }
 
+/** An IDL instruction init did not map. */
+export interface UnmappedInstruction {
+  instruction: string;
+  reason: string;
+  /** What would map it, or what to call it as instead. */
+  next: string;
+}
+
 export interface DefaultAdapterPlan {
   accounts: DefaultedAccount[];
   instructions: DefaultedInstruction[];
+  unmapped: UnmappedInstruction[];
   personas: DefaultedPersona[];
   inferredAssumptions: string[];
   unsupportedFields: string[];
@@ -72,22 +81,17 @@ const AGENT_OWNER_FIELDS = new Set([
 ]);
 
 /**
- * Plan a defaulted adapter. Returns `undefined` when the IDL declares
- * nothing init can act on — the caller then keeps the thin scaffold.
+ * The adapter init can write from the IDL alone, and why it left out what it
+ * did. With no account and no instruction the caller keeps the thin scaffold.
  */
-/**
- * The adapter init can write from the IDL alone, or, when it can map
- * nothing, why (`unmapped`), so the warning can say so.
- */
-export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | { unmapped: string[] } {
+export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan {
   const inferredAssumptions: string[] = [];
   const unsupportedFields: string[] = [];
 
   const accounts = planAccounts(facts, unsupportedFields);
   const declared = new Map(accounts.map((account) => [account.name, account]));
-  const instructions = planInstructions(facts, declared, unsupportedFields);
-
-  if (accounts.length === 0 && instructions.length === 0) return { unmapped: unsupportedFields };
+  const { mapped: instructions, unmapped } = planInstructions(facts, declared);
+  unsupportedFields.push(...unmapped.map(unmappedLine));
 
   // Only accounts an instruction actually touches stay in the adapter;
   // an unreferenced account would widen the observed surface without
@@ -138,10 +142,15 @@ export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan | { unma
   return {
     accounts: liveAccounts,
     instructions,
+    unmapped,
     personas,
     inferredAssumptions,
     unsupportedFields
   };
+}
+
+function unmappedLine(entry: UnmappedInstruction): string {
+  return `instruction \`${entry.instruction}\` — ${entry.reason}: ${entry.next}`;
 }
 
 function planAccounts(facts: IdlFacts, unsupported: string[]): DefaultedAccount[] {
@@ -222,19 +231,19 @@ function accountKind(account: IdlAccountFacts): "agent" | "shared" {
 
 function planInstructions(
   facts: IdlFacts,
-  declared: Map<string, DefaultedAccount>,
-  unsupported: string[]
-): DefaultedInstruction[] {
+  declared: Map<string, DefaultedAccount>
+): { mapped: DefaultedInstruction[]; unmapped: UnmappedInstruction[] } {
   const mapped: DefaultedInstruction[] = [];
+  const unmapped: UnmappedInstruction[] = [];
 
   for (const instruction of facts.instructions) {
     const created = instruction.accounts.filter((slot) => slot.signer && declared.has(slot.name));
     if (created.length > 0) {
-      unsupported.push(
-        `instruction \`${instruction.name}\` — creates ${created
-          .map((slot) => `\`${slot.name}\``)
-          .join(", ")}, which signs with its own new key: call it in tick-0 setup, signed by that keypair, not as a persona action`
-      );
+      unmapped.push({
+        instruction: instruction.name,
+        reason: `creates ${created.map((slot) => `\`${slot.name}\``).join(", ")}, which signs with its own new key`,
+        next: "call it in tick-0 setup, signed by that keypair, not as a persona action"
+      });
       continue;
     }
 
@@ -244,25 +253,25 @@ function planInstructions(
       .map((slot) => slot.name);
     if (unresolved.length > 0) {
       const types = facts.accounts.map((account) => `\`${account.name}\``);
-      unsupported.push(
-        `instruction \`${instruction.name}\` — account slot(s) ${unresolved
-          .map((name) => `\`${name}\``)
-          .join(", ")} could not be resolved from the IDL` +
+      unmapped.push({
+        instruction: instruction.name,
+        reason:
+          `account slot(s) ${unresolved.map((name) => `\`${name}\``).join(", ")} could not be resolved from the IDL` +
           (types.length > 0
-            ? ` (a slot is matched to the IDL account type of the same name; this IDL's types are ${types.join(", ")}): ` +
-              "declare each under `[accounts]` with its `space`"
-            : "")
-      );
+            ? ` (a slot is matched to the IDL account type of the same name; this IDL's types are ${types.join(", ")})`
+            : ""),
+        next: "declare each under `[accounts]` with its `space`"
+      });
       continue;
     }
 
     const binding = amountBinding(instruction);
     if (binding === "unsupported") {
-      unsupported.push(
-        `instruction \`${instruction.name}\` — takes ${instruction.args.length} args (${instruction.args
-          .map((arg) => `\`${arg.name}\``)
-          .join(", ")}); map it with \`amount = "<arg>"\` and the other args under \`args\`, as literals or \`"@persona.<name>"\` values`
-      );
+      unmapped.push({
+        instruction: instruction.name,
+        reason: `takes ${instruction.args.length} args (${instruction.args.map((arg) => `\`${arg.name}\``).join(", ")})`,
+        next: 'map it with `amount = "<arg>"` and the other args under `args`, as literals or `"@persona.<name>"` values'
+      });
       continue;
     }
 
@@ -275,7 +284,7 @@ function planInstructions(
     });
   }
 
-  return mapped;
+  return { mapped, unmapped };
 }
 
 /**
@@ -302,6 +311,8 @@ export interface RenderDefaultAdapterInput {
   soName: string;
   idlRelPath: string;
   plan: DefaultAdapterPlan;
+  /** What the file is good for now, one comment line each. */
+  status: string[];
 }
 
 export function renderDefaultAdapter(input: RenderDefaultAdapterInput): string {
@@ -362,8 +373,10 @@ triggers = []`
 # What a run over this adapter produces is simulation evidence over the
 # inputs declared here — a bounded result, not a safety conclusion.
 #
-# It is runnable as generated. To sharpen it (personas, invariants,
-# protocol semantics), the \`/riptide-assess\` Skill authors them.
+${input.status.map((line) => `# ${line}`).join("\n")}
+#
+# The \`/riptide-assess\` Skill authors what init leaves out: setup, personas,
+# invariants, protocol semantics.
 
 protocol = "generic"
 program_so = "target/deploy/${soName}.so"

@@ -9,8 +9,9 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { Protocol } from "./personas-catalog.js";
-import { planDefaultAdapter, renderDefaultAdapter } from "./defaults.js";
+import { planDefaultAdapter, renderDefaultAdapter, type UnmappedInstruction } from "./defaults.js";
 import { readIdlFacts } from "./idl-facts.js";
+import { adapterReadiness, readinessComment, type AdapterReadiness } from "./readiness.js";
 import { compareCodePoints } from "../compare.js";
 
 export interface ScaffoldOptions {
@@ -38,6 +39,10 @@ export interface ScaffoldedAdapter {
   declaredAccounts: string[];
   /** Residual gaps recorded under `[lineage].unsupported_fields`. */
   gaps: number;
+  /** Every IDL instruction left out, with why and what to do. */
+  unmapped: UnmappedInstruction[];
+  /** What `riptide readiness` says about the adapter as written. */
+  readiness: AdapterReadiness;
 }
 
 export interface ScaffoldResult {
@@ -407,8 +412,13 @@ export async function scaffold(options: ScaffoldOptions): Promise<ScaffoldResult
       blank: Boolean(options.blank),
       warnings
     });
-    await writeFile(path.join(adaptersDir, `${name}.toml`), rendered.body, "utf8");
-    adapters.push({ programName: name, path: adapterRel, ...rendered.summary });
+    const file = path.join(adaptersDir, `${name}.toml`);
+    // The header states readiness's verdict on the file, so it is judged first;
+    // only comments change between the two writes.
+    await writeFile(file, rendered.body([]), "utf8");
+    const readiness = await adapterReadiness(name, file);
+    await writeFile(file, rendered.body(readinessComment(readiness)), "utf8");
+    adapters.push({ programName: name, path: adapterRel, ...rendered.summary, readiness });
     created.push(adapterRel);
   }
 
@@ -431,31 +441,34 @@ interface ScaffoldAdapterInput {
   warnings: string[];
 }
 
-type AdapterSummary = Omit<ScaffoldedAdapter, "programName" | "path">;
+type AdapterSummary = Omit<ScaffoldedAdapter, "programName" | "path" | "readiness">;
+
+interface RenderedAdapter {
+  body: (status: string[]) => string;
+  summary: AdapterSummary;
+}
 
 /**
  * The default path writes a defaulted adapter whenever the program's IDL
  * is readable and declares something to act on. Everything else gets the
  * thin bootstrap, and a warning states which artifact is missing.
  */
-function renderScaffoldAdapter(
-  input: ScaffoldAdapterInput
-): { body: string; summary: AdapterSummary } {
-  if (!input.blank) {
-    const defaulted = renderDefaultedAdapterFor(input.cwd, input.programName, input.warnings);
-    if (defaulted !== undefined) return defaulted;
-  }
-  return {
-    body: renderAdapterStub(input.programName, input.protocol),
-    summary: { kind: "thin", mappedInstructions: [], declaredAccounts: [], gaps: 0 }
-  };
+function renderScaffoldAdapter(input: ScaffoldAdapterInput): RenderedAdapter {
+  const thin = (unmapped: UnmappedInstruction[] = []): RenderedAdapter => ({
+    body: () => renderAdapterStub(input.programName, input.protocol),
+    summary: { kind: "thin", mappedInstructions: [], declaredAccounts: [], gaps: unmapped.length, unmapped }
+  });
+  if (input.blank) return thin();
+  const defaulted = renderDefaultedAdapterFor(input.cwd, input.programName, input.warnings);
+  if (defaulted === undefined) return thin();
+  return "unmapped" in defaulted ? thin(defaulted.unmapped) : defaulted;
 }
 
 function renderDefaultedAdapterFor(
   cwd: string,
   programName: string,
   warnings: string[]
-): { body: string; summary: AdapterSummary } | undefined {
+): RenderedAdapter | { unmapped: UnmappedInstruction[] } | undefined {
   const soName = programName.replace(/-/g, "_");
   const idlRelPath = `target/idl/${soName}.json`;
   const idlPath = path.join(cwd, "target", "idl", `${soName}.json`);
@@ -470,12 +483,12 @@ function renderDefaultedAdapterFor(
   }
 
   const plan = planDefaultAdapter(facts);
-  if ("unmapped" in plan) {
+  if (plan.accounts.length === 0 && plan.instructions.length === 0) {
     warnings.push(
       `${idlRelPath} declares no instructions Riptide can map by itself; wrote the thin bootstrap adapter for ${programName} instead.` +
-        plan.unmapped.map((reason) => `\n    - ${reason}`).join("")
+        plan.unsupportedFields.map((reason) => `\n    - ${reason}`).join("")
     );
-    return undefined;
+    return { unmapped: plan.unmapped };
   }
   if (plan.instructions.length === 0) {
     warnings.push(
@@ -484,12 +497,13 @@ function renderDefaultedAdapterFor(
   }
 
   return {
-    body: renderDefaultAdapter({ programName, soName, idlRelPath, plan }),
+    body: (status) => renderDefaultAdapter({ programName, soName, idlRelPath, plan, status }),
     summary: {
       kind: "defaults",
       mappedInstructions: plan.instructions.map((instruction) => instruction.name),
       declaredAccounts: plan.accounts.map((account) => account.name),
-      gaps: plan.unsupportedFields.length
+      gaps: plan.unsupportedFields.length,
+      unmapped: plan.unmapped
     }
   };
 }
