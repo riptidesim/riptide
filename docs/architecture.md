@@ -312,7 +312,16 @@ These commands are on the envelope. The Skill always passes `--json`; the
 text output without it is a debugging aid for contributors.
 
 - **`init`**: `data` lists the programs, the files created, each
-  adapter and the scaffold warnings. Failures: `init_workspace_exists`,
+  adapter and the scaffold warnings. An adapter's `mappings` says, per
+  mapped instruction, what fills each account slot (`how`), the `amount`
+  arg, and whether each is `proven` (the IDL or the program's source
+  declares it) or `guessed` (read into a name), with its `basis`. Its
+  `unmapped_instructions` covers every other instruction: `reason`,
+  `next`, and `accounts_resolved` when only its args or a decision are
+  missing. Its `readiness` is the verdict `riptide readiness` gives that
+  adapter: `rejected`, `needs_setup` (accepted, with `setup_gaps`
+  accounts to create at tick 0) or `ready`; init claims nothing beyond
+  it. Failures: `init_workspace_exists`,
   `init_no_program_detected`, `init_anchor_toml_unreadable`,
   `init_artifacts_unpaired`, `init_program_not_found`,
   `init_invalid_program_name`, `init_invalid_option`,

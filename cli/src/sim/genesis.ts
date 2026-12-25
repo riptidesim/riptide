@@ -19,6 +19,7 @@ import { NO_ANCHOR_FACTS, accountsCreatedByInstruction, type AnchorProgramFacts,
 import { actorFillsSignerSeat } from "./signer-seats.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount } from "./idl.js";
 import { pascalCase, snakeCase } from "./render-types.js";
+import { normalizeName } from "./account-layout.js";
 import { eventCpiAccounts, planInstructionResolution } from "./resolve-plan.js";
 import { isWellKnownAddress, wellKnownPubkey } from "./well-known.js";
 
@@ -118,11 +119,11 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
   // calling it. A token account is the exception: the program creates it
   // empty, an existing one passes `init_if_needed`, and a persona that spends
   // from it needs a funded one, so it stays a gap.
-  const mappedNames = new Set(mapped.map((entry) => normalizeIdlName(entry.idl.name)));
+  const mappedNames = new Set(mapped.map((entry) => normalizeName(entry.idl.name)));
   const createdByMapped = new Map<string, string[]>();
   const creators = new Map<string, string[]>();
   for (const [instruction, accounts] of accountsCreatedByInstruction(anchor)) {
-    const into = mappedNames.has(normalizeIdlName(instruction)) ? createdByMapped : creators;
+    const into = mappedNames.has(normalizeName(instruction)) ? createdByMapped : creators;
     for (const account of accounts) into.set(account, [...(into.get(account) ?? []), instruction].sort());
   }
 
@@ -296,7 +297,7 @@ function mappedInstructions(adapter: Adapter, idl: GenericIdl): MappedInstructio
   const mapped: MappedInstruction[] = [];
   for (const ixName of Object.keys(adapter.instructions).sort()) {
     const idlInstruction = idl.instructions.find(
-      (ix) => normalizeIdlName(ix.name) === normalizeIdlName(ixName)
+      (ix) => normalizeName(ix.name) === normalizeName(ixName)
     );
     if (idlInstruction) mapped.push({ ixName, idl: idlInstruction });
   }
@@ -475,7 +476,7 @@ function classifyAdapterAccount(
       };
     }
   }
-  if (hasAccountDiscriminator(idl, name)) {
+  if (hasAccountDiscriminator(idl, definition.idl_type ?? name)) {
     return {
       seam: `accounts.${name}`,
       kind: "self_initializing_account",
@@ -489,8 +490,8 @@ function classifyAdapterAccount(
 }
 
 function hasAccountDiscriminator(idl: GenericIdl, name: string): boolean {
-  const target = normalizeIdlName(name);
-  const account = idl.accounts.find((entry) => normalizeIdlName(entry.name) === target);
+  const target = normalizeName(name);
+  const account = idl.accounts.find((entry) => normalizeName(entry.name) === target);
   return account?.discriminator !== undefined && account.discriminator.length > 0;
 }
 
@@ -674,11 +675,6 @@ export function normalizeGap(gap: GenesisGap): GenesisGap {
 function byKey(a: [string, unknown], b: [string, unknown]): number {
   return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
 }
-
-function normalizeIdlName(value: string): string {
-  return value.replace(/-/g, "_").toLowerCase();
-}
-
 
 
 function rustIdent(value: string): string {

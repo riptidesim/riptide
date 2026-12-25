@@ -178,7 +178,13 @@ export interface InitResultJson {
     mapped_instructions: string[];
     declared_accounts: string[];
     gaps: number;
-    unmapped_instructions: { instruction: string; reason: string; next: string }[];
+    mappings: {
+      instruction: string;
+      evidence: string;
+      amount: string | null;
+      accounts: { slot: string; how: string; evidence: string; basis: string }[];
+    }[];
+    unmapped_instructions: { instruction: string; accounts_resolved: boolean; reason: string; next: string }[];
     readiness: { status: string; findings: string[]; setup_gaps: number; next: string };
   }[];
   warnings: string[];
@@ -195,7 +201,18 @@ function initResultJson(result: ScaffoldResult): InitResultJson {
       mapped_instructions: adapter.mappedInstructions,
       declared_accounts: adapter.declaredAccounts,
       gaps: adapter.gaps,
-      unmapped_instructions: adapter.unmapped,
+      mappings: adapter.mapped.map((entry) => ({
+        instruction: entry.name,
+        evidence: entry.evidence,
+        amount: entry.amount ?? null,
+        accounts: entry.accounts.map(({ slot, how, evidence, basis }) => ({ slot, how, evidence, basis }))
+      })),
+      unmapped_instructions: adapter.unmapped.map((entry) => ({
+        instruction: entry.instruction,
+        accounts_resolved: entry.accountsResolved,
+        reason: entry.reason,
+        next: entry.next
+      })),
       readiness: {
         status: adapter.readiness.status,
         findings: adapter.readiness.findings,

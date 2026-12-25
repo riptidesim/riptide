@@ -9,9 +9,10 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { Protocol } from "./personas-catalog.js";
-import { planDefaultAdapter, renderDefaultAdapter, type UnmappedInstruction } from "./defaults.js";
+import { planDefaultAdapter, renderDefaultAdapter, type DefaultedInstruction, type UnmappedInstruction } from "./defaults.js";
 import { readIdlFacts } from "./idl-facts.js";
 import { adapterReadiness, readinessComment, type AdapterReadiness } from "./readiness.js";
+import { readAnchorProgramFacts } from "../sim/anchor-source.js";
 import { compareCodePoints } from "../compare.js";
 
 export interface ScaffoldOptions {
@@ -35,6 +36,8 @@ export interface ScaffoldedAdapter {
   kind: "defaults" | "thin";
   /** Instructions the adapter mapped; empty for thin scaffolds. */
   mappedInstructions: string[];
+  /** The same instructions with what fills each account slot, and how init knows. */
+  mapped: DefaultedInstruction[];
   /** Accounts the adapter declared; empty for thin scaffolds. */
   declaredAccounts: string[];
   /** Residual gaps recorded under `[lineage].unsupported_fields`. */
@@ -405,7 +408,7 @@ export async function scaffold(options: ScaffoldOptions): Promise<ScaffoldResult
   const adapters: ScaffoldedAdapter[] = [];
   for (const name of programNames) {
     const adapterRel = path.join(".riptide", "adapters", `${name}.toml`);
-    const rendered = renderScaffoldAdapter({
+    const rendered = await renderScaffoldAdapter({
       cwd,
       programName: name,
       protocol,
@@ -453,22 +456,22 @@ interface RenderedAdapter {
  * is readable and declares something to act on. Everything else gets the
  * thin bootstrap, and a warning states which artifact is missing.
  */
-function renderScaffoldAdapter(input: ScaffoldAdapterInput): RenderedAdapter {
+async function renderScaffoldAdapter(input: ScaffoldAdapterInput): Promise<RenderedAdapter> {
   const thin = (unmapped: UnmappedInstruction[] = []): RenderedAdapter => ({
     body: () => renderAdapterStub(input.programName, input.protocol),
-    summary: { kind: "thin", mappedInstructions: [], declaredAccounts: [], gaps: unmapped.length, unmapped }
+    summary: { kind: "thin", mappedInstructions: [], mapped: [], declaredAccounts: [], gaps: unmapped.length, unmapped }
   });
   if (input.blank) return thin();
-  const defaulted = renderDefaultedAdapterFor(input.cwd, input.programName, input.warnings);
+  const defaulted = await renderDefaultedAdapterFor(input.cwd, input.programName, input.warnings);
   if (defaulted === undefined) return thin();
   return "unmapped" in defaulted ? thin(defaulted.unmapped) : defaulted;
 }
 
-function renderDefaultedAdapterFor(
+async function renderDefaultedAdapterFor(
   cwd: string,
   programName: string,
   warnings: string[]
-): RenderedAdapter | { unmapped: UnmappedInstruction[] } | undefined {
+): Promise<RenderedAdapter | { unmapped: UnmappedInstruction[] } | undefined> {
   const soName = programName.replace(/-/g, "_");
   const idlRelPath = `target/idl/${soName}.json`;
   const idlPath = path.join(cwd, "target", "idl", `${soName}.json`);
@@ -482,7 +485,7 @@ function renderDefaultedAdapterFor(
     return undefined;
   }
 
-  const plan = planDefaultAdapter(facts);
+  const plan = planDefaultAdapter(facts, await readAnchorProgramFacts(idlPath));
   if (plan.accounts.length === 0 && plan.instructions.length === 0) {
     warnings.push(
       `${idlRelPath} declares no instructions Riptide can map by itself; wrote the thin bootstrap adapter for ${programName} instead.` +
@@ -501,6 +504,7 @@ function renderDefaultedAdapterFor(
     summary: {
       kind: "defaults",
       mappedInstructions: plan.instructions.map((instruction) => instruction.name),
+      mapped: plan.instructions,
       declaredAccounts: plan.accounts.map((account) => account.name),
       gaps: plan.unsupportedFields.length,
       unmapped: plan.unmapped

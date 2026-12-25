@@ -290,6 +290,9 @@ export const AccountDefinitionSchema = z.object({
   pda: PdaDefinitionSchema.optional(),
   owner: AccountOwnerSchema.optional(),
   decoder: AccountDecoderSchema.optional(),
+  // The IDL account type this account holds, when its name does not say:
+  // `[accounts.vault]` with `idl_type = "VaultState"`.
+  idl_type: z.string().min(1).optional(),
 }).strict();
 
 export const ActionDefinitionSchema = z.object({
@@ -532,7 +535,7 @@ const ADAPTER_LABEL_MAX_LEN = 256;
 // engine reject/accept the same strings. 1024 bytes lets an author
 // name a concrete IDL field AND explain why it is unsupported in one
 // entry.
-const ADAPTER_LINEAGE_TEXT_MAX_LEN = 1024;
+export const ADAPTER_LINEAGE_TEXT_MAX_LEN = 1024;
 
 function isSafeAdapterIdentifier(value: string): boolean {
   return (
@@ -1029,7 +1032,7 @@ function collectIdlFacts(idl: unknown): IdlFacts {
 function normalizeAccountSpaces(adapter: RawAdapter, adapterPath: string, idlFacts: IdlFacts): void {
   for (const [name, account] of Object.entries(adapter.accounts)) {
     if (account.space !== undefined && account.space !== "auto") continue;
-    const fact = idlFacts.accounts.get(normalizeIdlName(name));
+    const fact = idlFacts.accounts.get(normalizeIdlName(account.idl_type ?? name));
     if (fact?.size === undefined) {
       throw new Error(
         `${adapterPath}: \`[accounts].${name}.space\`: could not infer account space from \`idl_path\`; set \`space = <bytes>\` explicitly for dynamic or non-Anchor accounts`
@@ -1146,7 +1149,7 @@ function normalizeAutoObservations(adapter: RawAdapter, adapterPath: string, idl
   if (!isAutoObservationDefinition(auto)) return;
   delete adapter.observations.auto;
   for (const accountName of auto.accounts) {
-    const fact = idlFacts.accounts.get(normalizeIdlName(accountName));
+    const fact = idlFacts.accounts.get(normalizeIdlName(adapter.accounts[accountName]?.idl_type ?? accountName));
     if (!fact) {
       throw new Error(
         `${adapterPath}: \`[observations.auto].accounts\`: unknown IDL account \`${accountName}\``
@@ -1161,8 +1164,9 @@ function normalizeAutoObservations(adapter: RawAdapter, adapterPath: string, idl
   }
 }
 
+/** `vault_state`, `vault-state` and `VaultState` name the same IDL item. */
 function normalizeIdlName(value: string): string {
-  return value.replace(/-/g, "_").toLowerCase();
+  return value.replace(/[_-]/g, "").toLowerCase();
 }
 
 function idlFieldFacts(owner: Record<string, unknown>): IdlFieldFact[] {

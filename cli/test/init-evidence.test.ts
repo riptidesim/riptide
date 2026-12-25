@@ -1,0 +1,401 @@
+// How `riptide init` decides what each account of an instruction is: from the
+// IDL and the program's source, marked proven or guessed, and left out rather
+// than mapped wrong.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import TOML from "toml";
+
+import { runInit } from "../src/commands/init.js";
+import { buildHealthReport } from "../src/health/index.js";
+
+interface Mapping {
+  instruction: string;
+  evidence: string;
+  amount: string | null;
+  accounts: Array<{ slot: string; how: string; evidence: string; basis: string }>;
+}
+interface AdapterJson {
+  mapped_instructions: string[];
+  mappings: Mapping[];
+  unmapped_instructions: Array<{ instruction: string; accounts_resolved: boolean; reason: string; next: string }>;
+  readiness: { status: string; findings: string[] };
+}
+interface AdapterToml {
+  accounts: Record<string, { kind: string; space: number; idl_type?: string; decoder?: string; address?: string }>;
+  instructions: Record<string, { action: string; amount?: string }>;
+  lineage: { inferred_assumptions: string[]; unsupported_fields: string[] };
+}
+
+const seed = (text: string) => ({ kind: "const", value: [...Buffer.from(text)] });
+const key = (account: string) => ({ kind: "account", path: account });
+const field = (from: string, account: string) => ({ kind: "account", path: from, account });
+const u64 = (name: string) => ({ name, type: "u64" });
+const DISCRIMINATOR = [1, 2, 3, 4, 5, 6, 7, 8];
+
+async function init(idl: Record<string, unknown>, source?: string) {
+  const cwd = await mkdtemp(path.join(os.tmpdir(), "riptide-init-evidence-"));
+  await mkdir(path.join(cwd, "target", "deploy"), { recursive: true });
+  await mkdir(path.join(cwd, "target", "idl"), { recursive: true });
+  await writeFile(path.join(cwd, "Anchor.toml"), '[programs.localnet]\nbank = "Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS"\n');
+  await writeFile(path.join(cwd, "target", "deploy", "bank.so"), "so");
+  await writeFile(
+    path.join(cwd, "target", "idl", "bank.json"),
+    JSON.stringify({ address: "Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS", metadata: { name: "bank" }, ...idl })
+  );
+  if (source !== undefined) {
+    await mkdir(path.join(cwd, "programs", "bank", "src"), { recursive: true });
+    await writeFile(path.join(cwd, "programs", "bank", "src", "lib.rs"), source);
+  }
+  let stdout = "";
+  const exit = await runInit({ force: false, dir: cwd, json: true }, { stdoutWrite: (chunk) => void (stdout += chunk), stderrWrite: () => undefined });
+  assert.equal(exit, 0, stdout);
+  const adapterPath = path.join(cwd, ".riptide", "adapters", "bank.toml");
+  const body = await readFile(adapterPath, "utf8");
+  const [json] = (JSON.parse(stdout) as { data: { adapters: AdapterJson[] } }).data.adapters;
+  return { cwd, adapterPath, body, json: json!, toml: JSON.parse(JSON.stringify(TOML.parse(body))) as AdapterToml };
+}
+
+function slotOf(json: AdapterJson, instruction: string, slot: string) {
+  return json.mappings.find((entry) => entry.instruction === instruction)?.accounts.find((entry) => entry.slot === slot);
+}
+
+function unmapped(json: AdapterJson, instruction: string) {
+  const entry = json.unmapped_instructions.find((candidate) => candidate.instruction === instruction);
+  assert.ok(entry, `${instruction} is mapped`);
+  return entry;
+}
+
+// A share vault: anyone deposits, an admin sets it up and runs it, a keeper
+// touches other people's positions.
+const TOKENS = [{ name: "vault_tokens", writable: true }, { name: "user_tokens", writable: true }, { name: "deposit_mint" }];
+const BANK_IDL = {
+  instructions: [
+    {
+      name: "initialize",
+      discriminator: [0],
+      accounts: [
+        { name: "payer", signer: true, writable: true },
+        { name: "vault_state", writable: true, pda: { seeds: [seed("vault"), key("deposit_mint")] } },
+        { name: "deposit_mint" },
+        { name: "system_program", address: "11111111111111111111111111111111" }
+      ],
+      args: []
+    },
+    {
+      name: "deposit",
+      discriminator: [1],
+      accounts: [{ name: "vault_state", writable: true }, { name: "user", signer: true }, ...TOKENS, { name: "token_program" }],
+      args: [u64("amount")]
+    },
+    {
+      name: "redeem",
+      discriminator: [2],
+      accounts: [{ name: "vault_state", writable: true }, { name: "user", signer: true }, ...TOKENS, { name: "token_program" }],
+      args: [u64("shares"), u64("min_assets_out")]
+    },
+    {
+      name: "claim_epoch",
+      discriminator: [3],
+      accounts: [{ name: "vault_state", writable: true }, { name: "user", signer: true }],
+      args: [u64("epoch")]
+    },
+    {
+      name: "set_fee",
+      discriminator: [4],
+      accounts: [{ name: "vault_state", writable: true }, { name: "boss", signer: true }],
+      args: [u64("amount")]
+    },
+    {
+      name: "close_position",
+      discriminator: [5],
+      accounts: [{ name: "position", writable: true }, { name: "holder", signer: true }],
+      args: []
+    },
+    {
+      name: "liquidate",
+      discriminator: [6],
+      accounts: [{ name: "position", writable: true }, { name: "keeper", signer: true }],
+      args: []
+    },
+    {
+      name: "rebalance",
+      discriminator: [7],
+      accounts: [{ name: "vault_state", writable: true }, { name: "user", signer: true }],
+      args: []
+    },
+    { name: "preview", discriminator: [8], accounts: [{ name: "vault_state" }], args: [], returns: "u64" }
+  ],
+  accounts: [
+    { name: "VaultState", discriminator: DISCRIMINATOR },
+    { name: "Position", discriminator: DISCRIMINATOR }
+  ],
+  types: [
+    { name: "Mode", type: { kind: "enum", variants: [{ name: "Open" }, { name: "Capped", fields: ["u64"] }] } },
+    {
+      name: "VaultState",
+      type: { kind: "struct", fields: [{ name: "boss", type: "pubkey" }, u64("total"), { name: "mode", type: { defined: { name: "Mode" } } }] }
+    },
+    { name: "Position", type: { kind: "struct", fields: [{ name: "owner", type: "pubkey" }, u64("shares")] } }
+  ]
+};
+
+const BANK_RS = `
+#[program]
+pub mod bank {
+    use super::*;
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> { Ok(()) }
+    pub fn deposit(ctx: Context<MoveFunds>, amount: u64) -> Result<()> { Ok(()) }
+    pub fn redeem(ctx: Context<MoveFunds>, shares: u64, min_assets_out: u64) -> Result<()> { Ok(()) }
+    pub fn claim_epoch(ctx: Context<Claim>, epoch: u64) -> Result<()> { Ok(()) }
+    pub fn set_fee(ctx: Context<SetFee>, amount: u64) -> Result<()> { Ok(()) }
+    pub fn close_position(ctx: Context<ClosePosition>) -> Result<()> { Ok(()) }
+    pub fn liquidate(ctx: Context<Liquidate>) -> Result<()> { Ok(()) }
+    pub fn rebalance<'info>(ctx: Context<'_, '_, 'info, 'info, Rebalance<'info>>) -> Result<()> {
+        for account in ctx.remaining_accounts { touch(account)?; }
+        Ok(())
+    }
+    pub fn preview(ctx: Context<Preview>) -> Result<u64> { Ok(0) }
+}
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(init, payer = payer, space = 8 + 49, seeds = [b"vault", deposit_mint.key().as_ref()], bump)]
+    pub vault_state: Account<'info, VaultState>,
+    pub deposit_mint: InterfaceAccount<'info, Mint>,
+    pub system_program: Program<'info, System>,
+}
+#[derive(Accounts)]
+pub struct MoveFunds<'info> {
+    #[account(mut)]
+    pub vault_state: Box<Account<'info, VaultState>>,
+    pub user: Signer<'info>,
+    #[account(mut, token::mint = deposit_mint, token::authority = vault_state)]
+    pub vault_tokens: InterfaceAccount<'info, TokenAccount>,
+    #[account(mut, constraint = user_tokens.owner == user.key() @ BankError::NotYours)]
+    pub user_tokens: InterfaceAccount<'info, TokenAccount>,
+    pub deposit_mint: InterfaceAccount<'info, Mint>,
+    pub token_program: Interface<'info, TokenInterface>,
+}
+#[derive(Accounts)]
+pub struct Claim<'info> {
+    #[account(mut)]
+    pub vault_state: Account<'info, VaultState>,
+    pub user: Signer<'info>,
+}
+#[derive(Accounts)]
+pub struct SetFee<'info> {
+    #[account(mut, has_one = boss)]
+    pub vault_state: Account<'info, VaultState>,
+    pub boss: Signer<'info>,
+}
+#[derive(Accounts)]
+pub struct ClosePosition<'info> {
+    #[account(mut, constraint = position.owner == holder.key())]
+    pub position: Account<'info, Position>,
+    pub holder: Signer<'info>,
+}
+#[derive(Accounts)]
+pub struct Liquidate<'info> {
+    #[account(mut)]
+    pub position: Account<'info, Position>,
+    pub keeper: Signer<'info>,
+}
+#[derive(Accounts)]
+pub struct Rebalance<'info> {
+    #[account(mut)]
+    pub vault_state: Account<'info, VaultState>,
+    pub user: Signer<'info>,
+}
+#[derive(Accounts)]
+pub struct Preview<'info> {
+    pub vault_state: Account<'info, VaultState>,
+}
+`;
+
+test("a vault's deposit maps from its source types and constraints, not its slot names", async () => {
+  const { json, toml } = await init(BANK_IDL, BANK_RS);
+  assert.equal(toml.instructions.deposit?.amount, "amount");
+  // 8 + pubkey + u64 + an enum's tag and widest variant.
+  assert.deepEqual(toml.accounts.vault_state, { kind: "shared", space: 57 });
+  assert.deepEqual(toml.accounts.vault_tokens, { kind: "shared", space: 165, decoder: "spl_token_account" });
+  assert.deepEqual(toml.accounts.user_tokens, { kind: "agent", space: 165, decoder: "spl_token_account" });
+  assert.deepEqual(toml.accounts.deposit_mint, { kind: "shared", space: 82, decoder: "spl_mint" });
+  assert.equal(slotOf(json, "deposit", "vault_tokens")?.evidence, "proven");
+  assert.match(slotOf(json, "deposit", "user_tokens")!.basis, /`user`/);
+  assert.notEqual(json.readiness.status, "rejected", json.readiness.findings.join("\n"));
+});
+
+test("a guess is marked wherever the mapping is shown", async () => {
+  const { json, toml, body } = await init(BANK_IDL, BANK_RS);
+  const program = slotOf(json, "deposit", "token_program")!;
+  assert.equal(program.evidence, "guessed");
+  assert.match(program.basis, /Token-2022/);
+  assert.equal(json.mappings.find((entry) => entry.instruction === "deposit")!.evidence, "guessed");
+  assert.match(toml.lineage.inferred_assumptions.join("\n"), /GUESSED `deposit`: .*`token_program`.*`amount` is the amount/);
+  assert.match(body, /# guessed\ndeposit = /);
+  assert.match(body, /# proven: [^\n]*\n\[accounts\.vault_tokens\]/);
+});
+
+test("an instruction only a stored key may sign is not a persona action", async () => {
+  const { json } = await init(BANK_IDL, BANK_RS);
+  const entry = unmapped(json, "set_fee");
+  assert.match(entry.reason, /`boss` must be the key `vault_state\.boss` stores/);
+  assert.match(entry.next, /setup/);
+});
+
+test("an account that is one user's is mapped for its owner and withheld for anyone else", async () => {
+  const { json, toml } = await init(BANK_IDL, BANK_RS);
+  assert.equal(toml.accounts.position?.kind, "agent");
+  assert.ok(json.mapped_instructions.includes("close_position"));
+  // Mapping it would have each keeper liquidate its own position.
+  assert.match(unmapped(json, "liquidate").reason, /`position` is a `Position` that stores its `owner`, and nothing ties it to a signer/);
+});
+
+test("setup calls, views and handlers with unlisted accounts are named as such", async () => {
+  const { json } = await init(BANK_IDL, BANK_RS);
+  assert.match(unmapped(json, "initialize").reason, /creates `vault_state`, at an address every sender shares: a second call fails/);
+  assert.match(unmapped(json, "preview").reason, /writes no account/);
+  const rebalance = unmapped(json, "rebalance");
+  assert.match(rebalance.reason, /remaining_accounts/);
+  assert.equal(rebalance.accounts_resolved, true);
+});
+
+test("a number that is not an amount is never bound as one", async () => {
+  const { json } = await init(BANK_IDL, BANK_RS);
+  const entry = unmapped(json, "claim_epoch");
+  assert.equal(entry.accounts_resolved, true);
+  assert.match(entry.reason, /`epoch`, which is not named like an amount/);
+});
+
+test("the line offered for an instruction that needs values maps it once they are filled in", async () => {
+  const { cwd, adapterPath, body, json } = await init(BANK_IDL, BANK_RS);
+  const line = /`(redeem = \{.*\})`/.exec(unmapped(json, "redeem").next)?.[1];
+  assert.equal(line, 'redeem = { action = "redeem", amount = "shares", args = { min_assets_out = <u64> } }');
+  await writeFile(
+    adapterPath,
+    body
+      .replace("[instructions]\n", `[instructions]\n${line!.replace("<u64>", "0")}\n`)
+      .replace("[actions.deposit]", '[actions.redeem]\nlabel = "Redeem"\n\n[actions.deposit]')
+      .replace("action_weights = { ", "action_weights = { redeem = 1, ")
+  );
+  const report = await buildHealthReport({ cwd, probeTool: async () => ({ found: true, version: "0" }) as never });
+  assert.deepEqual(report.adapters.map((adapter) => [adapter.load, adapter.lint === "fail" ? adapter.findings : "ok"]), [["pass", "ok"]]);
+});
+
+test("without source, a PDA seed's annotation still proves an account's type", async () => {
+  const { json, toml } = await init({
+    instructions: [
+      {
+        name: "swap",
+        discriminator: [1],
+        accounts: [
+          { name: "trader", signer: true },
+          { name: "amm", writable: true, pda: { seeds: [seed("amm"), field("amm.config", "PoolState")] } }
+        ],
+        args: [u64("amount_in")]
+      }
+    ],
+    accounts: [{ name: "PoolState", discriminator: DISCRIMINATOR }],
+    types: [{ name: "PoolState", type: { kind: "struct", fields: [{ name: "config", type: "pubkey" }, u64("reserve")] } }]
+  });
+  assert.deepEqual(toml.accounts.amm, { kind: "shared", space: 48, idl_type: "PoolState" });
+  assert.equal(slotOf(json, "swap", "amm")?.evidence, "proven");
+  assert.notEqual(json.readiness.status, "rejected", json.readiness.findings.join("\n"));
+});
+
+test("one slot name holding two types maps the instructions that agree and explains the rest", async () => {
+  const flash = (name: string, type: string) => ({
+    name,
+    discriminator: [name.length],
+    accounts: [
+      { name: "caller", signer: true },
+      { name: "session", writable: true, pda: { seeds: [field("session.nonce", type)] } }
+    ],
+    args: []
+  });
+  const session = (name: string) => ({ name, type: { kind: "struct", fields: [u64("nonce")] } });
+  const { json, toml } = await init({
+    instructions: [flash("settle_loan", "LoanSession"), flash("extend_loan", "LoanSession"), flash("settle_auction", "AuctionSession")],
+    accounts: [{ name: "LoanSession", discriminator: DISCRIMINATOR }, { name: "AuctionSession", discriminator: DISCRIMINATOR }],
+    types: [session("LoanSession"), session("AuctionSession")]
+  });
+  assert.equal(toml.accounts.session?.idl_type, "LoanSession");
+  assert.deepEqual([...json.mapped_instructions].sort(), ["extend_loan", "settle_loan"]);
+  assert.match(unmapped(json, "settle_auction").reason, /`session` is a shared `AuctionSession` here but not in `settle_loan`/);
+});
+
+test("an account the call itself creates is not laid down for it at tick 0", async () => {
+  const { json, toml } = await init(
+    {
+      instructions: [
+        {
+          name: "open_round",
+          discriminator: [1],
+          // Anchor leaves `pda` out when it cannot express a seed.
+          accounts: [{ name: "payer", signer: true, writable: true }, { name: "round", writable: true }],
+          args: []
+        }
+      ],
+      accounts: [{ name: "Round", discriminator: DISCRIMINATOR }],
+      types: [{ name: "Round", type: { kind: "struct", fields: [u64("total")] } }]
+    },
+    `
+#[program]
+pub mod bank { pub fn open_round(ctx: Context<OpenRound>) -> Result<()> { Ok(()) } }
+#[derive(Accounts)]
+pub struct OpenRound<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(init, payer = payer, space = 16, seeds = [b"round", &next_round().to_le_bytes()], bump)]
+    pub round: Account<'info, Round>,
+}`
+  );
+  assert.match(unmapped(json, "open_round").reason, /creates `round`, at an address the IDL does not give/);
+  assert.equal(toml.instructions?.open_round, undefined);
+});
+
+test("a shared account is only proven shared when every seed can be read", async () => {
+  const { json } = await init({
+    instructions: [
+      {
+        name: "poke",
+        discriminator: [1],
+        accounts: [
+          { name: "caller", signer: true },
+          { name: "ledger", writable: true, pda: { seeds: [seed("ledger"), { kind: "arg", path: "whose" }, field("ledger.total", "Ledger")] } }
+        ],
+        args: []
+      }
+    ],
+    accounts: [{ name: "Ledger", discriminator: DISCRIMINATOR }],
+    types: [{ name: "Ledger", type: { kind: "struct", fields: [u64("total")] } }]
+  });
+  assert.equal(slotOf(json, "poke", "ledger")?.evidence, "guessed");
+});
+
+test("an instruction too large to explain in one lineage entry does not get the adapter rejected", async () => {
+  const names = Array.from({ length: 60 }, (_, index) => `a_long_descriptive_name_for_entry_${index}`);
+  const { json, toml } = await init({
+    instructions: [
+      { name: "ping", discriminator: [1], accounts: [{ name: "caller", signer: true }, { name: "tally", writable: true }], args: [] },
+      { name: "tune", discriminator: [2], accounts: [{ name: "caller", signer: true }, { name: "settings", writable: true }], args: names.map(u64) },
+      { name: "sweep", discriminator: [3], accounts: names.map((name) => ({ name, writable: true })), args: [] }
+    ],
+    accounts: [{ name: "Tally", discriminator: DISCRIMINATOR }, { name: "Settings", discriminator: DISCRIMINATOR }],
+    types: [
+      { name: "Tally", type: { kind: "struct", fields: [u64("count")] } },
+      { name: "Settings", type: { kind: "struct", fields: names.map(u64) } }
+    ]
+  });
+  assert.deepEqual(json.mapped_instructions, ["ping"]);
+  assert.notEqual(json.readiness.status, "rejected", json.readiness.findings.join("\n").slice(0, 300));
+  assert.ok(toml.lineage.unsupported_fields.every((line) => Buffer.byteLength(line) <= 1024));
+  // The whole reason stays in the JSON.
+  assert.match(unmapped(json, "sweep").reason, /entry_59/);
+});

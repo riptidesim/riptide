@@ -302,6 +302,7 @@ export function lintAdapterAgainstJsonIdl(
 ): CoverageReport {
   const idlInstructionsByName = new Map(idl.instructions.map((ix) => [ix.name, ix]));
   const idlAccountsByName = new Map(idl.accounts.map((a) => [a.name, a]));
+  const idlAccountOf = (role: string) => findIdlAccount(idlAccountsByName, adapter.accounts[role]?.idl_type ?? role);
   const logicalObservations = new Set(Object.values(adapter.state_mapping));
 
   // --- instruction + arg checks ---
@@ -390,6 +391,16 @@ export function lintAdapterAgainstJsonIdl(
   const siblingOwnedAccounts = new Set<string>();
   const decodedAccounts = new Set<string>();
   for (const [accountName, def] of Object.entries(adapter.accounts)) {
+    if (def.idl_type !== undefined && findIdlAccount(idlAccountsByName, def.idl_type) === undefined) {
+      findings.push({
+        level: "fail",
+        code: "account-idl-type-not-in-idl",
+        subject: `[accounts].${accountName}.idl_type`,
+        message: `account \`${accountName}\` declares \`idl_type = "${def.idl_type}"\` but the JSON IDL has no account type with that name.`,
+        hint: `Available accounts in the IDL: ${formatList(idl.accounts.map((a) => a.name))}.`,
+      });
+      continue;
+    }
     if (def.decoder !== undefined) {
       decodedAccounts.add(accountName);
       continue;
@@ -404,7 +415,7 @@ export function lintAdapterAgainstJsonIdl(
       siblingOwnedAccounts.add(accountName);
       continue;
     }
-    if (findIdlAccount(idlAccountsByName, accountName) !== undefined) {
+    if (idlAccountOf(accountName) !== undefined) {
       mappedAccounts.push(accountName);
     }
   }
@@ -434,7 +445,7 @@ export function lintAdapterAgainstJsonIdl(
       recordField(account, field);
       continue;
     }
-    const idlAccount = findIdlAccount(idlAccountsByName, account);
+    const idlAccount = idlAccountOf(account);
     if (!idlAccount) {
       findings.push({
         level: "fail",
@@ -476,7 +487,7 @@ export function lintAdapterAgainstJsonIdl(
       recordField(account, field);
       continue;
     }
-    const idlAccount = findIdlAccount(idlAccountsByName, account);
+    const idlAccount = idlAccountOf(account);
     if (!idlAccount) {
       findings.push({
         level: "fail",
@@ -521,7 +532,7 @@ export function lintAdapterAgainstJsonIdl(
       recordField(account, field);
       continue;
     }
-    const idlAccount = findIdlAccount(idlAccountsByName, account);
+    const idlAccount = idlAccountOf(account);
     const subject = inv.name
       ? `[[invariants]][${idx}] (${inv.name})`
       : `[[invariants]][${idx}]`;
@@ -587,7 +598,7 @@ export function lintAdapterAgainstJsonIdl(
   ]);
   const uncoveredFields: Array<{ account: string; field: string }> = [];
   for (const account of accountsOfInterest) {
-    const idlAccount = findIdlAccount(idlAccountsByName, account);
+    const idlAccount = idlAccountOf(account);
     if (!idlAccount) continue;
     for (const field of idlAccount.fields) {
       const isMapped = mappedFields.some(

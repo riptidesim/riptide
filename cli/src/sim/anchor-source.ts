@@ -14,24 +14,77 @@ import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseToml } from "../toml.js";
+import { flattenAccountNodes, resolveAccountPath, type AccountNode, type FlatAccount } from "./instruction-accounts.js";
 
 export type AnchorTokenFacts =
   | { kind: "mint" }
   | { kind: "token_account"; mint?: string; authority?: string; associated: boolean };
 
 export interface AnchorAccountField {
+  /** As in the instruction's flat account list: nested groups are flattened (instruction-accounts.ts). */
   name: string;
   /** `init` or `init_if_needed`: the instruction creates the account. */
   creates: boolean;
+  /** `init`, which fails when the account exists. */
+  createsOnce: boolean;
   token?: AnchorTokenFacts;
+  /** What the field's Rust type says the account is. */
+  holds: AnchorHolds;
+}
+
+export type AnchorHolds =
+  /** `Account<'info, T>` or `AccountLoader<'info, T>`. */
+  | { kind: "data"; type: string }
+  /** `Program<'info, T>`, or `Interface<'info, T>` with several programs behind it. */
+  | { kind: "program"; type: string; oneOf: boolean }
+  | { kind: "token" }
+  | { kind: "signer" }
+  | { kind: "wallet" }
+  /** `UncheckedAccount`, `AccountInfo`, or a type this reader does not know. */
+  | { kind: "unchecked" };
+
+/**
+ * Two keys the program requires to be equal (or accepts, where a constraint
+ * lists alternatives), as dotted paths: an account's own
+ * address (`owner`) or a key it stores (`position.owner`). From `has_one`,
+ * `address`, `constraint = a == b`, and token `authority` and `mint`.
+ */
+export type AnchorTie = readonly [string, string];
+
+/** A constraint this reader could not turn into a tie. */
+export interface UnreadConstraint {
+  text: string;
+  /** The names in it, to see which accounts it restricts. */
+  names: ReadonlySet<string>;
 }
 
 export interface AnchorProgramFacts {
   /** Per instruction name, its accounts struct's fields. */
   instructions: ReadonlyMap<string, readonly AnchorAccountField[]>;
+  /** Per instruction name, the keys its constraints tie together. */
+  ties: ReadonlyMap<string, readonly AnchorTie[]>;
+  /** Per instruction name, the constraints not read: what they require is unknown. */
+  unread: ReadonlyMap<string, readonly UnreadConstraint[]>;
+  /** Instructions whose handler reads accounts neither the struct nor the IDL lists. */
+  readsRemaining: ReadonlySet<string>;
 }
 
-export const NO_ANCHOR_FACTS: AnchorProgramFacts = { instructions: new Map() };
+export const NO_ANCHOR_FACTS: AnchorProgramFacts = {
+  instructions: new Map(),
+  ties: new Map(),
+  unread: new Map(),
+  readsRemaining: new Set()
+};
+
+/** A field as its struct declares it, before nested structs are flattened. */
+interface StructField {
+  name: string;
+  field: Omit<AnchorAccountField, "name">;
+  ties: AnchorTie[];
+  unread: UnreadConstraint[];
+  /** The struct a nested group reuses, when the type names one. */
+  group: string;
+}
 
 /**
  * `instructions` are the names the IDL declares: a function taking a
@@ -42,19 +95,63 @@ export const NO_ANCHOR_FACTS: AnchorProgramFacts = { instructions: new Map() };
 export function readAnchorFacts(sources: readonly string[], instructions: readonly string[]): AnchorProgramFacts {
   const declared = new Set(instructions.map(instructionKey));
   const code = sources.map(stripComments);
-  const structs = new Map<string, AnchorAccountField[]>();
+  const structs = new Map<string, StructField[]>();
+  const readers = new Set<string>();
   for (const source of code) {
     for (const [name, fields] of accountsStructs(source)) structs.set(name, fields);
+    for (const { struct, body } of contextFunctions(source)) if (/\bremaining_accounts\b/.test(body)) readers.add(struct);
   }
   const read = new Map<string, AnchorAccountField[]>();
+  const ties = new Map<string, AnchorTie[]>();
+  const unread = new Map<string, UnreadConstraint[]>();
+  const readsRemaining = new Set<string>();
   for (const source of code) {
-    for (const [instruction, struct] of instructionContexts(source)) {
-      if (!declared.has(instructionKey(instruction))) continue;
-      const fields = structs.get(struct);
-      if (fields) read.set(instruction, fields);
+    for (const { name, struct } of contextFunctions(source)) {
+      if (!declared.has(instructionKey(name)) || !structs.has(struct)) continue;
+      const flat = flattenAccountNodes(structNodes(struct, structs, 0));
+      read.set(
+        name,
+        flat.map((account): AnchorAccountField => {
+          const { token, ...field } = account.item.field;
+          return { name: account.name, ...field, ...(token ? { token: flatToken(token, (key) => flatPath(flat, account.path.slice(0, -1), key)) } : {}) };
+        })
+      );
+      ties.set(
+        name,
+        flat.flatMap((account) =>
+          account.item.ties.map(([left, right]): AnchorTie => {
+            const scope = account.path.slice(0, -1);
+            return [flatPath(flat, scope, left), flatPath(flat, scope, right)];
+          })
+        )
+      );
+      unread.set(name, flat.flatMap((account) => account.item.unread));
+      if (readers.has(struct)) readsRemaining.add(name);
     }
   }
-  return { instructions: read };
+  return { instructions: read, ties, unread, readsRemaining };
+}
+
+function structNodes(struct: string, structs: ReadonlyMap<string, StructField[]>, depth: number): AccountNode<StructField>[] {
+  return structs.get(struct)!.map((field) =>
+    structs.has(field.group) && depth < 8
+      ? { name: field.name, members: structNodes(field.group, structs, depth + 1) }
+      : { name: field.name, item: field }
+  );
+}
+
+function flatToken(token: AnchorTokenFacts, flatten: (key: string) => string): AnchorTokenFacts {
+  if (token.kind === "mint") return token;
+  return {
+    ...token,
+    ...(token.mint ? { mint: flatten(token.mint) } : {}),
+    ...(token.authority ? { authority: flatten(token.authority) } : {})
+  };
+}
+
+function flatPath(flat: readonly FlatAccount<StructField>[], scope: string[], path: string): string {
+  const found = resolveAccountPath(flat, scope, path.split("."));
+  return found ? [found.account.name, ...found.rest].join(".") : path;
 }
 
 /** `make_offer` in Rust is `make_offer` or `makeOffer` in an IDL. */
@@ -202,21 +299,22 @@ function stripComments(source: string): string {
 }
 
 /** `#[derive(Accounts)] pub struct Name { ... }` → its fields. */
-function accountsStructs(source: string): Map<string, AnchorAccountField[]> {
-  const structs = new Map<string, AnchorAccountField[]>();
-  const header = /#\[derive\(([^)]*)\)\][\s\S]*?\bpub\s+struct\s+(\w+)/g;
+function accountsStructs(source: string): Map<string, StructField[]> {
+  const structs = new Map<string, StructField[]>();
+  // The first struct after a derive that names `Accounts`: matching any derive
+  // would let one on a private item swallow the accounts struct after it.
+  const header = /#\[derive\([^)]*\bAccounts\b[^)]*\)\][\s\S]*?\bstruct\s+(\w+)/g;
   for (let match = header.exec(source); match; match = header.exec(source)) {
-    if (!/\bAccounts\b/.test(match[1]!)) continue;
     const open = source.indexOf("{", header.lastIndex);
     if (open < 0) continue;
     const close = matching(source, open, "{", "}");
     if (close < 0) continue;
-    structs.set(match[2]!, topLevelItems(source.slice(open + 1, close), true).flatMap(structField));
+    structs.set(match[1]!, topLevelItems(source.slice(open + 1, close), true).flatMap(structField));
   }
   return structs;
 }
 
-function structField(item: string): AnchorAccountField[] {
+function structField(item: string): StructField[] {
   const declaration = /\bpub\s+(\w+)\s*:\s*([\s\S]+)$/.exec(item);
   if (!declaration) return [];
   const constraints: string[] = [];
@@ -228,9 +326,96 @@ function structField(item: string): AnchorAccountField[] {
     constraints.push(...topLevelItems(item.slice(open + 1, close), false));
     attribute.lastIndex = close;
   }
-  const creates = constraints.some((constraint) => constraint === "init" || constraint === "init_if_needed");
-  const token = tokenFacts(declaration[2]!, constraints);
-  return [{ name: declaration[1]!, creates, ...(token ? { token } : {}) }];
+  const name = declaration[1]!;
+  const type = declaration[2]!;
+  const createsOnce = constraints.includes("init");
+  const token = tokenFacts(type, constraints);
+  return [{
+    name,
+    field: {
+      creates: createsOnce || constraints.includes("init_if_needed"),
+      createsOnce,
+      ...(token ? { token } : {}),
+      holds: holdsOf(type)
+    },
+    ...constraintTies(name, constraints, token),
+    group: type.replace(/<[\s\S]*$/, "").trim()
+  }];
+}
+
+function holdsOf(type: string): AnchorHolds {
+  // `Option<Box<Account<'info, state::Vault>>>` is an `Account` of `Vault`.
+  let inner = type.trim();
+  for (let wrapped = /^(?:Option|Box)\s*<([\s\S]*)>$/.exec(inner); wrapped; wrapped = /^(?:Option|Box)\s*<([\s\S]*)>$/.exec(inner)) {
+    inner = wrapped[1]!.trim();
+  }
+  const shape = /^(?:\w+::)*(\w+)\s*(?:<([\s\S]*)>)?$/.exec(inner);
+  if (!shape) return { kind: "unchecked" };
+  const last = topLevelItems(shape[2] ?? "", true).at(-1) ?? "";
+  const named = /^(?:\w+::)*(\w+)$/.exec(last.trim())?.[1];
+  switch (shape[1]) {
+    case "Signer":
+      return { kind: "signer" };
+    case "SystemAccount":
+      return { kind: "wallet" };
+    case "Program":
+    case "Interface":
+      return named ? { kind: "program", type: named, oneOf: shape[1] === "Interface" } : { kind: "unchecked" };
+    case "Account":
+    case "InterfaceAccount":
+    case "AccountLoader":
+    case "LazyAccount":
+      if (named === "Mint" || named === "TokenAccount") return { kind: "token" };
+      return named ? { kind: "data", type: named } : { kind: "unchecked" };
+    default:
+      return { kind: "unchecked" };
+  }
+}
+
+function constraintTies(
+  name: string,
+  constraints: string[],
+  token: AnchorTokenFacts | undefined
+): { ties: AnchorTie[]; unread: UnreadConstraint[] } {
+  const ties: AnchorTie[] = [];
+  const unread: UnreadConstraint[] = [];
+  const tie = (left: string, right: string): boolean => {
+    const [a, b] = [keyPath(left), keyPath(right)];
+    if (a && b) ties.push([a, b]);
+    return a !== undefined && b !== undefined;
+  };
+  for (const constraint of constraints) {
+    const match = /^(has_one|address|constraint)\s*=\s*([\s\S]+)$/.exec(constraint);
+    if (!match) continue;
+    const value = match[2]!.replace(/\s@\s[\s\S]*$/, "").trim();
+    const read =
+      match[1] === "has_one"
+        ? tie(`${name}.${value}`, value)
+        : match[1] === "address"
+          ? tie(name, value)
+          : value
+              .split(/&&|\|\|/)
+              .map((part) => part.split("=="))
+              .map((sides) => sides.length === 2 && tie(sides[0]!, sides[1]!))
+              .every(Boolean);
+    if (!read) unread.push({ text: value.replace(/\s+/g, " "), names: new Set(value.match(/\b[a-z_]\w*/g) ?? []) });
+  }
+  if (token?.kind === "token_account") {
+    if (token.authority) tie(`${name}.owner`, token.authority);
+    if (token.mint) tie(`${name}.mint`, token.mint);
+  }
+  return { ties, unread };
+}
+
+/** `*vault.key().as_ref()` is `vault`; an expression that is no plain path is undefined. */
+function keyPath(expression: string): string | undefined {
+  const path = expression
+    .replace(/\s+/g, "")
+    .replace(/^[&*(]+/, "")
+    .replace(/\)+$/, (close) => (expression.includes("(") ? close : ""))
+    .replace(/\.(?:key|as_ref|to_account_info|to_bytes|load|clone)\(\)\??/g, "")
+    .replace(/\)$/, "");
+  return /^[a-z_]\w*(?:\.[a-z_]\w*)*$/.test(path) ? path : undefined;
 }
 
 function tokenFacts(type: string, constraints: string[]): AnchorTokenFacts | undefined {
@@ -253,16 +438,25 @@ function tokenFacts(type: string, constraints: string[]): AnchorTokenFacts | und
   };
 }
 
-/** `fn name(ctx: Context<..., Struct<'info>>` → [name, Struct]. */
-function instructionContexts(source: string): Array<[string, string]> {
-  const found: Array<[string, string]> = [];
-  const fn = /\bfn\s+(\w+)\s*(?:<[^>]*>)?\s*\(\s*\w+\s*:\s*Context\s*</g;
+interface ContextFunction {
+  name: string;
+  struct: string;
+  body: string;
+}
+
+/** `fn name(ctx: Context<..., Struct<'info>>, ...) { body }`. */
+function contextFunctions(source: string): ContextFunction[] {
+  const found: ContextFunction[] = [];
+  const fn = /\bfn\s+(\w+)\s*(?:<[^>]*>)?\s*\(\s*(?:mut\s+)?\w+\s*:\s*&?\s*(?:mut\s+)?Context\s*</g;
   for (let match = fn.exec(source); match; match = fn.exec(source)) {
     const open = fn.lastIndex - 1;
     const close = matching(source, open, "<", ">");
     if (close < 0) continue;
-    const types = source.slice(open + 1, close).match(/\b[A-Z]\w*/g);
-    if (types) found.push([match[1]!, types[types.length - 1]!]);
+    const struct = source.slice(open + 1, close).match(/\b[A-Z]\w*/g)?.at(-1);
+    if (!struct) continue;
+    const start = source.indexOf("{", close);
+    const end = start < 0 ? -1 : matching(source, start, "{", "}");
+    found.push({ name: match[1]!, struct, body: end < 0 ? "" : source.slice(start, end) });
   }
   return found;
 }

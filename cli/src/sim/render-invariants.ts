@@ -516,7 +516,7 @@ function resolveFieldLayout(
     if (entry) return { offset: entry.offset, type: entry.type };
   }
   // 2. The IDL account's layout, either IDL shape.
-  return layouts.field(account, field);
+  return layouts.field(definition?.idl_type ?? account, field);
 }
 
 const NO_STEP_CHECK = `/// No invariant is declared \`check = "every_step"\`: all are judged at the end.

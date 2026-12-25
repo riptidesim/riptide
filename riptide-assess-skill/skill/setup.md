@@ -30,6 +30,24 @@ output and run scratch (`target/`, `runs/`, `last-run.json`) so the rest of
 narrows them, scaffold all of them and record the chosen target in the Scope
 Declaration.
 
+`riptide init --json` returns, per adapter, what it mapped and what it did not:
+
+- `mappings`: each mapped instruction with what fills each account slot.
+  `evidence = "proven"` means the IDL or the program's source declares it. For
+  every `guessed` one, read the handler and confirm or correct it before a run
+  relies on it; `[lineage].inferred_assumptions` lists the same guesses.
+- `unmapped_instructions`: every other instruction with its `reason` and
+  `next`. When `accounts_resolved` is true, `next` holds the `[instructions]`
+  line that maps it: fill in each `<type>` value, then add its `[actions]`
+  entry and a persona weight. One withheld because only a stored key may sign
+  belongs in setup or a hand-authored flow.
+- `readiness`: `rejected`, `needs_setup` or `ready`, the same verdict
+  `riptide readiness` gives.
+
+Init reads the source under `programs/` for account types and constraints, so
+run it in the program's own repo when there is one: from the IDL alone it
+resolves fewer accounts and guesses more of them.
+
 A thin init scaffold is normal input, not an unfinished user task. Own
 adapter, persona, flow, sweep and invariant authoring from it.
 
@@ -95,6 +113,10 @@ crate.
   `sim generate` refuses a persona that can send the action without the value
   (it would send 0 or false), or with one that does not fit the arg's type.
 
+  A field of an args struct is named by its path, and quoted as a key:
+  `amount = "args.amount_in"`, `args = { "args.min_out" = 0 }`. An enum arg
+  takes the name of a variant without fields, and an option takes `"none"`.
+
   Write an integer above 9007199254740991 as a decimal string
   (`max_amount_in = "18446744073709551615"`): TOML numbers that large are
   rounded when read, so the adapter refuses them.
@@ -103,6 +125,14 @@ crate.
 - Do not omit setup-heavy accounts just because generated setup fills their
   bytes later. Declare bindings for accounts like `price_update_v2`,
   `receipt_mint`, reserve vault/token accounts and per-agent token accounts.
+- An account named unlike the IDL type it holds declares
+  `idl_type = "<Type>"`, so `space = "auto"`, `[observations.auto]` and the
+  tick-0 discriminator use that type.
+- A slot name has one `[accounts.<name>]` entry for the whole adapter. When two
+  instructions put different accounts in slots of one name, map the ones that
+  agree and send the others from a hand-authored flow.
+- An account inside a nested account group is named by its own slot name, or
+  `<group>_<name>` when two slots of the instruction share one.
 - An account that holds no data, such as a PDA that only signs (a pool
   authority), declares `space = 0`: genesis records its address and
   allocates nothing. Never pad it with a placeholder size.

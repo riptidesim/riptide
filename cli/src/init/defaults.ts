@@ -1,10 +1,10 @@
-// Build the adapter init can write from IDL-declared facts.
+// Build the adapter init can write from the IDL and the program's source.
 //
-// The rule this module enforces: write down only what the IDL declares,
-// and record everything else as a residual under `[lineage]` so the gap
-// is machine-readable instead of a comment a human has to notice. A
-// conservative "not derivable" always beats a plausible guess — the
-// agent tier (the `/riptide-assess` Skill) is the escape hatch for the rest.
+// The rule this module enforces: write down what the IDL and the source
+// declare, mark what was read into a name as a guess (account-evidence.ts),
+// and record everything else under `[lineage]` with its next step. A "not
+// derivable" always beats a guess that could be wrong: the agent tier (the
+// `/riptide-assess` Skill) is the escape hatch for the rest.
 //
 // Deliberately program-agnostic: no protocol-family detection, no
 // invented invariants, no semantics class. Those belong to the agent
@@ -17,11 +17,13 @@ import {
   normalizeIdlName,
   observationTypeFor,
   type IdlAccountFacts,
-  type IdlAccountSlot,
   type IdlFacts,
   type IdlInstructionFacts
 } from "./idl-facts.js";
-import { accountCoveredWithoutBinding } from "../sim/account-coverage.js";
+import { AccountEvidence, signsForItself, type AccountRole, type Evidence, type InstructionAccounts, type SlotMapping } from "./account-evidence.js";
+import { ADAPTER_LINEAGE_TEXT_MAX_LEN } from "../schemas/adapter.js";
+import type { ArgLeaf } from "../sim/arg-leaves.js";
+import { NO_ANCHOR_FACTS, type AnchorProgramFacts } from "../sim/anchor-source.js";
 import { DEFAULT_ACTOR_PERSONA } from "./personas-catalog.js";
 
 export interface DefaultedAccount {
@@ -29,8 +31,10 @@ export interface DefaultedAccount {
   name: string;
   kind: "agent" | "shared";
   space: number;
-  /** IDL account type this slot resolved to. */
-  idlAccount: string;
+  holds: AccountRole["holds"];
+  evidence: Evidence;
+  basis: string;
+  /** Fields a mapped instruction can change; empty when only an unmapped one touches the account. */
   observations: Array<{ field: string; type: "int" | "uint" | "bool" | "pubkey" }>;
 }
 
@@ -38,9 +42,12 @@ export interface DefaultedInstruction {
   name: string;
   action: string;
   label: string;
-  /** IDL arg bound to the runtime's per-decision amount, when there is one. */
+  /** The value bound to the runtime's per-decision amount, when there is one: an arg, or a field's path. */
   amount?: string;
   takes: string[];
+  /** `guessed` when any slot, or the amount, is. */
+  evidence: Evidence;
+  accounts: SlotMapping[];
 }
 
 export interface DefaultedPersona {
@@ -53,6 +60,8 @@ export interface DefaultedPersona {
 /** An IDL instruction init did not map. */
 export interface UnmappedInstruction {
   instruction: string;
+  /** Every account is known: only its args or a decision are missing. */
+  accountsResolved: boolean;
   reason: string;
   /** What would map it, or what to call it as instead. */
   next: string;
@@ -67,84 +76,96 @@ export interface DefaultAdapterPlan {
   unsupportedFields: string[];
 }
 
-// Field names that make an account per-actor rather than global. The
-// signal is a declared `pubkey` field, not the account's name, so a
-// `pool` that stores an `owner` is still read as an agent account.
-const AGENT_OWNER_FIELDS = new Set([
-  "owner",
-  "authority",
-  "user",
-  "trader",
-  "player",
-  "wallet",
-  "delegate"
-]);
+interface Candidate {
+  instruction: IdlInstructionFacts;
+  accounts: InstructionAccounts;
+}
+
+const DECODER_SPACE = { spl_token_account: 165, spl_mint: 82 } as const;
 
 /**
- * The adapter init can write from the IDL alone, and why it left out what it
- * did. With no account and no instruction the caller keeps the thin scaffold.
+ * The adapter init can write from the IDL and the program's source, and why it
+ * left out what it did. With no account and no instruction the caller keeps the
+ * thin scaffold.
  */
-export function planDefaultAdapter(facts: IdlFacts): DefaultAdapterPlan {
-  const inferredAssumptions: string[] = [];
+export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts = NO_ANCHOR_FACTS): DefaultAdapterPlan {
+  const evidence = new AccountEvidence(facts, source);
   const unsupportedFields: string[] = [];
+  const candidates = facts.instructions.map((instruction): Candidate => ({ instruction, accounts: evidence.instruction(instruction) }));
+  const roles = chooseRoles(candidates, facts, unsupportedFields);
+  const types = facts.accounts.map((account) => `\`${account.name}\``);
 
-  const accounts = planAccounts(facts, unsupportedFields);
-  const declared = new Map(accounts.map((account) => [account.name, account]));
-  const { mapped: instructions, unmapped } = planInstructions(facts, declared);
+  const instructions: DefaultedInstruction[] = [];
+  const unmapped: UnmappedInstruction[] = [];
+  const resolved: Candidate[] = [];
+  for (const candidate of candidates) {
+    const { instruction, accounts } = candidate;
+    if (accounts.withheld) {
+      unmapped.push({ instruction: instruction.name, accountsResolved: false, ...accounts.withheld });
+      continue;
+    }
+    const problems = [...accounts.problems, ...accounts.mappings.flatMap((mapping) => roles.conflict(mapping))];
+    if (problems.length > 0) {
+      unmapped.push({
+        instruction: instruction.name,
+        accountsResolved: false,
+        reason: `account slot(s) ${problems.map(({ slot }) => `\`${slot}\``).join(", ")} could not be resolved (${problems
+          .map(({ slot, reason }) => `\`${slot}\` ${reason}`)
+          .join("; ")})`,
+        next:
+          "once you know what each is, declare it under `[accounts]` with its `kind` and `space`" +
+          (types.length > 0 ? `, and \`idl_type\` when it holds one of ${types.length > 5 ? "the IDL's account types" : types.join(", ")}` : "")
+      });
+      continue;
+    }
+    resolved.push(candidate);
+    const args = planArgs(instruction, evidence.readsRemaining(instruction));
+    if ("reason" in args) {
+      unmapped.push({ instruction: instruction.name, accountsResolved: true, ...args });
+      continue;
+    }
+    instructions.push({
+      name: instruction.name,
+      action: instruction.name,
+      label: titleize(instruction.name),
+      amount: args.amount,
+      takes: args.amount === undefined ? [] : [args.amount],
+      evidence: args.amount !== undefined || accounts.mappings.some((mapping) => mapping.evidence === "guessed") ? "guessed" : "proven",
+      accounts: accounts.mappings
+    });
+  }
+
+  // An account no usable instruction takes would widen the observed surface
+  // without anything ever writing to it. With none usable, every sized account
+  // stays: whoever maps the first instruction needs it.
+  const touched = new Set(resolved.flatMap(({ accounts }) => accounts.mappings.map((mapping) => mapping.slot)));
+  const observed = new Set(instructions.flatMap((instruction) => instruction.accounts.map((mapping) => mapping.slot)));
+  const accounts = roles.accounts
+    .filter((account) => resolved.length === 0 || touched.has(account.name))
+    .map((account) => (instructions.length === 0 || observed.has(account.name) ? account : { ...account, observations: [] }));
   unsupportedFields.push(...unmapped.map(unmappedLine));
-
-  // Only accounts an instruction actually touches stay in the adapter;
-  // an unreferenced account would widen the observed surface without
-  // anything ever writing to it.
-  const touched = new Set(
-    facts.instructions
-      .filter((instruction) => instructions.some((mapped) => mapped.name === instruction.name))
-      .flatMap((instruction) => instruction.accounts.map((slot) => slot.name))
-  );
-  // With nothing mapped yet, every account stays: whoever maps the first
-  // instruction needs its size.
-  const liveAccounts =
-    instructions.length === 0 ? accounts : accounts.filter((account) => touched.has(account.name));
-
-  if (liveAccounts.length > 0) {
-    inferredAssumptions.push(
-      `Account byte sizes are derived from the IDL: ${liveAccounts
-        .map((account) => `\`${account.name}\` = ${account.space}`)
-        .join(", ")} (declared \`size\`, else discriminator + fixed-width Borsh fields).`
-    );
-    inferredAssumptions.push(
-      "`kind` is read from the account's declared fields: an account carrying an owner/authority pubkey is treated as per-agent state, everything else as shared state."
-    );
+  for (const account of accounts) {
+    if (account.observations.length === 0 && "idlType" in account.holds) {
+      unsupportedFields.push(`account \`${account.name}\` — declared for the unmapped instructions that take it, so its fields are not observed`);
+    }
   }
-  if (instructions.length > 0) {
-    inferredAssumptions.push(
-      "Every mapped instruction resolves all of its IDL account slots against `[accounts]`, a declared address, a signer seat, a well-known program/sysvar, or the PDA seeds and `has_one` relations its generated `resolve` derives; nothing else was mapped."
-    );
-  }
-  inferredAssumptions.push(
-    "No invariants or `[semantics]` are declared: those need protocol meaning the IDL does not carry. The `/riptide-assess` Skill authors them."
-  );
-
-  const personas =
-    instructions.length === 0
-      ? []
-      : [
-          {
-            slug: DEFAULT_ACTOR_PERSONA.slug,
-            label: DEFAULT_ACTOR_PERSONA.label,
-            actionRateMultiplier: DEFAULT_ACTOR_PERSONA.actionRateMultiplier,
-            actionWeights: Object.fromEntries(
-              instructions.map((instruction) => [instruction.action, 1])
-            )
-          }
-        ];
 
   return {
-    accounts: liveAccounts,
+    accounts,
     instructions,
     unmapped,
-    personas,
-    inferredAssumptions,
+    personas:
+      instructions.length === 0
+        ? []
+        : [
+            {
+              slug: DEFAULT_ACTOR_PERSONA.slug,
+              label: DEFAULT_ACTOR_PERSONA.label,
+              actionRateMultiplier: DEFAULT_ACTOR_PERSONA.actionRateMultiplier,
+              actionWeights: Object.fromEntries(instructions.map((instruction) => [instruction.action, 1]))
+            }
+          ],
+    inferredAssumptions: assumptions(accounts, instructions),
     unsupportedFields
   };
 }
@@ -153,150 +174,190 @@ function unmappedLine(entry: UnmappedInstruction): string {
   return `instruction \`${entry.instruction}\` — ${entry.reason}: ${entry.next}`;
 }
 
-function planAccounts(facts: IdlFacts, unsupported: string[]): DefaultedAccount[] {
-  const byNormalizedName = new Map(
-    facts.accounts.map((account) => [normalizeIdlName(account.name), account])
+function assumptions(accounts: DefaultedAccount[], instructions: DefaultedInstruction[]): string[] {
+  const lines: string[] = [];
+  const sized = accounts.filter((account) => "idlType" in account.holds);
+  if (sized.length > 0) {
+    lines.push(
+      `Account byte sizes are derived from the IDL: ${sized
+        .map((account) => `\`${account.name}\` = ${account.space}`)
+        .join(", ")} (declared \`size\`, else discriminator + the widest encoding of each field).`
+    );
+  }
+  for (const account of accounts) {
+    if (account.evidence === "guessed") lines.push(`GUESSED \`[accounts.${account.name}]\` is ${account.kind}: ${account.basis}.`);
+  }
+  for (const instruction of instructions) {
+    const guesses = instruction.accounts.filter((mapping) => mapping.evidence === "guessed" && mapping.how !== "account");
+    const said = guesses.map((mapping) => `\`${mapping.slot}\` ${GUESS_WORDING[mapping.how]} (${mapping.basis})`);
+    if (instruction.amount !== undefined) said.push(`\`${instruction.amount}\` is the amount a persona sizes (its name)`);
+    if (said.length > 0) lines.push(`GUESSED \`${instruction.name}\`: ${said.join("; ")}.`);
+  }
+  lines.push(
+    "No invariants or `[semantics]` are declared: those need protocol meaning the IDL does not carry. The `/riptide-assess` Skill authors them."
   );
-  // A signer slot is a wallet, not a program-owned data account, even when its
-  // name matches an IDL account type (a `contributor` signer beside a
-  // `Contributor` record), unless it signs only to be created.
-  const slotNames = new Set<string>();
-  const wallets = new Set<string>();
-  for (const instruction of facts.instructions) {
-    for (const slot of instruction.accounts) {
-      if (!slot.signer) slotNames.add(slot.name);
-      else if (!signsAsNewAccount(slot, instruction)) wallets.add(slot.name);
+  return lines;
+}
+
+const GUESS_WORDING: Record<SlotMapping["how"], string> = {
+  actor: "is signed by the persona actor",
+  address: "is at its fixed address",
+  program: "is the well-known program of that name",
+  derived: "is derived",
+  left_out: "is left out",
+  account: "is a declared account"
+};
+
+/**
+ * One `[accounts]` entry per slot name, since an adapter fills a slot by its
+ * name. When instructions put different things in slots of one name, the
+ * reading most of them share wins and the others stay unmapped.
+ */
+function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: string[]) {
+  // A name that signs is a wallet wherever it appears, unless it signs only to be created.
+  const wallets = new Set(
+    facts.instructions.flatMap((instruction) =>
+      instruction.accounts.filter((slot) => slot.signer && !signsForItself(slot, instruction)).map((slot) => slot.name)
+    )
+  );
+  const votes = new Map<string, Map<string, { mapping: SlotMapping; users: string[] }>>();
+  for (const { instruction, accounts } of candidates) {
+    const usable = accounts.withheld === undefined && accounts.problems.length === 0;
+    for (const mapping of accounts.mappings) {
+      if (!mapping.role || wallets.has(mapping.slot)) continue;
+      const slot = votes.get(mapping.slot) ?? new Map<string, { mapping: SlotMapping; users: string[] }>();
+      votes.set(mapping.slot, slot);
+      const vote = slot.get(roleKey(mapping.role)) ?? { mapping, users: [] };
+      // The strongest evidence any instruction gives for this reading stands for it.
+      if (vote.mapping.evidence === "guessed" && mapping.evidence === "proven") vote.mapping = mapping;
+      if (usable) vote.users.push(instruction.name);
+      slot.set(roleKey(mapping.role), vote);
     }
   }
-  for (const name of wallets) slotNames.delete(name);
 
-  const planned: DefaultedAccount[] = [];
-  const rejected = new Set<string>();
-  for (const slot of [...slotNames].sort()) {
-    const idlAccount = byNormalizedName.get(normalizeIdlName(slot));
-    if (!idlAccount) continue;
-
-    const space = accountSpace(idlAccount, facts);
+  const accounts: DefaultedAccount[] = [];
+  const chosen = new Map<string, { key: string; users: string[] }>();
+  const unsized = new Map<string, string>();
+  for (const [name, readings] of [...votes].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const [key, vote] = [...readings].reduce((best, entry) => (entry[1].users.length > best[1].users.length ? entry : best));
+    const { kind, holds } = vote.mapping.role!;
+    const type = "idlType" in holds ? facts.accounts.find((account) => account.name === holds.idlType) : undefined;
+    const space = type ? accountSpace(type, facts) : "decoder" in holds ? DECODER_SPACE[holds.decoder] : 0;
     if (space === undefined) {
-      if (!rejected.has(idlAccount.name)) {
-        rejected.add(idlAccount.name);
-        unsupported.push(
-          `account \`${idlAccount.name}\` — byte size is not derivable from the IDL (dynamically sized or unresolved field types); declare \`[accounts.${slot}].space\` to model it`
-        );
-      }
+      unsized.set(name, type!.name);
+      unsupported.push(
+        `account \`${type!.name}\` — byte size is not derivable from the IDL (dynamically sized or unresolved field types); declare \`[accounts.${name}].space\` to model it`
+      );
       continue;
     }
-
-    planned.push({
-      name: slot,
-      kind: accountKind(idlAccount),
+    chosen.set(name, { key, users: vote.users });
+    accounts.push({
+      name,
+      kind,
       space,
-      idlAccount: idlAccount.name,
-      observations: idlAccount.fields.flatMap((field) => {
-        const type = observationTypeFor(field.type);
-        return type ? [{ field: field.name, type }] : [];
+      holds,
+      evidence: vote.mapping.evidence,
+      basis: vote.mapping.basis,
+      observations: (type?.fields ?? []).flatMap((field) => {
+        const observed = observationTypeFor(field.type);
+        return observed ? [{ field: field.name, type: observed }] : [];
       })
     });
   }
-  return planned;
+
+  return {
+    accounts,
+    /** Why the adapter's entry for this slot name does not fit this instruction. */
+    conflict(mapping: SlotMapping): Array<{ slot: string; reason: string }> {
+      if (!mapping.role) return [];
+      const problem = (reason: string) => [{ slot: mapping.slot, reason }];
+      if (wallets.has(mapping.slot)) return problem("is a wallet that signs in another instruction, and an adapter has one entry per slot name");
+      const type = unsized.get(mapping.slot);
+      if (type) return problem(`holds a \`${type}\`, whose size the IDL does not fix`);
+      const entry = chosen.get(mapping.slot)!;
+      return entry.key === roleKey(mapping.role)
+        ? []
+        : problem(
+            `is ${describeRole(mapping.role)} here but not in ${entry.users.slice(0, 3).map((name) => `\`${name}\``).join(", ")}, and an adapter has one entry per slot name`
+          );
+    }
+  };
 }
 
-/**
- * A data account created at a fresh keypair signs once, for its own creation:
- * written, and beside the signer that pays for it. A wallet signs alone or
- * read-only.
- */
-function signsAsNewAccount(slot: IdlAccountSlot, instruction: IdlInstructionFacts): boolean {
-  return (
-    slot.signer && slot.writable && instruction.accounts.some((other) => other.signer && other.name !== slot.name)
-  );
+function roleKey(role: AccountRole): string {
+  return JSON.stringify([role.kind, Object.entries(role.holds)]);
+}
+
+function describeRole(role: AccountRole): string {
+  const what =
+    "idlType" in role.holds ? `\`${role.holds.idlType}\`` : "decoder" in role.holds ? (role.holds.decoder === "spl_mint" ? "mint" : "token account") : "program";
+  return `${role.kind === "agent" ? "the actor's own" : "a shared"} ${what}`;
 }
 
 function accountSpace(account: IdlAccountFacts, facts: IdlFacts): number | undefined {
   if (account.declaredSize !== undefined) return account.declaredSize;
   if (account.fields.length === 0) return undefined;
-  const body = fixedFieldsSize(account.fields, facts.typeFields);
+  const body = fixedFieldsSize(account.fields, facts);
   if (body === undefined) return undefined;
   return (account.discriminatorLength ?? DEFAULT_DISCRIMINATOR_BYTES) + body;
 }
 
-function accountKind(account: IdlAccountFacts): "agent" | "shared" {
-  const hasOwnerKey = account.fields.some(
-    (field) =>
-      observationTypeFor(field.type) === "pubkey" &&
-      AGENT_OWNER_FIELDS.has(normalizeIdlName(field.name))
-  );
-  return hasOwnerKey ? "agent" : "shared";
-}
+// ---------- args ----------
 
-function planInstructions(
-  facts: IdlFacts,
-  declared: Map<string, DefaultedAccount>
-): { mapped: DefaultedInstruction[]; unmapped: UnmappedInstruction[] } {
-  const mapped: DefaultedInstruction[] = [];
-  const unmapped: UnmappedInstruction[] = [];
+const AMOUNT_WORDS = new Set([
+  "amount", "amounts", "shares", "qty", "quantity", "size", "lamports", "units", "tokens", "liquidity", "margin", "collateral", "assets", "stake"
+]);
+/** A limit, rate, key or time that carries an amount's word is still not one a persona sizes. */
+const NOT_AMOUNT_WORDS = new Set([
+  "min", "max", "minimum", "maximum", "bps", "fee", "fees", "rate", "ratio", "id", "index", "epoch", "slot", "time", "price", "limit", "cap", "expected", "threshold", "multiplier", "factor"
+]);
 
-  for (const instruction of facts.instructions) {
-    const created = instruction.accounts.filter((slot) => slot.signer && declared.has(slot.name));
-    if (created.length > 0) {
-      unmapped.push({
-        instruction: instruction.name,
-        reason: `creates ${created.map((slot) => `\`${slot.name}\``).join(", ")}, which signs with its own new key`,
-        next: "call it in tick-0 setup, signed by that keypair, not as a persona action"
-      });
-      continue;
-    }
-
-    const derived = facts.derivedAccounts.get(instruction.name) ?? new Set<string>();
-    const unresolved = instruction.accounts
-      .filter((slot) => !declared.has(slot.name) && !accountCoveredWithoutBinding(slot, derived))
-      .map((slot) => slot.name);
-    if (unresolved.length > 0) {
-      const types = facts.accounts.map((account) => `\`${account.name}\``);
-      unmapped.push({
-        instruction: instruction.name,
-        reason:
-          `account slot(s) ${unresolved.map((name) => `\`${name}\``).join(", ")} could not be resolved from the IDL` +
-          (types.length > 0
-            ? ` (a slot is matched to the IDL account type of the same name; this IDL's types are ${types.join(", ")})`
-            : ""),
-        next: "declare each under `[accounts]` with its `space`"
-      });
-      continue;
-    }
-
-    const binding = amountBinding(instruction);
-    if (binding === "unsupported") {
-      unmapped.push({
-        instruction: instruction.name,
-        reason: `takes ${instruction.args.length} args (${instruction.args.map((arg) => `\`${arg.name}\``).join(", ")})`,
-        next: 'map it with `amount = "<arg>"` and the other args under `args`, as literals or `"@persona.<name>"` values'
-      });
-      continue;
-    }
-
-    mapped.push({
-      name: instruction.name,
-      action: instruction.name,
-      label: titleize(instruction.name),
-      amount: binding,
-      takes: binding === undefined ? [] : [binding]
-    });
+/** The arg a persona's per-decision size goes into, or what init would have to invent to send the instruction. */
+function planArgs(instruction: IdlInstructionFacts, readsRemaining: boolean): { amount?: string } | { reason: string; next: string } {
+  const { args } = instruction;
+  const amounts = args.filter(isAmount);
+  if (readsRemaining) {
+    return {
+      reason: "its accounts are all known, but its handler also reads `remaining_accounts`, which neither the IDL nor the accounts struct lists",
+      next: `check which ones it needs; if it can do without, add ${mappingLine(instruction, amounts)} to [instructions] with an action and a persona weight for it`
+    };
   }
+  if (args.length === 0) return {};
+  if (args.length === 1 && amounts.length === 1) return { amount: amounts[0]!.path };
 
-  return { mapped, unmapped };
+  const unwritable = args.filter((arg) => typeof arg.type !== "string" && !("option" in arg.type) && !("defined" in arg.type));
+  const names = args.map((arg) => `\`${arg.path}\``).join(", ");
+  if (unwritable.length > 0) {
+    return {
+      reason: `takes ${unwritable.map((arg) => `\`${arg.path}\``).join(", ")}, a list an adapter cannot write`,
+      next: "send it from a hand-authored flow"
+    };
+  }
+  return {
+    reason: args.length === 1 ? `takes ${names}, which is not named like an amount and has no value init can derive` : `takes ${args.length} args (${names})`,
+    next: `choose the values and add ${mappingLine(instruction, amounts)} to [instructions] with an action and a persona weight for it; a value may be \`"@persona.<name>"\``
+  };
 }
 
-/**
- * The IDL arg the runtime binds its per-decision amount to. `undefined`
- * for a no-arg instruction, `"unsupported"` when binding would require
- * inventing a literal for a second arg or for a non-numeric one.
- */
-function amountBinding(instruction: IdlInstructionFacts): string | undefined | "unsupported" {
-  if (instruction.args.length === 0) return undefined;
-  if (instruction.args.length > 1) return "unsupported";
-  const arg = instruction.args[0]!;
-  return isRuntimeAmountType(arg.type) ? arg.name : "unsupported";
+function isAmount(arg: ArgLeaf): boolean {
+  if (!isRuntimeAmountType(arg.type)) return false;
+  const words = arg.path.split(".").at(-1)!.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split("_");
+  return words.some((word) => AMOUNT_WORDS.has(word)) && !words.some((word) => NOT_AMOUNT_WORDS.has(word));
+}
+
+/** The `[instructions]` line that maps it, each value to choose as `<type>`. */
+function mappingLine(instruction: IdlInstructionFacts, amounts: ArgLeaf[]): string {
+  const amount = amounts.length === 1 ? amounts[0] : undefined;
+  const rest = instruction.args.filter((arg) => arg !== amount);
+  const parts = [`action = ${tomlString(instruction.name)}`];
+  if (amount) parts.push(`amount = ${tomlString(amount.path)}`);
+  if (rest.length > 0) parts.push(`args = { ${rest.map((arg) => `${arg.path.includes(".") ? tomlString(arg.path) : tomlKey(arg.path)} = ${placeholder(arg)}`).join(", ")} }`);
+  return `\`${tomlKey(instruction.name)} = { ${parts.join(", ")} }\``;
+}
+
+function placeholder(arg: ArgLeaf): string {
+  if (typeof arg.type === "string") return `<${arg.type}>`;
+  return "option" in arg.type ? '"none"' : "<variant>";
 }
 
 function titleize(name: string): string {
@@ -320,9 +381,10 @@ export function renderDefaultAdapter(input: RenderDefaultAdapterInput): string {
 
   const accountBlocks = plan.accounts
     .map(
-      (account) => `[accounts.${tomlKey(account.name)}]
+      (account) => `# ${account.evidence}: ${account.basis}
+[accounts.${tomlKey(account.name)}]
 kind = "${account.kind}"
-space = ${account.space}`
+space = ${account.space}${holdsLine(account)}`
     )
     .join("\n\n");
 
@@ -330,7 +392,7 @@ space = ${account.space}`
     .map((instruction) => {
       const amount =
         instruction.amount === undefined ? "" : `, amount = ${tomlString(instruction.amount)}`;
-      return `${tomlKey(instruction.name)} = { action = ${tomlString(instruction.action)}${amount} }`;
+      return `# ${instruction.evidence}\n${tomlKey(instruction.name)} = { action = ${tomlString(instruction.action)}${amount} }`;
     })
     .join("\n");
 
@@ -366,9 +428,10 @@ triggers = []`
 
   return `# Riptide adapter for ${programName}.
 #
-# Generated by \`riptide init\` from ${idlRelPath}. Every entry below is
-# derived from a fact the IDL declares; anything Riptide could not derive
-# is recorded under [lineage] rather than left as a comment to notice.
+# Generated by \`riptide init\` from ${idlRelPath} and, when it is there, the
+# program's source. An entry marked "proven" is declared by one of them; one
+# marked "guessed" was read into a name, so check it before relying on a run.
+# [lineage] records every guess, and everything left out with its next step.
 #
 # What a run over this adapter produces is simulation evidence over the
 # inputs declared here — a bounded result, not a safety conclusion.
@@ -397,12 +460,38 @@ ${personaBlocks}${personaBlocks.length > 0 ? "\n\n" : ""}[lineage]
 idl_source = ${tomlString(idlRelPath)}
 generator = "riptide init (IDL defaults)"
 inferred_assumptions = [
-${plan.inferredAssumptions.map((line) => `  ${tomlString(line)},`).join("\n")}
+${lineageEntries(plan.inferredAssumptions)}
 ]
 unsupported_fields = [
-${plan.unsupportedFields.map((line) => `  ${tomlString(line)},`).join("\n")}
+${lineageEntries(plan.unsupportedFields)}
 ]
 `;
+}
+
+/** One entry per line, or several for a line longer than the schema takes in one. */
+function lineageEntries(lines: string[]): string {
+  return lines
+    .flatMap((line) => {
+      const entries: string[] = [];
+      let entry = "";
+      for (const word of line.split(" ")) {
+        if (Buffer.byteLength(`${entry} ${word}`) > ADAPTER_LINEAGE_TEXT_MAX_LEN) {
+          entries.push(entry);
+          entry = `(continued) ${word}`;
+        } else entry = entry === "" ? word : `${entry} ${word}`;
+      }
+      return [...entries, entry];
+    })
+    .map((entry) => `  ${tomlString(entry)},`)
+    .join("\n");
+}
+
+/** What the account holds, when its name alone does not say. */
+function holdsLine(account: DefaultedAccount): string {
+  const { holds } = account;
+  if ("address" in holds) return `\naddress = ${tomlString(holds.address)}`;
+  if ("decoder" in holds) return `\ndecoder = ${tomlString(holds.decoder)}`;
+  return normalizeIdlName(holds.idlType) === normalizeIdlName(account.name) ? "" : `\nidl_type = ${tomlString(holds.idlType)}`;
 }
 
 function tomlString(value: string): string {

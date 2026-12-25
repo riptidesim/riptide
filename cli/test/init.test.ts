@@ -661,14 +661,15 @@ test("init: an account the IDL gives an empty discriminator is its struct alone;
   assert.equal(await space({}), 48);
 });
 
-test("init: a slot no IDL account type is named after is reported, with the types there are", async () => {
+test("init: a slot nothing identifies is reported, with the account types there are", async () => {
   const cwd = await mkTempRepo();
   await writeArtifacts(cwd, [{ soName: "native_vault", idl: nativeVaultIdl({ discriminator: [] }, "user_vault") }]);
   const stderr = await captureStderr(async () => {
     assert.equal(await runInit({ force: false, dir: cwd }), 0);
   });
   assert.match(stderr, /declares no instructions Riptide can map by itself/);
-  assert.match(stderr, /instruction `deposit` — account slot\(s\) `user_vault` could not be resolved from the IDL \(a slot is matched to the IDL account type of the same name; this IDL's types are `Vault`\)/);
+  assert.match(stderr, /instruction `deposit` — account slot\(s\) `user_vault` could not be resolved \(`user_vault` has no seeds, relation, fixed address or type/);
+  assert.match(stderr, /`idl_type` when it holds one of `Vault`/);
 });
 
 function keypairPoolIdl(poolSeat: Record<string, unknown>, swapArgs = ["amount_in"]): unknown {

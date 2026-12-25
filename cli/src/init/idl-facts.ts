@@ -11,6 +11,7 @@
 
 import { readFileSync } from "node:fs";
 
+import { argLeavesFromRawIdl, type ArgLeaf } from "../sim/arg-leaves.js";
 import { flattenIdlAccounts } from "../sim/instruction-accounts.js";
 import { derivedAccountsFromRawIdl, type DerivedAccounts } from "../sim/account-coverage.js";
 
@@ -20,17 +21,27 @@ export interface IdlAccountSlot {
   writable: boolean;
   optional: boolean;
   address?: string;
+  /** Accounts whose stored field of this account's name must equal its address (`has_one`). */
+  relations: string[];
+  /** PDA seeds, when the IDL declares them. */
+  seeds?: IdlSeed[];
+  /** The PDA belongs to another program. */
+  foreignPda: boolean;
 }
 
-export interface IdlArg {
-  name: string;
-  type: unknown;
-}
+export type IdlSeed =
+  | { kind: "const" }
+  | { kind: "arg" }
+  /** `path` is an account, or a field one stores; `type` is that account's type. */
+  | { kind: "account"; path: string; type?: string }
+  | { kind: "unknown" };
 
 export interface IdlInstructionFacts {
   name: string;
-  args: IdlArg[];
+  /** Every value the args are made of, args structs opened up. */
+  args: ArgLeaf[];
   accounts: IdlAccountSlot[];
+  returns: boolean;
 }
 
 export interface IdlFieldFacts {
@@ -52,6 +63,8 @@ export interface IdlFacts {
   accounts: IdlAccountFacts[];
   /** Struct field layouts by normalized type name, for size resolution. */
   typeFields: Map<string, IdlFieldFacts[]>;
+  /** Each enum's variants, as the types of their fields. */
+  enumVariants: Map<string, unknown[][]>;
   /** Per instruction, the accounts the generated `resolve` derives. */
   derivedAccounts: DerivedAccounts;
 }
@@ -59,8 +72,9 @@ export interface IdlFacts {
 /** Anchor's default account discriminator width, used when the IDL omits one. */
 export const DEFAULT_DISCRIMINATOR_BYTES = 8;
 
+/** `vault_state` and `VaultState` name the same IDL item. */
 export function normalizeIdlName(value: string): string {
-  return value.replace(/-/g, "_").toLowerCase();
+  return value.replace(/[_-]/g, "").toLowerCase();
 }
 
 export function readIdlFacts(idlPath: string): IdlFacts | undefined {
@@ -78,11 +92,14 @@ export function collectIdlFacts(parsed: unknown): IdlFacts | undefined {
   if (!root) return undefined;
 
   const typeFields = new Map<string, IdlFieldFacts[]>();
+  const enumVariants = new Map<string, unknown[][]>();
   for (const entry of array(root.types)) {
     const type = record(entry);
     const name = nonEmptyString(type?.name);
     if (!type || !name) continue;
-    typeFields.set(normalizeIdlName(name), fieldFacts(type));
+    const shape = record(type.type);
+    if (shape?.kind === "enum") enumVariants.set(normalizeIdlName(name), array(shape.variants).map(variantTypes));
+    else typeFields.set(normalizeIdlName(name), fieldFacts(type));
   }
 
   const accounts: IdlAccountFacts[] = [];
@@ -100,6 +117,7 @@ export function collectIdlFacts(parsed: unknown): IdlFacts | undefined {
     });
   }
 
+  const leaves = argLeavesFromRawIdl(parsed);
   const instructions: IdlInstructionFacts[] = [];
   for (const entry of array(root.instructions)) {
     const instruction = record(entry);
@@ -107,12 +125,9 @@ export function collectIdlFacts(parsed: unknown): IdlFacts | undefined {
     if (!instruction || !name) continue;
     instructions.push({
       name,
-      args: array(instruction.args).flatMap((raw): IdlArg[] => {
-        const arg = record(raw);
-        const argName = nonEmptyString(arg?.name);
-        return arg && argName ? [{ name: argName, type: arg.type }] : [];
-      }),
-      accounts: accountSlots(array(instruction.accounts))
+      args: leaves.get(name) ?? [],
+      accounts: accountSlots(array(instruction.accounts)),
+      returns: instruction.returns !== undefined
     });
   }
 
@@ -121,7 +136,7 @@ export function collectIdlFacts(parsed: unknown): IdlFacts | undefined {
   }
 
   return accounts.length > 0 || instructions.length > 0
-    ? { instructions, accounts, typeFields, derivedAccounts: derivedAccountsFromRawIdl(parsed) }
+    ? { instructions, accounts, typeFields, enumVariants, derivedAccounts: derivedAccountsFromRawIdl(parsed) }
     : undefined;
 }
 
@@ -131,22 +146,35 @@ function accountSlots(entries: unknown[]): IdlAccountSlot[] {
     signer: entry.signer === true || entry.isSigner === true,
     writable: entry.writable === true || entry.isMut === true,
     optional: entry.optional === true || entry.isOptional === true,
-    address: nonEmptyString(entry.address) ?? undefined
+    address: nonEmptyString(entry.address) ?? undefined,
+    relations: array(entry.relations).filter((name): name is string => typeof name === "string"),
+    seeds: Array.isArray(record(entry.pda)?.seeds) ? array(record(entry.pda)!.seeds).map(seedFacts) : undefined,
+    foreignPda: record(entry.pda)?.program !== undefined
   }));
 }
 
+function seedFacts(raw: unknown): IdlSeed {
+  const seed = record(raw);
+  if (seed?.kind === "const" || seed?.kind === "arg") return { kind: seed.kind };
+  const path = nonEmptyString(seed?.path);
+  if (seed?.kind !== "account" || !path) return { kind: "unknown" };
+  const type = nonEmptyString(seed.account);
+  return { kind: "account", path, ...(type ? { type } : {}) };
+}
+
+/** Deeper than any real layout: only a type that contains itself reaches it. */
+const MAX_TYPE_DEPTH = 64;
+
+type TypeTables = Pick<IdlFacts, "typeFields" | "enumVariants">;
+
 /**
- * Byte size of an IDL type when Borsh encodes it at a fixed width.
- * Returns `undefined` for anything variable-length (`vec`, `string`,
- * `bytes`) or unresolvable (`defined` types with no struct declaration,
- * enums), because a fixed allocation for those would be an invention.
+ * The bytes Anchor allots an IDL type: an option with its value, an enum with
+ * its largest variant. Undefined for anything variable-length (`vec`,
+ * `string`, `bytes`) or undeclared, because a fixed allocation for those would
+ * be an invention.
  */
-export function fixedTypeSize(
-  type: unknown,
-  typeFields: Map<string, IdlFieldFacts[]>,
-  depth = 0
-): number | undefined {
-  if (depth > 8) return undefined;
+export function fixedTypeSize(type: unknown, tables: TypeTables, depth = 0): number | undefined {
+  if (depth > MAX_TYPE_DEPTH) return undefined;
 
   if (typeof type === "string") return scalarSize(type);
 
@@ -156,40 +184,48 @@ export function fixedTypeSize(
   if ("array" in shape) {
     const spec = array(shape.array);
     if (spec.length !== 2) return undefined;
-    const element = fixedTypeSize(spec[0], typeFields, depth + 1);
+    const element = fixedTypeSize(spec[0], tables, depth + 1);
     const count = positiveInteger(spec[1]) ?? (spec[1] === 0 ? 0 : undefined);
     if (element === undefined || count === undefined) return undefined;
     return element * count;
   }
 
   if ("option" in shape || "coption" in shape) {
-    const inner = fixedTypeSize("option" in shape ? shape.option : shape.coption, typeFields, depth + 1);
+    const inner = fixedTypeSize("option" in shape ? shape.option : shape.coption, tables, depth + 1);
     return inner === undefined ? undefined : 1 + inner;
   }
 
   if ("defined" in shape) {
     const name = definedTypeName(shape.defined);
     if (!name) return undefined;
-    const fields = typeFields.get(normalizeIdlName(name));
-    if (!fields) return undefined;
-    return fixedFieldsSize(fields, typeFields, depth + 1);
+    const variants = tables.enumVariants.get(normalizeIdlName(name));
+    if (variants) {
+      const sizes = variants.map((types) => totalSize(types, tables, depth + 1));
+      return sizes.length > 0 && sizes.every((size) => size !== undefined) ? 1 + Math.max(...sizes) : undefined;
+    }
+    const fields = tables.typeFields.get(normalizeIdlName(name));
+    return fields && fixedFieldsSize(fields, tables, depth + 1);
   }
 
   return undefined;
 }
 
-export function fixedFieldsSize(
-  fields: IdlFieldFacts[],
-  typeFields: Map<string, IdlFieldFacts[]>,
-  depth = 0
-): number | undefined {
+export function fixedFieldsSize(fields: IdlFieldFacts[], tables: TypeTables, depth = 0): number | undefined {
+  return totalSize(fields.map((field) => field.type), tables, depth + 1);
+}
+
+function totalSize(types: unknown[], tables: TypeTables, depth: number): number | undefined {
   let total = 0;
-  for (const field of fields) {
-    const size = fixedTypeSize(field.type, typeFields, depth + 1);
+  for (const type of types) {
+    const size = fixedTypeSize(type, tables, depth);
     if (size === undefined) return undefined;
     total += size;
   }
   return total;
+}
+
+function variantTypes(raw: unknown): unknown[] {
+  return array(record(raw)?.fields).map((field) => record(field)?.type ?? field);
 }
 
 /** Riptide observation type for a declared scalar IDL field type. */
