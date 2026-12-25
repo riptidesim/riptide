@@ -621,3 +621,39 @@ pub struct Tune<'info> {
   );
   assert.match(unmapped(json, "tune").reason, /signer `owner` is limited by a constraint init cannot follow \(`crate::admin::ID`\)/);
 });
+
+test("one slot name for token accounts of two mints is two accounts", async () => {
+  const move = (name: string, mint: string) => ({
+    name,
+    discriminator: [name.length],
+    accounts: [{ name: "owner", signer: true }, { name: "owner_tokens", writable: true }, { name: "bank_vault", writable: true }, { name: mint }],
+    args: [u64("amount")]
+  });
+  const struct = (name: string, mint: string) => `
+#[derive(Accounts)]
+pub struct ${name}<'info> {
+    pub owner: Signer<'info>,
+    #[account(mut, token::mint = ${mint}, token::authority = owner)]
+    pub owner_tokens: Account<'info, TokenAccount>,
+    #[account(mut)]
+    pub bank_vault: Account<'info, TokenAccount>,
+    pub ${mint}: Account<'info, Mint>,
+}`;
+  const names = [["stake", "gem_mint"], ["unstake", "gem_mint"], ["deposit", "usdc_mint"]] as const;
+  const camel = (name: string) => name[0]!.toUpperCase() + name.slice(1);
+  const { json } = await init(
+    {
+      instructions: names.map(([name, mint]) => move(name, mint)),
+      accounts: [],
+      types: []
+    },
+    `
+#[program]
+pub mod bank {
+${names.map(([name]) => `    pub fn ${name}(ctx: Context<${camel(name)}>, amount: u64) -> Result<()> { Ok(()) }`).join("\n")}
+}
+${names.map(([name, mint]) => struct(camel(name), mint)).join("\n")}`
+  );
+  assert.deepEqual([...json.mapped_instructions].sort(), ["stake", "unstake"]);
+  assert.match(unmapped(json, "deposit").reason, /`owner_tokens` is a token account for `usdc_mint` here but for `gem_mint` in `stake`, `unstake`/);
+});

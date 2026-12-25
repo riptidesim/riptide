@@ -24,6 +24,8 @@ export interface AccountRole {
   kind: "agent" | "shared";
   /** The IDL account type held, or an SPL preset, or a fixed address. */
   holds: { idlType: string } | { decoder: "spl_token_account" | "spl_mint" } | { address: string };
+  /** For a token account, the mint the source names, and the authority of a shared one. */
+  token?: { mint?: string; authority?: string };
 }
 
 export interface SlotMapping {
@@ -197,10 +199,20 @@ export class AccountEvidence {
   }
 
   private tokenAccount(slot: IdlAccountSlot, instruction: IdlInstructionFacts, field: AnchorAccountField): SlotMapping | SlotProblem {
-    const token = (kind: AccountRole["kind"], evidence: Evidence, basis: string): SlotMapping =>
-      role(slot, { kind, holds: { decoder: "spl_token_account" } }, evidence, basis);
-
     const owner = this.tiesOf(instruction, `${slot.name}.owner`)[0]?.other;
+    const mint = this.tiesOf(instruction, `${slot.name}.mint`)[0]?.other;
+    const token = (kind: AccountRole["kind"], evidence: Evidence, basis: string): SlotMapping =>
+      role(
+        slot,
+        {
+          kind,
+          holds: { decoder: "spl_token_account" },
+          token: { ...(mint ? { mint: lastName(mint) } : {}), ...(owner && kind === "shared" ? { authority: lastName(owner) } : {}) }
+        },
+        evidence,
+        basis
+      );
+
     const stored = this.tiesOf(instruction, slot.name).find(({ other }) => other.includes("."))?.other;
     const holder = owner ?? stored;
     if (holder !== undefined) {
@@ -536,6 +548,11 @@ function lookup<T>(map: ReadonlyMap<string, T>, name: string): T | undefined {
 
 function sameName(left: string, right: string): boolean {
   return normalizeIdlName(left) === normalizeIdlName(right);
+}
+
+/** `usdc_mint` for `config.usdc_mint`: the key an account stores under the name another passes it by. */
+function lastName(path: string): string {
+  return path.split(".").at(-1)!;
 }
 
 function base(path: string): string {

@@ -114,7 +114,7 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
         reason: `account slot(s) ${problems.map(({ slot }) => `\`${slot}\``).join(", ")} could not be resolved (${problems
           .map(({ slot, reason }) => `\`${slot}\` ${reason}`)
           .join("; ")})`,
-        next:
+        next: accounts.problems.length === 0 ? "send it from a hand-authored flow, or map it in place of the instructions it disagrees with" :
           "once you know what each is, declare it under `[accounts]` with its `kind` and `space`" +
           (types.length > 0 ? `, and \`idl_type\` when it holds one of ${types.length > 5 ? "the IDL's account types" : types.join(", ")}` : "")
       });
@@ -235,23 +235,32 @@ function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: stri
       instruction.accounts.filter((slot) => slot.signer && !signsForItself(slot, instruction)).map((slot) => slot.name)
     )
   );
-  const votes = new Map<string, Map<string, { mapping: SlotMapping; users: string[] }>>();
+  interface Vote {
+    mapping: SlotMapping;
+    users: string[];
+    /** Per instruction, which token account it wants here. */
+    tokens: Array<{ user: string } & NonNullable<AccountRole["token"]>>;
+  }
+  const votes = new Map<string, Map<string, Vote>>();
   for (const { instruction, accounts } of candidates) {
     const usable = accounts.withheld === undefined && accounts.problems.length === 0;
     for (const mapping of accounts.mappings) {
       if (!mapping.role || wallets.has(mapping.slot)) continue;
-      const slot = votes.get(mapping.slot) ?? new Map<string, { mapping: SlotMapping; users: string[] }>();
+      const slot = votes.get(mapping.slot) ?? new Map<string, Vote>();
       votes.set(mapping.slot, slot);
-      const vote = slot.get(roleKey(mapping.role)) ?? { mapping, users: [] };
+      const vote = slot.get(roleKey(mapping.role)) ?? { mapping, users: [], tokens: [] };
       // The strongest evidence any instruction gives for this reading stands for it.
       if (vote.mapping.evidence === "guessed" && mapping.evidence === "proven") vote.mapping = mapping;
-      if (usable) vote.users.push(instruction.name);
+      if (usable) {
+        vote.users.push(instruction.name);
+        vote.tokens.push({ user: instruction.name, ...mapping.role.token });
+      }
       slot.set(roleKey(mapping.role), vote);
     }
   }
 
   const accounts: DefaultedAccount[] = [];
-  const chosen = new Map<string, { key: string; users: string[] }>();
+  const chosen = new Map<string, { key: string; users: string[]; token: { mint?: Common; authority?: Common } }>();
   const unsized = new Map<string, string>();
   for (const [name, readings] of [...votes].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const [key, vote] = [...readings].reduce((best, entry) => (entry[1].users.length > best[1].users.length ? entry : best));
@@ -265,7 +274,7 @@ function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: stri
       );
       continue;
     }
-    chosen.set(name, { key, users: vote.users });
+    chosen.set(name, { key, users: vote.users, token: { mint: mostNamed(vote.tokens, "mint"), authority: mostNamed(vote.tokens, "authority") } });
     accounts.push({
       name,
       kind,
@@ -290,13 +299,41 @@ function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: stri
       const type = unsized.get(mapping.slot);
       if (type) return problem(`holds a \`${type}\`, whose size the IDL does not fix`);
       const entry = chosen.get(mapping.slot)!;
-      return entry.key === roleKey(mapping.role)
-        ? []
-        : problem(
-            `is ${describeRole(mapping.role)} here but not in ${entry.users.slice(0, 3).map((name) => `\`${name}\``).join(", ")}, and an adapter has one entry per slot name`
+      if (entry.key !== roleKey(mapping.role)) {
+        return problem(`is ${describeRole(mapping.role)} here but not in ${someNames(entry.users)}, and an adapter has one entry per slot name`);
+      }
+      // Two token accounts of different mints are two addresses, whatever they are called.
+      for (const [part, relation] of [["mint", "for"], ["authority", "of"]] as const) {
+        const here = mapping.role.token?.[part];
+        const common = entry.token[part];
+        if (here !== undefined && common !== undefined && here !== common.name) {
+          return problem(
+            `is a token account ${relation} \`${here}\` here but ${relation} \`${common.name}\` in ${someNames(common.users)}, and an adapter has one entry per slot name`
           );
+        }
+      }
+      return [];
     }
   };
+}
+
+interface Common {
+  name: string;
+  users: string[];
+}
+
+/** The mint, or the authority, most instructions name for a slot; the first on a tie. */
+function mostNamed(tokens: Array<{ user: string; mint?: string; authority?: string }>, part: "mint" | "authority"): Common | undefined {
+  const named = new Map<string, string[]>();
+  for (const token of tokens) {
+    const name = token[part];
+    if (name !== undefined) named.set(name, [...(named.get(name) ?? []), token.user]);
+  }
+  return [...named].map(([name, users]) => ({ name, users })).reduce<Common | undefined>((best, entry) => (best && best.users.length >= entry.users.length ? best : entry), undefined);
+}
+
+function someNames(names: string[]): string {
+  return names.slice(0, 3).map((name) => `\`${name}\``).join(", ");
 }
 
 function roleKey(role: AccountRole): string {
