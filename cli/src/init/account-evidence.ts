@@ -260,9 +260,9 @@ export class AccountEvidence {
       if (!readable && signers.length === 1 && !SERVICE_NAME.test(actor!)) {
         return { kind: "agent", evidence: "guessed", basis: `it stores an \`${owner}\` and one account signs` };
       }
-      // The usual name for a seat the owner or their session key fills.
-      if (actor === "authority" && usage.perUser) {
-        return { kind: "agent", evidence: "guessed", basis: `it stores an \`${owner}\`, and \`authority\` signs for one` };
+      const delegate = actor === "authority" && usage.perUser ? this.storedDelegate(instruction) : undefined;
+      if (delegate) {
+        return { kind: "agent", evidence: "guessed", basis: `it stores an \`${owner}\`, and \`authority\` is the owner or the key in \`${delegate}\`` };
       }
       return { reason: `is a \`${type.name}\` that stores its \`${owner}\`, and nothing ties it to a signer: whose is not declared` };
     }
@@ -272,6 +272,17 @@ export class AccountEvidence {
       evidence: seeded ? "proven" : "guessed",
       basis: seeded ? "no signer or owner is in its seeds" : `\`${type.name}\` stores no owner init recognizes`
     };
+  }
+
+  /** Where an account of this instruction that has an owner also stores a key that acts for them. */
+  private storedDelegate(instruction: IdlInstructionFacts): string | undefined {
+    for (const slot of instruction.accounts) {
+      const type = this.dataType(instruction, slot)?.type;
+      const keys = type ? pubkeyFields(type) : [];
+      const delegate = keys.find((field) => /(^|_)(session|delegate|delegated)(_|$)/.test(field));
+      if (delegate && keys.some((field) => field !== delegate && OWNER_FIELDS.has(field))) return `${slot.name}.${delegate}`;
+    }
+    return undefined;
   }
 
   /** Whose the account in `slot` is, following it to the signer or to shared state. */
@@ -364,24 +375,20 @@ export class AccountEvidence {
   // ---------- instructions no persona may send ----------
 
   private privilegedSigner(instruction: IdlInstructionFacts): { reason: string; next: string } | undefined {
+    const tied = this.trustedKey(instruction);
+    if (tied) {
+      return {
+        reason: `signer \`${tied.signer}\` must be the key \`${tied.key}\` stores, which is not every actor's`,
+        next: `${SETUP_NEXT}, signed with that key`
+      };
+    }
     for (const signer of instruction.accounts.filter((slot) => slot.signer && !slot.optional)) {
-      let own = false;
-      for (const holder of instruction.accounts) {
-        if (holder === signer) continue;
-        if (seedsNaming(holder, signer.name)) own = true;
-        // Anyone can own a token account: it neither restricts the signer nor vouches for it.
-        if (this.field(instruction, holder.name)?.token) continue;
-        const type = this.dataType(instruction, holder)?.type;
-        for (const field of this.storedKeyTies(instruction, holder.name, signer.name)) {
-          if (type && (seedsNaming(holder, signer.name) || this.ownsByField(type, field))) own = true;
-          else {
-            return {
-              reason: `signer \`${signer.name}\` must be the key \`${holder.name}.${field}\` stores, which is not every actor's`,
-              next: `${SETUP_NEXT}, signed with that key`
-            };
-          }
-        }
-      }
+      const own = instruction.accounts.some(
+        (holder) =>
+          holder !== signer &&
+          (seedsNaming(holder, signer.name) ||
+            (!this.field(instruction, holder.name)?.token && this.storedKeyTies(instruction, holder.name, signer.name).length > 0))
+      );
       const rule = this.unreadRule(instruction, signer.name);
       if (rule) {
         return {
@@ -389,11 +396,39 @@ export class AccountEvidence {
           next: `${SETUP_NEXT}, or map it if every actor meets that constraint`
         };
       }
+      // The same seat elsewhere: its handler may make the check its struct does not.
+      const elsewhere = own || !(PRIVILEGED_NAME.test(signer.name) || /(^|_)authority(_|$)/.test(signer.name))
+        ? undefined
+        : this.facts.instructions
+            .map((other) => ({ other, trusted: this.trustedKey(other) }))
+            .find(({ trusted }) => trusted?.signer === signer.name);
+      if (elsewhere) {
+        return {
+          reason: `signer \`${signer.name}\` must be the key \`${elsewhere.trusted!.key}\` stores in \`${elsewhere.other.name}\`, so likely here too`,
+          next: `${SETUP_NEXT}, or map it if any signer may send it`
+        };
+      }
       if (!own && PRIVILEGED_NAME.test(signer.name)) {
         return {
           reason: `signer \`${signer.name}\` is named like a key the program trusts, and nothing in the IDL${this.fields(instruction) ? " or the accounts struct" : ""} says who may sign`,
           next: `${SETUP_NEXT}, or map it if any signer may send it`
         };
+      }
+    }
+    return undefined;
+  }
+
+  /** A signer that must be a key shared state stores, and where it is stored. */
+  private trustedKey(instruction: IdlInstructionFacts): { signer: string; key: string } | undefined {
+    for (const signer of instruction.accounts.filter((slot) => slot.signer && !slot.optional)) {
+      for (const holder of instruction.accounts) {
+        // Anyone can own a token account: it neither restricts the signer nor vouches for it.
+        if (holder === signer || this.field(instruction, holder.name)?.token) continue;
+        const type = this.dataType(instruction, holder)?.type;
+        const field = this.storedKeyTies(instruction, holder.name, signer.name).find(
+          (stored) => !(type && (seedsNaming(holder, signer.name) || this.ownsByField(type, stored)))
+        );
+        if (field) return { signer: signer.name, key: `${holder.name}.${field}` };
       }
     }
     return undefined;

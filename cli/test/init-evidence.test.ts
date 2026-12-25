@@ -434,7 +434,7 @@ const DELEGATE_IDL = {
     }
   ],
   accounts: [{ name: "Ledger", discriminator: DISCRIMINATOR }],
-  types: [{ name: "Ledger", type: { kind: "struct", fields: [{ name: "owner", type: "pubkey" }, u64("total")] } }]
+  types: [{ name: "Ledger", type: { kind: "struct", fields: [{ name: "owner", type: "pubkey" }, { name: "session_key", type: "pubkey" }, u64("total")] } }]
 };
 const DELEGATE_RS = `
 #[program]
@@ -464,13 +464,18 @@ pub struct Collect<'info> {
 }
 `;
 
-test("an `authority` is guessed to act on its own per-user account, and any other caller is not", async () => {
+test("an `authority` is guessed to act for an owner whose account stores a session key, and only then", async () => {
   const { json, toml } = await init(DELEGATE_IDL, DELEGATE_RS);
   assert.equal(toml.accounts.ledger?.kind, "agent");
   const ledger = slotOf(json, "spend", "ledger")!;
   assert.equal(ledger.evidence, "guessed");
-  assert.match(ledger.basis, /`authority` signs/);
+  assert.match(ledger.basis, /`ledger\.session_key`/);
   assert.match(unmapped(json, "collect").reason, /`ledger` is a `Ledger` that stores its `owner`/);
+
+  // Without one, `authority` may as well be the program's admin.
+  const keyless = structuredClone(DELEGATE_IDL);
+  keyless.types[0]!.type.fields.splice(1, 1);
+  assert.match(unmapped((await init(keyless, DELEGATE_RS)).json, "spend").reason, /`ledger` is a `Ledger` that stores its `owner`/);
 });
 
 test("nothing read from the IDL alone is called proven for the whole instruction", async () => {
@@ -558,4 +563,40 @@ ${struct("Take", "vault_ata")}`
   assert.match(gap, /same account as `vault_tokens`/);
   assert.match(gap, /`found` creates it/);
   assert.doesNotMatch(gap, /never creates it/);
+});
+
+test("an authority another instruction ties to a stored key is not any actor here either", async () => {
+  const accounts = (config: object) => [{ name: "config_authority", signer: true }, { name: "config", writable: true, ...config }];
+  const idl = {
+    instructions: [
+      { name: "set_rate", discriminator: [1], accounts: accounts({}), args: [] },
+      // Its handler compares the key, which neither the IDL nor the struct shows.
+      { name: "halt", discriminator: [2], accounts: accounts({}), args: [] }
+    ],
+    accounts: [{ name: "Config", discriminator: DISCRIMINATOR }],
+    types: [{ name: "Config", type: { kind: "struct", fields: [{ name: "authority", type: "pubkey" }, u64("rate")] } }]
+  };
+  const { json } = await init(
+    idl,
+    `
+#[program]
+pub mod bank {
+    pub fn set_rate(ctx: Context<SetRate>) -> Result<()> { Ok(()) }
+    pub fn halt(ctx: Context<Halt>) -> Result<()> { Ok(()) }
+}
+#[derive(Accounts)]
+pub struct SetRate<'info> {
+    #[account(address = config.authority)]
+    pub config_authority: Signer<'info>,
+    #[account(mut)]
+    pub config: Account<'info, Config>,
+}
+#[derive(Accounts)]
+pub struct Halt<'info> {
+    pub config_authority: Signer<'info>,
+    #[account(mut)]
+    pub config: Account<'info, Config>,
+}`
+  );
+  assert.match(unmapped(json, "halt").reason, /signer `config_authority` must be the key `config\.authority` stores in `set_rate`/);
 });
