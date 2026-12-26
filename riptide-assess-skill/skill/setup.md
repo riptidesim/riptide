@@ -399,12 +399,13 @@ Every key a trigger compares must be observed. Declare it read from an
 account and the generated sim reads it, with no Rust: `[observations.vault_a]
 type = "uint", from = "vault.amount"` reads the `vault` role's `amount` through
 its decoder or the IDL layout. A per-actor role (`kind = "agent"`) reads the
-deciding actor's own account, and so does a shared role the recipe binds:
-the account the actor's `[[genesis.bindings]]` give that slot, else the
-export. Bind that slot for every actor whose trigger reads it: `generate`
-warns about actors left reading the export, which may be another actor's
-account, and when an actor's bindings name two accounts for it the
-observation is unavailable. While an account does not exist (never
+deciding actor's own account. A role the recipe binds, per actor or shared,
+reads the account that actor's own actions are sent: the one its
+`[[genesis.bindings]]` give the slot, else the export. Bind a shared role's
+slot for every actor whose trigger reads it: `generate` warns about actors
+left reading the export, which may be another actor's account. When an actor's
+actions are sent two different accounts for the role, the observation is
+unavailable, and `generate` names them. While an account does not exist (never
 created, or closed) its observation is unavailable and no trigger on it
 fires; add `missing = "zero"` when a missing account means 0, as a token
 balance does.

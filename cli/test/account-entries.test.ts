@@ -215,7 +215,7 @@ test("a recipe binding overrides the entry for its actor, as it overrides the en
     const { adapter } = await load({ account_entries: { owner_tokens: entry } }, recipe([bindOwnerTokens("deposit", "ben")]));
     assert.match(
       renderExecutor(adapter, IDL),
-      new RegExp(`match self\\.bindings\\.get\\(actor, "deposit", "owner_tokens"\\) \\{\\s+Some\\(bound\\) => bound,\\s+None => \\*self\\.${entry}\\.get\\(actor\\)`)
+      new RegExp(`owner_tokens: sent_account\\(&self\\.bindings, actor, "deposit", "owner_tokens", self\\.${entry}\\.get\\(actor\\)`)
     );
   }
 });
@@ -232,8 +232,9 @@ test("an observation of an entry reads what the bindings of its own slots give t
   // Two accounts for one slot name, but one for each entry: neither is ambiguous.
   assert.deepEqual(ambiguouslyBoundObservations(adapter, IDL), []);
   const executor = renderExecutor(adapter, IDL);
-  assert.match(executor, /sim\.bindings\.one_of\(actor, &\[\("deposit", "owner_tokens"\)\]\)/);
-  assert.match(executor, /sim\.bindings\.one_of\(actor, &\[\("stake", "owner_tokens"\)\]\)/);
+  for (const [entry, instruction] of [["owner_usdc", "deposit"], ["owner_tokens", "stake"]]) {
+    assert.match(executor, new RegExp(`let obs_${entry}_seats: \\[&\\[\\(&str, &str\\)\\]; 2\\] = \\[\\s+&\\[\\("${instruction}", "owner_tokens"\\)\\]`));
+  }
 });
 
 test("a drafted recipe names the steps to choose from when two create an account of one name", async () => {
@@ -258,4 +259,45 @@ test("a drafted recipe names the steps to choose from when two create an account
     const decision = draft.decisions.find((entry) => entry.startsWith("[accounts].owner_usdc: "));
     for (const choice of ["`@open_usdc.owner_tokens`", "`@open_gem.owner_tokens`"]) assert.ok(decision?.includes(choice), draft.decisions.join("\n"));
   }
+});
+
+const observed = (deposit: Record<string, unknown>, bindings: unknown[], extra: Record<string, unknown> = {}) =>
+  load(deposit, {
+    observations: { total: "uint", usdc: { type: "uint", from: "owner_usdc.amount" }, gem: { type: "uint", from: "owner_tokens.amount" } },
+    ...recipe(bindings),
+    ...extra
+  });
+
+test("an actor's override of its own entry changes what the actor observes, as it changes what is sent", async () => {
+  // Ana deposits from a second USDC account: a balance read from her usual one would be one she never spends.
+  const { adapter } = await observed({ account_entries: { owner_tokens: "owner_usdc" } }, [bindOwnerTokens("deposit", "ben")]);
+  const executor = renderExecutor(adapter, IDL);
+  const sent = /owner_tokens: (sent_account\(&self\.bindings, actor, "deposit", "owner_tokens", self\.owner_usdc\.get\(actor\)\.copied\(\)\))/;
+  assert.match(executor, sent);
+  // One function decides both: the observation asks it about the same seat, for each actor.
+  assert.match(executor, /fn watched_account\([\s\S]*?sent_account\(bindings, actor, instruction, slot, export\)/);
+  assert.match(executor, /let obs_owner_usdc[\s\S]*?\[\s*&\[\("deposit", "owner_tokens"\)\],\s*&\[\("deposit", "owner_tokens"\)\],?\s*\][\s\S]*?sim\.accounts\.owner_usdc\.try_agent\(idx\)/);
+  // The entry no binding overrides is read from its export alone.
+  assert.match(executor, /let obs_owner_tokens: BTreeMap<String, Pubkey> =/);
+  assert.deepEqual(ambiguouslyBoundObservations(adapter, IDL), []);
+});
+
+test("an entry an actor overrides in one instruction and not in another has no one balance to observe", async () => {
+  const exported = [{ role: "owner_usdc", from: "@usdc_ata[$actor]", per_actor: true }];
+  const withExport = async (account: string) => {
+    const { adapter } = await observed({ account_entries: { owner_tokens: "owner_usdc" } }, [bindOwnerTokens("deposit", "ben")], {
+      instructions: { stake: { action: "stake", amount: "amount", account_entries: { owner_tokens: "owner_usdc" } } }
+    });
+    adapter.genesis!.exports = exported as never;
+    adapter.genesis!.bindings[0]!.accounts.owner_tokens = account;
+    return adapter;
+  };
+  assert.deepEqual(ambiguouslyBoundObservations(await withExport("ben"), IDL), [
+    { role: "owner_usdc", actor: "ana", accounts: [{ instruction: "deposit", account: "ben" }, { instruction: "stake", account: "@usdc_ata[ana]" }] }
+  ]);
+  assert.deepEqual(ambiguouslyBoundObservations(await withExport("@usdc_ata[ana]"), IDL), [], "the override names the usual account");
+  // An action the persona never takes sends nothing, so its account does not count.
+  const adapter = await withExport("ben");
+  adapter.personas.saver!.action_weights = { deposit: 1 };
+  assert.deepEqual(ambiguouslyBoundObservations(adapter, IDL), []);
 });

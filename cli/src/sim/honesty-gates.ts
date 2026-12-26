@@ -303,7 +303,7 @@ export function evaluatePersonasActed(runDoc: GuidedSimRunDocument, acting: stri
       status: "warn",
       detail:
         `trigger observation(s) ${named} never had a value in any run: the account read never existed, or the actor's ` +
-        `bindings name more than one account for it, so \`${first.actor}\`'s trigger on \`${first.key}\` never fired. ` +
+        `instructions are sent more than one account for it, so \`${first.actor}\`'s trigger on \`${first.key}\` never fired. ` +
         "Create that account in the recipe or bind the actor to one, or declare `missing = \"zero\"` on the observation " +
         "when a missing account means 0."
     };

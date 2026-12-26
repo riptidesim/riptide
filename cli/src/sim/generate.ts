@@ -308,7 +308,7 @@ export async function generateSim(
   }
   for (const { role, actor, accounts } of ambiguouslyBoundObservations(resolved.adapter, idl)) {
     warnings.push(
-      `\`${actor}\`'s [[genesis.bindings]] give \`${role}\` different accounts (${accounts.map((entry) => `${entry.instruction}: ${entry.account}`).join(", ")}), so an observation that reads [accounts].${role} has no one account for \`${actor}\` and is unavailable at every decision: read the account \`${actor}\` should watch through a per-actor role instead`
+      `\`${actor}\`'s instructions are sent different accounts for \`${role}\` (${accounts.map((entry) => `${entry.instruction}: ${entry.account}`).join(", ")}), so an observation that reads [accounts].${role} has no one account for \`${actor}\` and is unavailable at every decision: give the account \`${actor}\` should watch an [accounts] entry of its own, and name it in the \`account_entries\` of the instruction that takes it`
     );
   }
   const notPassedOn = [...new Set(unobserved.filter((entry) => entry.reason === "flows_predates").map((entry) => `\`${entry.key}\``))];

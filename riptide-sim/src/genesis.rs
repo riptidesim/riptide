@@ -69,23 +69,13 @@ impl Bindings {
     /// binding names the slot; `Some(None)` when two name different accounts,
     /// so no one account is the actor's.
     pub fn slot(&self, actor: &Pubkey, slot: &str) -> Option<Option<Pubkey>> {
-        the_one(
-            self.accounts
-                .iter()
-                .filter(|((bound, _, name), _)| bound == actor && name == slot)
-                .map(|(_, account)| *account),
-        )
-    }
-
-    /// What the bindings of `actor` give the `(instruction, slot)` seats one
-    /// `[accounts]` entry fills, when a mapping's `account_entries` renames
-    /// some of them. As [`Bindings::slot`] otherwise.
-    pub fn one_of(&self, actor: &Pubkey, seats: &[(&str, &str)]) -> Option<Option<Pubkey>> {
-        the_one(
-            seats
-                .iter()
-                .filter_map(|(instruction, slot)| self.get(actor, instruction, slot)),
-        )
+        let mut found = self
+            .accounts
+            .iter()
+            .filter(|((bound, _, name), _)| bound == actor && name == slot)
+            .map(|(_, account)| *account);
+        let first = found.next()?;
+        Some(found.all(|account| account == first).then_some(first))
     }
 
     /// A binding of a slot the IDL derives must name the account derived from
@@ -110,12 +100,6 @@ impl Bindings {
             _ => Ok(()),
         }
     }
-}
-
-/// The account they all are: None for none, `Some(None)` when two differ.
-fn the_one(mut accounts: impl Iterator<Item = Pubkey>) -> Option<Option<Pubkey>> {
-    let first = accounts.next()?;
-    Some(accounts.all(|account| account == first).then_some(first))
 }
 
 pub fn named_u64(seed: &[u8; 32], label: &str) -> u64 {
@@ -496,14 +480,6 @@ mod tests {
             Some(None),
             "two bindings disagree"
         );
-        // Only the seats an entry fills count, not every slot of one name.
-        let entry = [("take_offer", "offer"), ("refund_offer", "offer")];
-        assert_eq!(bindings.one_of(&ben, &entry), Some(Some(offer)));
-        assert_eq!(
-            bindings.one_of(&ben, &[entry[0], ("close_offer", "offer")]),
-            Some(None)
-        );
-        assert_eq!(bindings.one_of(&ben, &[("take_offer", "maker")]), None);
     }
 
     #[test]

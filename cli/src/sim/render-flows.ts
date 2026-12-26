@@ -22,7 +22,7 @@ import { actorFillsSignerSeat } from "./signer-seats.js";
 import { decodeBase58 } from "./manifest.js";
 import { wellKnownPubkey } from "./well-known.js";
 
-type PersonaDefinition = Adapter["personas"][string];
+export type PersonaDefinition = Adapter["personas"][string];
 
 /**
  * Render `flows.rs`. When the adapter declares `[personas]` + `[[instructions]]`
@@ -107,8 +107,8 @@ export interface ObservationRead {
   account: string;
   isAgent: boolean;
   layout: { offset: number; width: number; signed: boolean };
-  /** A shared role the recipe binds per actor: the `Bindings` call that finds the deciding actor's account. */
-  bound?: string;
+  /** Set when a recipe binding fills the entry for some actor: for each actor, in recipe order, the seats it is sent in. */
+  seats?: Seat[][];
   /** An account that does not exist reads as 0 (`missing = "zero"`), rather than leaving the observation unavailable. */
   missingZero: boolean;
 }
@@ -202,11 +202,60 @@ export function partlyBoundObservations(adapter: Adapter, idl: GenericIdl): Arra
   return found;
 }
 
+/** One place an instruction takes an account. */
+interface Seat {
+  instruction: string;
+  slot: string;
+  /** The recipe binding that fills it for the actor; else it is filled from the entry's export. */
+  bound?: string;
+}
+
 /**
- * Shared roles an observation reads that one actor's bindings give different
- * accounts (Ben takes Ana's offer through `vault` and refunds his own): no one
- * account is the actor's, so the observation is unavailable at every one of
- * its decisions.
+ * The seats where `actor`'s transactions take `entry`: those its bindings fill,
+ * and those of the instructions its persona sends that the executor fills from
+ * the export. A derived slot that no binding names is neither.
+ */
+function sentSeats(adapter: Adapter, idl: GenericIdl, entry: string, actor: { id: string; persona: string }): Seat[] {
+  const bindings = boundEntries(adapter).filter((binding) => binding.actor === actor.id && binding.entry === entry);
+  const seats: Seat[] = bindings.map(({ instruction, slot, account }) => ({ instruction, slot, bound: account }));
+  const persona = adapter.personas[actor.persona];
+  for (const [instruction, mapping] of Object.entries(adapter.instructions)) {
+    const definition = findIdlInstruction(idl, instruction);
+    if (!definition || !persona || !sends(persona, mapping.action)) continue;
+    const plan = planInstructionResolution(definition, idl);
+    let firstSignerSeen = false;
+    for (const account of definition.accounts) {
+      const filledByActor = actorFillsSignerSeat(account, { firstSignerSeen, declaredByAdapter: accountEntryFor(mapping, account.name) in adapter.accounts });
+      if (filledByActor) firstSignerSeen = true;
+      if (filledByActor || accountEntryFor(mapping, account.name) !== entry || (plan && !plan.free.includes(account.name))) continue;
+      if (!seats.some((seat) => seat.instruction === instruction && seat.slot === account.name)) seats.push({ instruction, slot: account.name });
+    }
+  }
+  return seats.sort((a, b) => compareCodePoints(a.instruction, b.instruction) || compareCodePoints(a.slot, b.slot));
+}
+
+/** Whether `persona` can ever choose `action`: a weight or a trigger boost above 0. */
+export function sends(persona: PersonaDefinition, action: string): boolean {
+  return (persona.action_weights[action] ?? 0) > 0 || (persona.triggers ?? []).some((trigger) => trigger.then === action && trigger.weight_boost > 0);
+}
+
+/** The account `entry`'s export gives `actor`, as the recipe names it; undefined when it gives it none. */
+function exportedTo(adapter: Adapter, entry: string, actor: string): string | undefined {
+  const genesis = adapter.genesis;
+  const from = genesis?.exports.find((candidate) => candidate.role === entry)?.from;
+  if (!genesis || from === undefined) return undefined;
+  const id = /^@([^[.]+)\[\$actor\]/.exec(from)?.[1];
+  const source = [...genesis.fixtures, ...genesis.steps].find((candidate) => candidate.id === id);
+  if (source && "for_each" in source && source.for_each && !source.for_each.includes(actor)) return undefined;
+  return from.replaceAll("$actor", actor);
+}
+
+/**
+ * Entries an observation reads that one actor's transactions fill with
+ * different accounts, whether its bindings give two (Ben takes Ana's offer
+ * through `vault` and refunds his own) or one instruction is bound and another
+ * takes the export. No one account is the actor's, so the observation is
+ * unavailable at every one of its decisions.
  */
 export function ambiguouslyBoundObservations(
   adapter: Adapter,
@@ -214,19 +263,15 @@ export function ambiguouslyBoundObservations(
 ): Array<{ role: string; actor: string; accounts: Array<{ instruction: string; account: string }> }> {
   const genesis = adapter.genesis;
   if (!genesis || genesis.bindings.length === 0) return [];
-  const roles = new Set(
-    declaredObservationReads(adapter, idl)
-      .reads.filter((read) => !read.isAgent)
-      .map((read) => read.account)
-  );
+  const roles = new Set(declaredObservationReads(adapter, idl).reads.map((read) => read.account));
   const found: Array<{ role: string; actor: string; accounts: Array<{ instruction: string; account: string }> }> = [];
-  const bindings = boundEntries(adapter);
   for (const role of [...roles].sort(compareCodePoints)) {
-    for (const actor of genesis.actors.map((entry) => entry.id)) {
-      const accounts = bindings
-        .filter((binding) => binding.actor === actor && binding.entry === role)
-        .map(({ instruction, account }) => ({ instruction, account }));
-      if (new Set(accounts.map((entry) => entry.account)).size > 1) found.push({ role, actor, accounts });
+    for (const actor of genesis.actors) {
+      const accounts = sentSeats(adapter, idl, role, actor).flatMap(({ instruction, bound }) => {
+        const account = bound ?? exportedTo(adapter, role, actor.id);
+        return account === undefined ? [] : [{ instruction, account }];
+      });
+      if (new Set(accounts.map((entry) => entry.account)).size > 1) found.push({ role, actor: actor.id, accounts });
     }
   }
   return found;
@@ -264,35 +309,43 @@ export function unobservedTriggers(
 function renderDeclaredObservations(reads: ObservationRead[]): string {
   const accounts = [...new Map(reads.map((read) => [read.account, read])).entries()];
   const captures = accounts
-    .map(([account, { isAgent, bound }]) =>
-      bound
-        ? `    let obs_${rustIdent(account)} = sim.accounts.${rustIdent(account)}.try_get(${rustStr(account)});
-    let obs_${rustIdent(account)}_bound: BTreeMap<String, Option<Pubkey>> = sim
+    .map(([account, { isAgent, seats }]) => {
+      const field = rustIdent(account);
+      const shared = `sim.accounts.${field}.try_get(${rustStr(account)})`;
+      if (seats) {
+        const rows = seats.map((row) => `        &[${row.map(({ instruction, slot }) => `(${rustStr(instruction)}, ${rustStr(slot)})`).join(", ")}],`);
+        return `    let obs_${field}_seats: [&[(&str, &str)]; ${seats.length}] = [
+${rows.join("\n")}
+    ];
+    let obs_${field}: BTreeMap<String, Option<Pubkey>> = sim
         .agents
         .iter()
         .zip(sim.actors.iter())
-        .filter_map(|(agent, actor)| sim.bindings.${bound}.map(|account| (agent.agent_id.clone(), account)))
-        .collect();`
-        : isAgent
-        ? `    let obs_${rustIdent(account)}: BTreeMap<String, Pubkey> = sim
+        .zip(obs_${field}_seats)
+        .enumerate()
+        .filter_map(|(${isAgent ? "idx" : "_"}, ((agent, actor), seats))| {
+            let export = ${isAgent ? `sim.accounts.${field}.try_agent(idx)` : shared};
+            watched_account(&sim.bindings, actor, seats, export).map(|account| (agent.agent_id.clone(), account))
+        })
+        .collect();`;
+      }
+      return isAgent
+        ? `    let obs_${field}: BTreeMap<String, Pubkey> = sim
         .agents
         .iter()
         .enumerate()
-        .filter_map(|(idx, agent)| sim.accounts.${rustIdent(account)}.try_agent(idx).map(|account| (agent.agent_id.clone(), account)))
+        .filter_map(|(idx, agent)| sim.accounts.${field}.try_agent(idx).map(|account| (agent.agent_id.clone(), account)))
         .collect();`
-        : `    let obs_${rustIdent(account)} = sim.accounts.${rustIdent(account)}.try_get(${rustStr(account)});`
-    )
+        : `    let obs_${field} = ${shared};`;
+    })
     .join("\n");
   const observes = reads
     .map((read) => {
-      const address = read.isAgent
-        ? `obs_${rustIdent(read.account)}.get(&agent.agent_id).copied()`
-        : read.bound
-          ? `obs_${rustIdent(read.account)}_bound.get(&agent.agent_id).copied().unwrap_or(obs_${rustIdent(read.account)})`
-          : `obs_${rustIdent(read.account)}`;
-      // Bindings that disagree about the role give the actor no one account to read.
-      const ambiguous = read.bound
-        ? `        if obs_${rustIdent(read.account)}_bound.get(&agent.agent_id) == Some(&None) {
+      const field = `obs_${rustIdent(read.account)}`;
+      const address = read.seats ? `${field}.get(&agent.agent_id).copied().flatten()` : read.isAgent ? `${field}.get(&agent.agent_id).copied()` : field;
+      // Instructions sent different accounts leave the actor no one account to read.
+      const ambiguous = read.seats
+        ? `        if ${field}.get(&agent.agent_id) == Some(&None) {
             builder = builder.unavailable(${rustStr(read.name)});
         }
 `
@@ -313,24 +366,23 @@ function renderDeclaredObservations(reads: ObservationRead[]): string {
   const closure =
     reads.length === 0
       ? "    move |_world, _agent| ObservationBuilder::new(1)"
-      : `    move |world, ${reads.some((read) => read.isAgent || read.bound) ? "agent" : "_agent"}| {
+      : `    move |world, ${reads.some((read) => read.isAgent || read.seats) ? "agent" : "_agent"}| {
         let mut builder = ObservationBuilder::new(1);
 ${observes}
         builder
     }`;
   return `/// The observations the adapter reads from accounts (\`[observations.<name>]
 /// from = "<role>.<field>"\`), as a builder flows.rs \`observe\` adds its own to.
-/// A per-actor role reads the deciding actor's account, and so does a shared
-/// role the recipe binds: the account the actor's bindings give it, else the
-/// export, and nothing when its bindings name different accounts. An account that does
-/// not exist (closed, or never created) leaves the observation unavailable,
+/// A per-actor role reads the deciding actor's account. A role the recipe binds
+/// reads the account that actor's own instructions are sent, and nothing when
+/// they are sent different ones. An account that does not exist (closed, or never created) leaves the observation unavailable,
 /// so no trigger on it fires, unless the adapter says it reads as 0
 /// (\`missing = "zero"\`); one too short for the field is left out, so a
 /// trigger on it names the key.
 pub fn declared_observations(sim: &Simulation) -> impl Fn(&mut World, &Agent) -> ObservationBuilder + 'static {
 ${captures ? `${captures}\n` : ""}${closure}
 }
-
+${reads.some((read) => read.seats) ? WATCHED_ACCOUNT : ""}
 fn observed_uint(world: &World, addr: &Pubkey, offset: usize, width: usize) -> Option<u64> {
     world.read_uint(addr, offset, width).map(|value| u64::try_from(value).unwrap_or(u64::MAX))
 }
@@ -347,21 +399,45 @@ fn observed_int(world: &World, addr: &Pubkey, offset: usize, width: usize) -> Op
 export function renderExecutor(adapter: Adapter, idl: GenericIdl): string {
   const model = analyzeExecutor(adapter, idl);
   if (!model) return renderExecutorStub();
-  const bindings = boundEntries(adapter);
+  const bound = new Set(boundEntries(adapter).map((binding) => binding.entry));
   const reads = declaredObservationReads(adapter, idl).reads.map((read) =>
-    !read.isAgent && bindings.some((binding) => binding.entry === read.account) ? { ...read, bound: boundLookup(read.account, bindings) } : read
+    bound.has(read.account) ? { ...read, seats: adapter.genesis!.actors.map((actor) => sentSeats(adapter, idl, read.account, actor)) } : read
   );
   return assembleExecutor(model, reads);
 }
 
-/** How the sim finds the account an actor's bindings give `entry`: by slot name, unless a mapping renames a slot. */
-function boundLookup(entry: string, bindings: ReturnType<typeof boundEntries>): string {
-  if (bindings.every(({ slot, entry: filled }) => (slot === entry) === (filled === entry))) return `slot(actor, ${rustStr(entry)})`;
-  const seats = new Set(
-    bindings.filter((binding) => binding.entry === entry).map(({ instruction, slot }) => `(${rustStr(instruction)}, ${rustStr(slot)})`)
-  );
-  return `one_of(actor, &[${[...seats].join(", ")}])`;
+const SENT_ACCOUNT = `
+/// The account an instruction is sent in a slot: the one the actor's bindings
+/// name, else the export. What is sent and what is observed both come from here.
+fn sent_account(
+    bindings: &riptide_sim::genesis::Bindings,
+    actor: &Pubkey,
+    instruction: &str,
+    slot: &str,
+    export: Option<Pubkey>,
+) -> Option<Pubkey> {
+    bindings.get(actor, instruction, slot).or(export)
 }
+`;
+
+const WATCHED_ACCOUNT = `
+/// The one account an actor's instructions are sent in \`seats\`, or the export
+/// when it sends none of them; \`Some(None)\` when they are sent different ones.
+fn watched_account(
+    bindings: &riptide_sim::genesis::Bindings,
+    actor: &Pubkey,
+    seats: &[(&str, &str)],
+    export: Option<Pubkey>,
+) -> Option<Option<Pubkey>> {
+    let mut sent = seats
+        .iter()
+        .filter_map(|(instruction, slot)| sent_account(bindings, actor, instruction, slot, export));
+    let Some(first) = sent.next() else {
+        return export.map(Some);
+    };
+    Some(sent.all(|account| account == first).then_some(first))
+}
+`;
 
 interface ExecutorModel {
   /** One agent each: a persona, or in a recipe an actor (`agentId`) running one. */
@@ -518,10 +594,8 @@ function resolveAccounts(
     // A recipe binding for this actor wins over the export.
     const pubkey =
       options.bound.has(account.name) && !resolved.consumedSigner
-        ? `match self.bindings.get(actor, ${rustStr(entry.ixName)}, ${rustStr(account.name)}) {
-                    Some(bound) => bound,
-                    None => ${resolved.pubkey},
-                }`
+        ? `sent_account(&self.bindings, actor, ${rustStr(entry.ixName)}, ${rustStr(account.name)}, ${resolved.exported ?? `Some(${resolved.pubkey})`})
+                    .ok_or_else(|| ${unassignedError(entry.ixName, account.name)})?`
         : resolved.pubkey;
     fields.push({
       field,
@@ -531,6 +605,11 @@ function resolveAccounts(
     });
   }
   return { fields, usesPersonaArgs: false };
+}
+
+/** Skips the action, naming the account the recipe gave this actor no way to. */
+function unassignedError(instruction: string, slot: string): string {
+  return `riptide_sim::AccountUnassigned::error(${rustStr(instruction)}, ${rustStr(slot)})`;
 }
 
 function resolveOneAccount(
@@ -543,7 +622,7 @@ function resolveOneAccount(
   agentFields: Map<string, string>,
   /** Set in a recipe crate: an account the recipe gave this actor no way to is a skip naming it. */
   recipeInstruction?: string
-): { pubkey: string; consumedSigner: boolean; todo?: string } {
+): { pubkey: string; consumedSigner: boolean; todo?: string; /** The export as an `Option`, for a recipe's bindings to win over. */ exported?: string } {
   // (1) a signer seat the actor fills -> the on-chain actor (the persona's signer).
   if (actorFillsSignerSeat(account, { firstSignerSeen: signerSeen, declaredByAdapter: name in adapter.accounts })) {
     return { pubkey: "*actor", consumedSigner: true };
@@ -563,7 +642,7 @@ function resolveOneAccount(
     // (3) per-agent account -> the actor's keyed entry.
     const unassigned =
       recipeInstruction !== undefined
-        ? `riptide_sim::AccountUnassigned::error(${rustStr(recipeInstruction)}, ${rustStr(account.name)})`
+        ? unassignedError(recipeInstruction, account.name)
         : undefined;
     if (definition.kind === "agent") {
       agentFields.set(ident, name);
@@ -571,12 +650,13 @@ function resolveOneAccount(
         pubkey: unassigned
           ? `*self.${ident}.get(actor).ok_or_else(|| ${unassigned})?`
           : `*self.${ident}.get(actor).ok_or_else(|| anyhow!("GeneratedExecutor: agent account \`${name}\` missing for actor {actor}"))?`,
+        exported: `self.${ident}.get(actor).copied()`,
         consumedSigner: false
       };
     }
     // (4) shared account -> captured from sim.accounts.
     sharedFields.set(ident, name);
-    return { pubkey: unassigned ? `self.${ident}.ok_or_else(|| ${unassigned})?` : `self.${ident}`, consumedSigner: false };
+    return { pubkey: unassigned ? `self.${ident}.ok_or_else(|| ${unassigned})?` : `self.${ident}`, exported: `self.${ident}`, consumedSigner: false };
   }
 
   // (5) account with a fixed IDL address (program ids / sysvars).
@@ -1013,6 +1093,8 @@ ${renderBindingChecks(input)}`;
   // `anyhow!` is used only by per-agent account lookups the IDL cannot derive.
   const anyhowImport = body.includes("anyhow!(") ? "anyhow, bail, Result" : "bail, Result";
 
+  const sentAccount = body.includes("sent_account(") ? SENT_ACCOUNT : "";
+
   return `${EXECUTOR_HEADER}
 #![allow(dead_code, clippy::too_many_lines)]
 
@@ -1027,7 +1109,7 @@ use riptide_sim::{step_personas, ActionExecutor, ObservationBuilder, TxOutcome, 
 
 use crate::Simulation;
 
-${body}`;
+${body}${sentAccount}`;
 }
 
 /**
