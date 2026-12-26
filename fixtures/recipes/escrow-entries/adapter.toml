@@ -1,0 +1,121 @@
+# The escrow example again, as `riptide init` maps it: refund_offer takes the
+# maker's own offer and take_offer takes someone else's, and the IDL calls both
+# `offer`. The two entries keep them apart with no [[genesis.bindings]]: Ana and
+# Carla each open an offer, Carla refunds hers, and Ben takes Ana's.
+# The program binary is not in the repo; cli/test/escrow-run.test.ts says how to
+# build it.
+format = 2
+protocol = "generic"
+program_so = "../escrow/escrow.so"
+idl_path = "../../idls/escrow.json"
+
+[accounts.offer]
+kind = "agent"
+space = 121
+
+[accounts.offer_in_take_offer]
+kind = "shared"
+space = 121
+idl_type = "Offer"
+
+[accounts.token_mint_a]
+kind = "shared"
+space = 82
+decoder = "spl_mint"
+
+[accounts.token_mint_b]
+kind = "shared"
+space = 82
+decoder = "spl_mint"
+
+[instructions]
+refund_offer = { action = "refund_offer" }
+take_offer = { action = "take_offer", account_entries = { offer = "offer_in_take_offer" } }
+
+[state]
+
+[actions.refund_offer]
+label = "Refund Offer"
+takes = []
+
+[actions.take_offer]
+label = "Take Offer"
+takes = []
+
+[observations.auto]
+accounts = ["offer", "offer_in_take_offer"]
+
+[personas.waiting]
+label = "Maker waiting for a taker"
+action_rate_multiplier = 1
+action_weights = { no_op = 1 }
+triggers = []
+
+[personas.refunder]
+label = "Maker refunding its offer"
+action_rate_multiplier = 1
+action_weights = { refund_offer = 1 }
+triggers = []
+
+[personas.taker]
+label = "Taker"
+action_rate_multiplier = 1
+action_weights = { take_offer = 1 }
+triggers = []
+
+[[genesis.actors]]
+id = "ana"
+persona = "waiting"
+[[genesis.actors]]
+id = "carla"
+persona = "refunder"
+[[genesis.actors]]
+id = "ben"
+persona = "taker"
+
+[[genesis.fixtures]]
+id = "a"
+kind = "mint"
+decimals = 6
+[[genesis.fixtures]]
+id = "b"
+kind = "mint"
+decimals = 6
+[[genesis.fixtures]]
+id = "a_ata"
+kind = "token_account"
+mint = "@a"
+ata = true
+for_each = ["ana", "carla", "ben"]
+owner = "$actor"
+amount = 10_000_000
+[[genesis.fixtures]]
+id = "b_ata"
+kind = "token_account"
+mint = "@b"
+ata = true
+for_each = ["ana", "carla", "ben"]
+owner = "$actor"
+amount = 10_000_000
+
+[[genesis.steps]]
+id = "offer"
+instruction = "make_offer"
+for_each = ["ana", "carla"]
+signers = { maker = "$actor" }
+accounts = { token_mint_a = "@a", token_mint_b = "@b" }
+args = { id = { gen = "u64", name = "offer_id" }, token_a_offered_amount = 1_000_000, token_b_wanted_amount = 2_000_000 }
+
+[[genesis.exports]]
+role = "token_mint_a"
+from = "@a"
+[[genesis.exports]]
+role = "token_mint_b"
+from = "@b"
+[[genesis.exports]]
+role = "offer"
+from = "@offer[$actor].offer"
+per_actor = true
+[[genesis.exports]]
+role = "offer_in_take_offer"
+from = "@offer[ana].offer"
