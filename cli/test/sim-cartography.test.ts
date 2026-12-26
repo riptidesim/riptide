@@ -380,6 +380,7 @@ test("sim cartography: the summary names which invariant broke at which tested v
   assert.deepEqual(campaignSummary.guided_sim_value_outcomes, {
     schema_version: "value-outcomes.v1",
     axes: ["rate_shock_bps"],
+    missing_runs: 0,
     values: [
       {
         coordinate: { rate_shock_bps: 300 },
@@ -394,6 +395,27 @@ test("sim cartography: the summary names which invariant broke at which tested v
       { coordinate: { rate_shock_bps: 0 }, runs: 2, unfinished_runs: 1, broke: [], unjudged: [] }
     ]
   });
+});
+
+test("sim cartography: a declared value with no run, and a run with no value, are both counted", () => {
+  const { campaignSummary } = buildCartographyArtifacts({
+    runDoc: {
+      status: "passed",
+      base_seed: "52".repeat(32),
+      retained_failing_seed: null,
+      iterations_requested: 6,
+      iterations: [
+        { iteration: 0, seed: "a", status: "passed", parameters: { rate_shock_bps: 0 } },
+        // It panicked before it read the value it ran at.
+        { iteration: 1, seed: "b", status: "panic", panic: true, parameters: {} }
+      ]
+    },
+    sweep: { name: "rate_shock_bps", values: [0, 300], seedsPerValue: 3 },
+    cartography: CARTO
+  });
+  const outcomes = campaignSummary.guided_sim_value_outcomes!;
+  assert.equal(outcomes.missing_runs, 5);
+  assert.deepEqual(outcomes.values.map(({ coordinate, runs }) => [coordinate.rate_shock_bps, runs]), [[0, 1], [300, 0]]);
 });
 
 test("sim cartography: a sweep axis declares who controls it, in both manifest forms", async () => {

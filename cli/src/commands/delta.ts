@@ -23,6 +23,7 @@ import {
 } from "../assess/delta.js";
 import { BLOCKER_REPORT_FILE, OUT_OF_SCOPE_NOTE_FILE } from "../assess/outputs.js";
 import { renderDeltaHtml } from "../assess/render-delta-html.js";
+import { CHANGE_KINDS, type ChangeKind, type ComparisonVerdict } from "../assess/verdict.js";
 import {
   errorEnvelope,
   oneLineMessage,
@@ -33,8 +34,18 @@ import {
   type CommandIO
 } from "../contract/index.js";
 
-/** The exit code of `--fail-on-added-breach` when the comparison ran and did not come out clean. */
+/** The exit code of `--fail-on-added-breach` when the comparison ran and did not come out clear. */
 export const BREACH_ADDED_EXIT_CODE = 3;
+
+/** What `--fail-on-added-breach` calls each result that is not clear. */
+const FAILURE_CODES: Record<Exclude<ComparisonVerdict, "clear">, string> = {
+  added: "delta_breach_added",
+  "broke-now": "delta_breach_not_judged_before",
+  "not-judged": "delta_breach_not_judged"
+};
+
+/** The kinds of change behind those results: a Breach the previous Assessment does not show, or a result left open. */
+const NOT_CLEAR: ChangeKind[] = ["added", "broke_not_judged_before", "no_longer_judged", "never_judged"];
 
 export interface DeltaOptions {
   html?: string;
@@ -50,7 +61,7 @@ export function createDeltaCommand(deps: CommandIO = {}): Command {
     .option("--html <file>", "Also write the comparison as one self-contained HTML page")
     .option(
       "--fail-on-added-breach",
-      `Exit ${BREACH_ADDED_EXIT_CODE} when a Breach was added, or when a result can no longer be judged; for CI that reruns an Assessment`,
+      `Exit ${BREACH_ADDED_EXIT_CODE} when the current Assessment breaks where the previous did not, or leaves a result not judged; for CI that reruns an existing Assessment`,
       false
     )
     .option("--json", "Emit the result as a command envelope", false)
@@ -167,18 +178,20 @@ export async function runDelta(
     };
     if (!options.json) stdout(renderHuman(previousLabel, currentLabel, delta, comparison));
 
-    const { added, not_judged } = comparison.summary;
-    if (options.failOnAddedBreach && added + not_judged > 0) {
-      const named = comparison.changes
-        .filter((change) => change.change === "added" || change.change === "not_judged")
-        .map((change) => `${change.invariant} at ${change.value} (${change.current})`);
+    if (options.failOnAddedBreach && comparison.verdict !== "clear") {
+      const failing = comparison.changes.filter((change) => NOT_CLEAR.includes(change.change));
+      const named = failing.slice(0, 5).map((change) => `${change.invariant} at ${change.value} (${change.previous}, then ${change.current})`);
+      if (failing.length > named.length) named.push(`${failing.length - named.length} more in data.breaches.changes`);
+      const breaks = comparison.verdict !== "not-judged";
       return fail(
         {
-          code: added > 0 ? "delta_breach_added" : "delta_breach_not_judged",
+          code: FAILURE_CODES[comparison.verdict],
           message: oneLineMessage(
-            `${added} added and ${not_judged} no longer comparable since ${previousLabel}: ${named.join("; ")}`
+            `${countWords(comparison.summary, NOT_CLEAR) || "no invariant to compare"} since ${previousLabel}${named.length > 0 ? `: ${named.join("; ")}` : ""}`
           ),
-          next: "replay each one at its seed with `riptide sim debug`, then fix the program or, if the change is intended, deliver a new Assessment"
+          next: breaks
+            ? "replay each Breach at its seed with `riptide sim debug`, then fix the program or, if the change is intended, deliver a new Assessment"
+            : "each result says why it was not judged: make its Firing Check fire, or fix what stopped the runs, and rerun the Assessment"
         },
         data,
         BREACH_ADDED_EXIT_CODE
@@ -205,14 +218,22 @@ function shortCircuitOutput(dir: string): string | null {
   return null;
 }
 
+/** `2 added, 1 no longer judged`, leaving out what did not happen. */
+function countWords(summary: Record<ChangeKind, number>, kinds: readonly ChangeKind[]): string {
+  return kinds
+    .filter((kind) => summary[kind] > 0)
+    .map((kind) => `${summary[kind]} ${kind.replaceAll("_", " ")}`)
+    .join(", ");
+}
+
 function renderHuman(previous: string, current: string, delta: Delta, { summary, changes }: BreachComparison): string {
   const list = (items: string[]) => (items.length > 0 ? items.join(", ") : "none");
   return [
     `riptide delta: ${previous} → ${current}`,
-    `  breaches: ${summary.added} added, ${summary.fixed} fixed, ${summary.unchanged} unchanged, ${summary.not_judged} not judged`,
+    `  breaches: ${countWords(summary, CHANGE_KINDS) || "every invariant held in both"}`,
     ...changes
       .filter((change) => change.change !== "unchanged")
-      .map((change) => `  ${change.change} ${change.invariant} at ${change.value}: ${change.previous} → ${change.current}`),
+      .map((change) => `  ${change.change.replaceAll("_", " ")}: ${change.invariant} at ${change.value}: ${change.previous} → ${change.current}`),
     ...delta.metric_moves.map(
       (move) => `  ${move.metric}: ${JSON.stringify(move.previous)} → ${JSON.stringify(move.current)}`
     ),

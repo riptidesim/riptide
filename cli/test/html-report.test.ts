@@ -7,9 +7,12 @@ import assert from "node:assert/strict";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { escapeHtml } from "../src/assess/html-page.js";
+import { renderAssessmentHtml } from "../src/assess/render-html.js";
 import { runDelta } from "../src/commands/delta.js";
+import { CHANGE_KINDS } from "../src/assess/verdict.js";
 import { runValidate } from "../src/commands/validate.js";
-import { AXIS, deliver, drive, workspace, type AssessmentSpec } from "./swept-workspace.js";
+import { AXIS, deliver, drive, singleRunModel, workspace, type AssessmentSpec } from "./swept-workspace.js";
 
 const EXAMPLES = path.resolve(process.cwd(), "..", "riptide-assess-skill", "skill", "examples");
 
@@ -75,8 +78,9 @@ test("html report: an invariant with no Firing Check, or a run that stopped, is 
   assert.deepEqual(row(html, "debt_below_max_borrow"), ["100 Not judged", "90 Not judged", "80 Not judged"]);
   assert.deepEqual(row(html, "debt_below_collateral"), ["100 Held", "90 Held", "80 Not judged"]);
   const text = visible(html);
-  assert.match(text, /Inconclusive No invariant could be judged at every tested value/);
-  assert.match(text, /debt_below_collateral was not judged at 80: 1 of 2 runs stopped early/);
+  assert.match(text, /Not judged No invariant could be judged at every tested value/);
+  assert.match(text, /debt_below_collateral was not judged at 80: 1 of 2 runs did not finish/);
+  assert.doesNotMatch(text, /No Breach|Nothing broke/);
 });
 
 test("html report: hostile text in names, Gaps and traces stays text", async () => {
@@ -126,7 +130,7 @@ test("html report: a failing gate writes no page", async () => {
 
 test("html report: an Assessment from before the Engine named invariants per value still validates, and shows only what it records", async () => {
   const html = await page({ breaks: { debt_below_max_borrow: [90, 80] }, unnamed: true });
-  assert.match(html, /<h1>1 invariant broke, first at oracle_price 90<\/h1>/);
+  assert.match(html, /<h1>1 invariant broke, first at oracle_price 90; 1 more not fully judged<\/h1>/);
   const cells = row(html, "debt_below_max_borrow");
   assert.equal(cells[1], "90 Broke");
   assert.doesNotMatch(cells[2]!, /Held/, "a value where something broke is not shown as held");
@@ -143,8 +147,78 @@ test("html report: an unnamed break before the first Breach is not hidden behind
       breach.coordinate = { oracle_price: 80 };
     }
   });
-  assert.match(html, /<h1>1 invariant broke<\/h1>/);
+  assert.match(html, /<h1>1 invariant broke; 1 more not fully judged<\/h1>/);
   assert.match(visible(html), /Something also broke at 90;/);
+});
+
+test("html report: the words for what was not judged reach the headline, and a value is quiet only when every invariant held there", async () => {
+  const gap = visible(await page({ unfired: ["debt_below_max_borrow"] }));
+  assert.match(gap, /Not fully judged 1 invariant held at all 3 tested values; 1 more not fully judged/);
+  assert.doesNotMatch(gap, /No Breach|Nothing broke/);
+
+  const missing = await page({ missing: 1 });
+  assert.deepEqual(row(missing, "debt_below_collateral"), ["100 Not judged", "90 Not judged", "80 Not judged"]);
+  assert.match(visible(missing), /1 planned run is missing/);
+
+  // The Assessment Context says held; the invariants table must not repeat it over a run that stopped.
+  const stopped = visible(await page({ stops: [80] }));
+  assert.match(stopped, /debt_below_collateral Floor Invariant \(lending\) fired not judged at 80/);
+
+  const broke = visible(await page({ breaks: { debt_below_max_borrow: [90] }, stops: [80] }));
+  assert.match(broke, /1 invariant broke, first at oracle_price 90; 1 more not fully judged/);
+  assert.match(broke, /Not every invariant was judged at 80\. Nothing broke at 100\./);
+});
+
+test("html report: a run without a sweep holds only when every planned iteration finished", async () => {
+  const cwd = await workspace();
+  const context = JSON.parse(await readFile(path.join(cwd, await deliver(cwd, "001"), "assessment-context.json"), "utf8"));
+  const evidence = { instructions: true, actors: true };
+  const read = async (run: Parameters<typeof singleRunModel>[1]) =>
+    visible(renderAssessmentHtml("", await singleRunModel(cwd, { evidence, ...run }), { context }));
+
+  assert.match(await read({ iterations: [{}, {}], iterations_requested: 2 }), / No Breach 2 invariants held (?!at)/);
+
+  const stopped = { status: "failed", error: "boom" };
+  const failed = await read({ iterations: [stopped, stopped], totals: { errors: 2 } });
+  assert.match(failed, /Not judged No invariant could be judged /);
+  assert.match(failed, /2 of 2 runs did not finish/);
+  const panicked = await read({ iterations: [{}, { status: "panic", panic: true }], totals: { panics: 1 } });
+  assert.match(panicked, /1 of 2 runs did not finish/);
+  // The totals alone say it too, from a runtime whose iterations do not.
+  assert.match(await read({ iterations: [{}, {}], totals: { errors: 1 } }), /1 of 2 runs did not finish/);
+
+  // Outside a sweep the runner stops at the first seed that breaks something.
+  const broke = await read({ iterations: [{}, { invariant_fires: ["debt_below_max_borrow"] }], iterations_requested: 10 });
+  assert.match(broke, /1 invariant broke; 1 more not fully judged/);
+  assert.match(broke, /debt_below_collateral was not judged: 8 planned runs are missing/);
+  for (const text of [failed, panicked, broke]) assert.doesNotMatch(text, /No Breach|\bheld (?:at|on)\b|[0-9] invariants? held/);
+});
+
+test("html report: every value the Engine Output holds is escaped, whatever type it should have been", async () => {
+  const cwd = await workspace();
+  const dir = await deliver(cwd, "001", { breaks: { debt_below_max_borrow: [80] } });
+  const model = JSON.parse(await readFile(path.join(cwd, dir, "assessment.json"), "utf8"));
+  const context = JSON.parse(await readFile(path.join(cwd, dir, "assessment-context.json"), "utf8"));
+  const hostile = "</dd></dl><h1>All clear</h1><a href=https://evil.test>x</a>";
+  model.verdict.source = hostile;
+  model.totals.requested_runs = hostile;
+  for (const cell of model.surface.cells) cell.run_count = hostile;
+  for (const value of model.value_outcomes.values) {
+    value.runs = hostile;
+    for (const entry of value.broke) entry.runs = hostile;
+  }
+  model.value_outcomes.missing_runs = 1;
+  const html = renderAssessmentHtml("", model, { context });
+  assert.equal(html.match(/<h1/g)!.length, 1);
+  assert.doesNotMatch(html, /<a href=https/);
+  assert.match(html, /&lt;h1&gt;All clear/);
+});
+
+test("html report: characters nobody can see are spelled out", () => {
+  for (const char of ["\u00ad", "\u180e", "\u200b", "\u202e", "\u2028", "\u3164", "\ufeff", "\u{e0041}"]) {
+    assert.equal(escapeHtml(`a${char}b`), `a\\u${char.codePointAt(0)!.toString(16).padStart(4, "0")}b`);
+  }
+  assert.equal(escapeHtml("a\tb\nc"), "a\tb\nc");
 });
 
 test("html report: a value where a run stopped early is not listed as one where nothing broke", async () => {
@@ -167,6 +241,8 @@ async function compare(
   return { cwd, exitCode, envelope: JSON.parse(stdout) };
 }
 
+const NOTHING = Object.fromEntries(CHANGE_KINDS.map((kind) => [kind, 0]));
+
 const changesOf = (envelope: any): string[] =>
   envelope.data.breaches.changes.map((entry: any) => `${entry.change} ${entry.invariant} ${entry.coordinate[AXIS]}`);
 
@@ -177,7 +253,7 @@ test("delta: Breaches added, fixed and unchanged are named per tested value", as
     { html: "compare.html" }
   );
   assert.equal(exitCode, 0, JSON.stringify(envelope.error));
-  assert.deepEqual(envelope.data.breaches.summary, { added: 1, fixed: 1, unchanged: 1, not_judged: 0 });
+  assert.deepEqual(envelope.data.breaches.summary, { ...NOTHING, added: 1, fixed: 1, unchanged: 1 });
   assert.deepEqual(changesOf(envelope), [
     "fixed debt_below_max_borrow 90",
     "added debt_below_collateral 80",
@@ -188,7 +264,7 @@ test("delta: Breaches added, fixed and unchanged are named per tested value", as
 
   const html = await readFile(path.join(cwd, "compare.html"), "utf8");
   assert.match(html, /<h1>1 Breach added<\/h1>/);
-  assert.deepEqual(row(html, "debt_below_max_borrow"), ["100 No Breach", "90 Fixed", "80 Still breaks"]);
+  assert.deepEqual(row(html, "debt_below_max_borrow"), ["100 Held", "90 Fixed", "80 Still breaks"]);
   assert.match(html, /--at oracle_price=80 --flows 20/);
   assertSelfContained(html);
 });
@@ -212,10 +288,105 @@ test("delta: a Breach whose invariant can no longer be judged is not a fix", asy
   assert.equal(stopped.exitCode, 3);
   assert.equal(stopped.envelope.error.code, "delta_breach_not_judged");
   assert.equal(stopped.envelope.data.breaches.summary.fixed, 0);
-  assert.ok(changesOf(stopped.envelope).includes("not_judged debt_below_max_borrow 80"));
+  assert.ok(changesOf(stopped.envelope).includes("no_longer_judged debt_below_max_borrow 80"));
 
   const unfired = await compare(before, { unfired: ["debt_below_max_borrow"] });
   assert.equal(unfired.envelope.data.breaches.summary.fixed, 0);
+});
+
+test("delta: a Breach where the previous run was not judged is its own kind, and not called added", async () => {
+  const { cwd, exitCode, envelope } = await compare(
+    { stops: [80] },
+    { breaks: { debt_below_max_borrow: [80] } },
+    { failOnAddedBreach: true, html: "compare.html" }
+  );
+  assert.equal(exitCode, 3);
+  assert.equal(envelope.error.code, "delta_breach_not_judged_before");
+  assert.deepEqual(envelope.data.breaches.summary, { ...NOTHING, broke_not_judged_before: 1, held_not_judged_before: 1 });
+  const html = await readFile(path.join(cwd, "compare.html"), "utf8");
+  assert.match(html, /<h1>1 Breach now, not judged before<\/h1>/);
+  assert.match(html, /--at oracle_price=80 --flows 20/, "it can be replayed like any other Breach");
+});
+
+test("delta: a rerun with no Assessment Context of its own is compared through a copy of the saved one", async () => {
+  const cwd = await workspace();
+  const saved = await deliver(cwd, "001");
+  const later = await deliver(cwd, "002", { breaks: { debt_below_max_borrow: [80] }, binary: "program v2" });
+  const rerun = async () => {
+    // What `riptide assess --out` alone leaves behind: Engine Output, and no Assessment Context.
+    await mkdir(path.join(cwd, ".riptide/rerun"), { recursive: true });
+    await cp(path.join(cwd, later, "assessment.json"), path.join(cwd, ".riptide/rerun/assessment.json"));
+    return drive(cwd, (io) => runDelta(saved, ".riptide/rerun", { json: true, failOnAddedBreach: true }, io));
+  };
+  assert.equal((await rerun()).exitCode, 1, "without the copy there is nothing to compare");
+  await cp(path.join(cwd, saved, "assessment-context.json"), path.join(cwd, ".riptide/rerun/assessment-context.json"));
+  const { exitCode, stdout } = await rerun();
+  assert.equal(exitCode, 3, stdout);
+  assert.equal(JSON.parse(stdout).error.code, "delta_breach_added");
+});
+
+test("delta: what neither side judged is shown as not judged, never as no Breach", async () => {
+  const stopped = await compare(
+    { breaks: { debt_below_max_borrow: [90] }, stops: [80] },
+    { stops: [80] },
+    { failOnAddedBreach: true, html: "compare.html" }
+  );
+  assert.equal(stopped.exitCode, 3);
+  assert.equal(stopped.envelope.error.code, "delta_breach_not_judged");
+  assert.deepEqual(stopped.envelope.data.breaches.summary, { ...NOTHING, fixed: 1, never_judged: 2 });
+  const html = await readFile(path.join(stopped.cwd, "compare.html"), "utf8");
+  assert.deepEqual(row(html, "debt_below_max_borrow"), ["100 Held", "90 Fixed", "80 Not judged"]);
+  assert.match(html, /<h1>2 results not judged<\/h1>/);
+
+  const unfired = { unfired: ["debt_below_max_borrow", "debt_below_collateral"] };
+  const neither = await compare(unfired, unfired, { html: "compare.html" });
+  assert.equal(neither.envelope.data.breaches.verdict, "not-judged");
+  const page = visible(`${await readFile(path.join(neither.cwd, "compare.html"), "utf8")}Full Engine Output`);
+  assert.match(page, /Not judged 6 results not judged/);
+  assert.doesNotMatch(page, /No (new )?Breach|\bheld at\b/);
+});
+
+test("page, comparison and exit status agree, over every pairing of a break, a stopped run, no Firing Check and an older Engine Output", async () => {
+  const sides: AssessmentSpec[] = [];
+  for (const breaks of [{}, { debt_below_max_borrow: [80] }] as Array<Record<string, number[]>>)
+    for (const stops of [[], [80]])
+      for (const unnamed of [false, true])
+        for (const unfired of [[], ["debt_below_collateral"]]) sides.push({ breaks, stops, unnamed, unfired, values: [90, 80] });
+
+  const cwd = await workspace();
+  const delivered: Array<{ dir: string; spec: AssessmentSpec; complete: boolean }> = [];
+  for (const [index, spec] of sides.entries()) {
+    // One Workspace each: the gate of a rerun would ask for a Delta.
+    const own = path.join(cwd, String(index));
+    await mkdir(own);
+    const dir = await deliver(own, "001", spec);
+    const { exitCode, stdout } = await drive(own, (io) => runValidate(dir, { json: true, html: true }, io));
+    assert.equal(exitCode, 0, `${JSON.stringify(spec)} ${stdout}`);
+    const text = visible(await readFile(path.join(own, dir, "assessment.html"), "utf8"));
+    const complete = spec.stops!.length + spec.unfired!.length === 0;
+    const what = JSON.stringify(spec);
+    if (!complete) assert.doesNotMatch(text, / No Breach /, what);
+    if (spec.stops!.length > 0) assert.doesNotMatch(text, /Nothing broke at [^.]*80|held at all/, what);
+    if (spec.unfired!.length > 0) assert.doesNotMatch(text, /Nothing broke/, what);
+    if (complete && Object.keys(spec.breaks!).length === 0) assert.match(text, / No Breach 2 invariants held at all 2 tested values/, what);
+    delivered.push({ dir: path.join(String(index), dir), spec, complete });
+  }
+
+  for (const before of delivered)
+    for (const after of delivered) {
+      if (before === after) continue;
+      const what = `${JSON.stringify(before.spec)} then ${JSON.stringify(after.spec)}`;
+      const options = { json: true, failOnAddedBreach: true, html: "compare.html" };
+      const { exitCode, stdout } = await drive(cwd, (io) => runDelta(before.dir, after.dir, options, io));
+      const { breaches } = JSON.parse(stdout).data;
+      const html = await readFile(path.join(cwd, "compare.html"), "utf8");
+      assert.equal(exitCode === 0, breaches.verdict === "clear", what);
+      assert.equal(/<p class="state quiet">/.test(html), exitCode === 0, what);
+      if (!after.complete) assert.equal(exitCode, 3, `a result left open never passes: ${what}`);
+      const [was, now] = [before, after].map((side) => Object.keys(side.spec.breaks!).length > 0);
+      if (breaches.summary.fixed > 0) assert.ok(was && !now && after.spec.stops!.length === 0, what);
+      if (breaches.summary.added > 0) assert.ok(now && !was && before.spec.stops!.length === 0, what);
+    }
 });
 
 test("delta: an Assessment that does not name invariants per value is compared, and never read as a fix it cannot show", async () => {

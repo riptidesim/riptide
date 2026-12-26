@@ -257,6 +257,8 @@ interface GuidedSimRunDocument {
   status: string;
   base_seed: string;
   retained_failing_seed: string | null;
+  /** How many iterations the run was asked for. */
+  iterations_requested?: number;
   /** Absent in run documents written before the runner recorded it. */
   flows_per_iteration?: number;
   /**
@@ -888,7 +890,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     ...withNonEmpty("guided_sim_skips", skippedActions(input.runDoc)),
     ...withNonEmpty("guided_sim_step_checks", stepChecks(input.runDoc)),
     ...withNonEmpty("guided_sim_stopped_after_breach", stoppedAfterBreach(input.runDoc)),
-    ...withDefined("guided_sim_value_outcomes", valueOutcomes(input.surfaceAxes, valueOutcomeRuns(input.runDoc))),
+    ...withDefined("guided_sim_value_outcomes", valueOutcomes(input.surfaceAxes, valueOutcomeRuns(input.runDoc), input.runDoc.iterations_requested)),
     ...(input.runDoc.flows_per_iteration !== undefined
       ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
       : {}),

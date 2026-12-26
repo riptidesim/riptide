@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { breachReplayCommand } from "../src/assess/context.js";
+import { ingestAssessmentWorkspace, type AssessmentModel } from "../src/assess/model.js";
 import { runAssess } from "../src/commands/assess.js";
 import { runSimSurface } from "../src/commands/sim.js";
 import type { CommandIO } from "../src/contract/index.js";
@@ -27,6 +28,8 @@ export interface SweepSpec {
   /** Values whose second run stops with an error. */
   stops?: number[];
   values?: number[];
+  /** Runs the sweep planned and did not record. */
+  missing?: number;
   flows?: number;
   /** Judge every invariant that breaks after each flow step too. */
   stepChecked?: boolean;
@@ -50,6 +53,7 @@ export interface AssessmentSpec extends SweepSpec {
 
 /** The parts of an Assessment Context a test changes. */
 export interface Context {
+  engine_version: string;
   gaps: Array<{ subject: string; reason: string; unblock: string }>;
   invariants: Array<{ id: string; provenance: string; firing_check: string; outcome: string }>;
   breaches: Array<{ invariant_id: string; seed: string; coordinate?: Record<string, number>; replay_command: string; causal_trace: string }>;
@@ -140,6 +144,7 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
       status: "passed",
       base_seed: "52".repeat(32),
       retained_failing_seed: null,
+      iterations_requested: iterations.length + (spec.missing ?? 0),
       flows_per_iteration: spec.flows ?? 20,
       programs: [
         {
@@ -155,6 +160,36 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
   await proveRun(run, sim, { asWritten: true });
   const surfaced = await drive(cwd, (io) => runSimSurface(".riptide/sim/artifacts/sweep", { sim: ".riptide/sim", json: true }, io));
   assert.equal(surfaced.exitCode, 0, surfaced.stdout);
+}
+
+/** The Engine Output of a run with no sweep; `iterations` and `totals` fill in what they leave out. */
+export async function singleRunModel(
+  cwd: string,
+  run: { iterations: object[]; totals?: object } & Record<string, unknown>
+): Promise<AssessmentModel> {
+  const root = path.join(cwd, "single");
+  await mkdir(path.join(root, "sim", "artifacts", "main"), { recursive: true });
+  await writeFile(
+    path.join(root, "sim", "artifacts", "main", "guided-sim-run.json"),
+    JSON.stringify({
+      status: "passed",
+      base_seed: "1337",
+      flows_per_iteration: 1,
+      ...run,
+      totals: {
+        iterations: run.iterations.length,
+        flows: run.iterations.length,
+        tx_success: run.iterations.length,
+        expected_errors: 0,
+        unexpected_errors: 0,
+        errors: 0,
+        panics: 0,
+        ...run.totals
+      },
+      iterations: run.iterations.map((iteration, index) => ({ iteration: index, seed: seedOf(index), status: "passed", ...iteration }))
+    })
+  );
+  return ingestAssessmentWorkspace({ campaignRoot: root });
 }
 
 /** Render and compose one Assessment into `.riptide/assessments/<name>`; returns its directory. */

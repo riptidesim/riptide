@@ -1,12 +1,22 @@
 // The invariant-by-tested-value table behind the HTML report and the Breach
-// comparison, and the comparison itself. A cell says "held" only when the
-// invariant's Firing Check fired and every run at that value finished; anything
-// weaker is named as what it is, never as a pass.
+// comparison, and the comparison itself. It gathers what each output records
+// for a cell; what that evidence amounts to is decided in verdict.ts alone.
 
 import { compareCodePoints } from "../compare.js";
 import type { ValueOutcomes } from "../campaign/value-outcomes.js";
 import type { AssessmentContext } from "./context.js";
 import type { AssessmentModel } from "./model.js";
+import {
+  CHANGE_KINDS,
+  judge,
+  judgeAll,
+  judgeChange,
+  judgeComparison,
+  type ChangeKind,
+  type ComparisonVerdict,
+  type Evidence,
+  type Verdict
+} from "./verdict.js";
 
 export interface TestedValue {
   /** `90`, or `drop=300, lag=2` when the sweep has several axes. */
@@ -14,35 +24,37 @@ export interface TestedValue {
   /** Null for a run with no sweep, and for a bin that is a range. */
   coordinate: Record<string, number> | null;
   runs: number;
-  unfinished_runs: number;
+  /** Null when some run did not finish and the Engine Output does not say where. */
+  unfinished_runs: number | null;
   /** Whether any invariant broke here, named or not; null when the Engine Output does not say. */
   broke: boolean | null;
+  /** Every invariant's result here as one: held only when each of them held. */
+  verdict: Verdict;
 }
 
 export type Cell =
   | { state: "broke"; runs: number | null; seed: string | null }
   | { state: "held" }
-  /** No run could tell: no Firing Check, a run that stopped early, or a value it could not read. */
-  | { state: "not-judged"; why: string }
-  /** Something broke here, and the Assessment does not record which invariant. */
-  | { state: "unknown" };
+  | { state: "not-judged"; why: string };
 
 export interface BreachRow {
   invariant: string;
   provenance: "floor" | "agent" | null;
   /** One cell per tested value, in the same order. */
   cells: Cell[];
+  /** This invariant's results over every tested value as one. */
+  verdict: Verdict;
 }
 
 export interface BreachTable {
   axes: string[];
   values: TestedValue[];
   rows: BreachRow[];
+  /** The whole Assessment: held only when every invariant held at every tested value. */
+  verdict: Verdict;
 }
 
 const WHOLE_RUN = "whole run";
-const NO_FIRING_CHECK = "no Firing Check fired";
-const NO_CONTEXT = "Firing Check not recorded here";
 
 /** Build the table from Engine Output, and from the Assessment Context once it is written. */
 export function breachTable(model: AssessmentModel, context: AssessmentContext | null): BreachTable {
@@ -55,15 +67,16 @@ export function breachTable(model: AssessmentModel, context: AssessmentContext |
     ...(model.scope.step_checks ?? []).map((check) => check.invariant),
     ...(outcomes?.values ?? []).flatMap((value) => value.broke.map((entry) => entry.invariant))
   ]);
-  const values = testedValues(model, axes);
+  const tested = testedValues(model, axes);
   const rows = [...names].map((invariant): BreachRow => {
     const entry = declared.get(invariant);
-    const unchecked = context === null ? NO_CONTEXT : entry?.firing_check === "fired" ? null : NO_FIRING_CHECK;
-    return {
-      invariant,
-      provenance: entry?.provenance ?? null,
-      cells: values.map((value, index) => cellOf(model, context, invariant, value, index, unchecked))
-    };
+    const fired = context === null ? null : entry?.firing_check === "fired";
+    const cells = tested.map((value, index) => cellOf(model, context, invariant, value, index, fired));
+    return { invariant, provenance: entry?.provenance ?? null, cells, verdict: judgeAll(cells) };
+  });
+  const values = tested.map((value, index): TestedValue => {
+    const verdict = judgeAll(rows.map((row) => row.cells[index]!));
+    return { ...value, verdict: value.broke ? "broke" : verdict };
   });
   // First to break first, so the table reads as the order things go wrong.
   const firstBreak = (row: BreachRow) => {
@@ -71,7 +84,7 @@ export function breachTable(model: AssessmentModel, context: AssessmentContext |
     return at === -1 ? Number.MAX_SAFE_INTEGER : at;
   };
   rows.sort((a, b) => firstBreak(a) - firstBreak(b) || compareCodePoints(a.invariant, b.invariant));
-  return { axes, values, rows };
+  return { axes, values, rows, verdict: judgeAll(values.map((value) => ({ state: value.verdict }))) };
 }
 
 /** Which invariant broke where, as the Engine recorded it; undefined on Engine Output from before it did. */
@@ -79,19 +92,24 @@ export function outcomesOf(model: AssessmentModel): ValueOutcomes | undefined {
   return model.value_outcomes ?? model.correctness?.guided_sim?.value_outcomes;
 }
 
-function testedValues(model: AssessmentModel, axes: string[]): TestedValue[] {
+type Recorded = Omit<TestedValue, "verdict">;
+
+function testedValues(model: AssessmentModel, axes: string[]): Recorded[] {
   const outcomes = outcomesOf(model);
   if (outcomes) {
-    return outcomes.values.map((value) => ({
+    // A run with no sweep also counts its failed iterations on their own.
+    const failed = axes.length === 0 ? failedIterations(model) : 0;
+    return outcomes.values.map((value): Recorded => ({
       label: labelOf(axes.map((axis) => [axis, String(value.coordinate[axis])])),
       coordinate: axes.length > 0 ? value.coordinate : null,
       runs: value.runs,
-      unfinished_runs: value.unfinished_runs,
+      unfinished_runs: Math.max(value.unfinished_runs, failed),
       broke: value.broke.length > 0
     }));
   }
-  if (model.surface) {
-    const { surface } = model;
+  const { surface, totals } = model;
+  if (surface) {
+    const allFinished = totals !== null && totals.completed_runs === totals.requested_runs;
     return surface.cells.map((cell) => {
       const bins = cell.coords.map((coord) => {
         const axis = surface.axes.find((entry) => entry.name === coord.axis)!;
@@ -102,12 +120,18 @@ function testedValues(model: AssessmentModel, axes: string[]): TestedValue[] {
         label: labelOf(bins.map(([axis, bin]) => [axis, bin.label])),
         coordinate: exact ? Object.fromEntries(bins.map(([axis, bin]) => [axis, bin.value as number])) : null,
         runs: cell.run_count,
-        unfinished_runs: 0,
+        unfinished_runs: allFinished ? 0 : null,
         broke: cell.invariant_failure_rate > 0
       };
     });
   }
-  return [{ label: WHOLE_RUN, coordinate: null, runs: model.correctness?.guided_sim?.iterations ?? 0, unfinished_runs: 0, broke: null }];
+  const runs = model.correctness?.guided_sim?.iterations ?? 0;
+  return [{ label: WHOLE_RUN, coordinate: null, runs, unfinished_runs: failedIterations(model), broke: null }];
+}
+
+function failedIterations(model: AssessmentModel): number {
+  const run = model.correctness?.guided_sim;
+  return run ? run.errors + run.panics : 0;
 }
 
 function labelOf(parts: Array<[string, string]>): string {
@@ -119,36 +143,33 @@ function cellOf(
   model: AssessmentModel,
   context: AssessmentContext | null,
   invariant: string,
-  value: TestedValue,
+  value: Recorded,
   index: number,
-  unchecked: string | null
+  fired: boolean | null
 ): Cell {
-  const outcome = outcomesOf(model)?.values[index];
-  if (outcome) {
-    const broke = outcome.broke.find((entry) => entry.invariant === invariant);
-    if (broke) return { state: "broke", runs: broke.runs, seed: broke.seed };
-    if (unchecked) return { state: "not-judged", why: unchecked };
-    if (outcome.unfinished_runs > 0) {
-      return { state: "not-judged", why: `${outcome.unfinished_runs} of ${outcome.runs} runs stopped early` };
-    }
-    const unjudged = outcome.unjudged.find((entry) => entry.invariant === invariant);
-    return unjudged
-      ? { state: "not-judged", why: `could not be read in ${unjudged.runs} of ${outcome.runs} runs` }
-      : { state: "held" };
-  }
-
-  const breach = context?.breaches.find(
-    (entry) => entry.invariant_id === invariant && sameCoordinate(entry.coordinate ?? {}, value.coordinate ?? {})
-  );
-  if (breach) return { state: "broke", runs: null, seed: breach.seed };
-  if (unchecked) return { state: "not-judged", why: unchecked };
-  if (value.runs === 0) return { state: "not-judged", why: "no run finished here" };
-  if (model.surface === null) return { state: "not-judged", why: "which invariants broke is not recorded here" };
-  if (model.surface.cells[index]!.invariant_failure_rate > 0) return { state: "unknown" };
-  const totals = model.totals;
-  return totals && totals.completed_runs < totals.requested_runs
-    ? { state: "not-judged", why: "some runs of the sweep stopped early" }
-    : { state: "held" };
+  const outcomes = outcomesOf(model);
+  const outcome = outcomes?.values[index];
+  const named = outcome?.broke.find((entry) => entry.invariant === invariant);
+  // Without the Engine's own record, the Breach the Assessment explains names one.
+  const breach = outcomes
+    ? undefined
+    : context?.breaches.find(
+        (entry) => entry.invariant_id === invariant && sameCoordinate(entry.coordinate ?? {}, value.coordinate ?? {})
+      );
+  const broke: Evidence["broke"] =
+    named || breach ? "yes" : value.broke === null ? "unrecorded" : outcome === undefined && value.broke ? "unnamed" : "no";
+  const unread = outcomes
+    ? outcome?.unjudged.find((entry) => entry.invariant === invariant)?.runs
+    : model.scope.step_checks?.find((check) => check.invariant === invariant)?.unjudged_runs;
+  const judged = judge({
+    broke,
+    fired,
+    runs: value.runs,
+    unfinished: value.unfinished_runs,
+    unread: unread ?? 0,
+    missing: outcomes?.missing_runs ?? 0
+  });
+  return judged.state === "broke" ? { state: "broke", runs: named?.runs ?? null, seed: named?.seed ?? breach?.seed ?? null } : judged;
 }
 
 function sameCoordinate(a: Record<string, number>, b: Record<string, number>): boolean {
@@ -162,42 +183,41 @@ function sameCoordinate(a: Record<string, number>, b: Record<string, number>): b
 
 export const BREACH_COMPARISON_SCHEMA_VERSION = "breach-comparison.v1" as const;
 
-/**
- * `added`: breaks now and did not before. `fixed`: broke before, and held now
- * in a run that could have caught it. `unchanged`: breaks in both.
- * `not_judged`: one side cannot tell, so it is neither a fix nor a pass.
- */
-export type BreachChangeKind = "added" | "fixed" | "unchanged" | "not_judged";
-
 export interface BreachChange {
   /** The tested value; empty for a run with no sweep. */
   coordinate: Record<string, number>;
   value: string;
   invariant: string;
-  change: BreachChangeKind;
+  change: ChangeKind;
   previous: string;
   current: string;
 }
 
 export interface BreachComparison {
   schema_version: typeof BREACH_COMPARISON_SCHEMA_VERSION;
-  summary: Record<BreachChangeKind, number>;
+  /** The answer the page's headline and the exit status both give. */
+  verdict: ComparisonVerdict;
+  summary: Record<ChangeKind, number>;
   changes: BreachChange[];
 }
 
-/** Compare two tables over the same tested values. Pairs that held on both sides, or were never judged, are left out. */
+/** Compare two tables over the same tested values. Only a pair that held on both sides is left out. */
 export function compareBreaches(previous: BreachTable, current: BreachTable): BreachComparison {
   const before = new Map(previous.rows.map((row) => [row.invariant, row]));
   const after = new Map(current.rows.map((row) => [row.invariant, row]));
   const names = [...new Set([...before.keys(), ...after.keys()])].sort(compareCodePoints);
-  const at = new Map(previous.values.map((value, index) => [value.label, index]));
+  const values = new Map([...current.values, ...previous.values].map((value) => [value.label, value]));
 
   const absent: Cell = { state: "not-judged", why: "not in this Assessment" };
-  const changes = current.values.flatMap((value, index) =>
+  const side = (table: BreachTable, rows: Map<string, BreachRow>, label: string, invariant: string) => {
+    const index = table.values.findIndex((value) => value.label === label);
+    return { cell: rows.get(invariant)?.cells[index] ?? absent, runs: table.values[index]?.runs ?? 0 };
+  };
+  const changes = [...values.values()].flatMap((value) =>
     names.flatMap((invariant): BreachChange[] => {
-      const was = before.get(invariant)?.cells[at.get(value.label) ?? -1] ?? absent;
-      const now = after.get(invariant)?.cells[index] ?? absent;
-      const change = changeOf(was, now);
+      const was = side(previous, before, value.label, invariant);
+      const now = side(current, after, value.label, invariant);
+      const change = judgeChange(was.cell, now.cell);
       if (change === null) return [];
       return [
         {
@@ -205,35 +225,20 @@ export function compareBreaches(previous: BreachTable, current: BreachTable): Br
           value: value.label,
           invariant,
           change,
-          previous: describeCell(was, previous.values[at.get(value.label) ?? -1]?.runs ?? 0),
-          current: describeCell(now, value.runs)
+          previous: describeCell(was.cell, was.runs),
+          current: describeCell(now.cell, now.runs)
         }
       ];
     })
   );
-  const summary = { added: 0, fixed: 0, unchanged: 0, not_judged: 0 };
+  const summary = Object.fromEntries(CHANGE_KINDS.map((kind) => [kind, 0])) as Record<ChangeKind, number>;
   for (const entry of changes) summary[entry.change] += 1;
-  return { schema_version: BREACH_COMPARISON_SCHEMA_VERSION, summary, changes };
+  // No invariant on either side leaves nothing to compare, which is not a clear result.
+  const verdict = names.length === 0 ? "not-judged" : judgeComparison(summary);
+  return { schema_version: BREACH_COMPARISON_SCHEMA_VERSION, verdict, summary, changes };
 }
 
-function changeOf(was: Cell, now: Cell): BreachChangeKind | null {
-  if (now.state === "broke") return was.state === "broke" ? "unchanged" : was.state === "unknown" ? "not_judged" : "added";
-  if (was.state === "broke") return now.state === "held" ? "fixed" : "not_judged";
-  if (was.state === "unknown" || now.state === "unknown") return "not_judged";
-  // Evidence the previous Assessment had and this one lost.
-  if (was.state === "held" && now.state === "not-judged") return "not_judged";
-  return null;
-}
-
-export function describeCell(cell: Cell, runs: number): string {
-  switch (cell.state) {
-    case "broke":
-      return cell.runs === null ? "broke" : `broke in ${cell.runs} of ${runs} runs`;
-    case "held":
-      return "held";
-    case "not-judged":
-      return `not judged: ${cell.why}`;
-    case "unknown":
-      return "an invariant broke here, but which one is not recorded";
-  }
+function describeCell(cell: Cell, runs: number): string {
+  if (cell.state === "broke") return cell.runs === null ? "broke" : `broke in ${cell.runs} of ${runs} runs`;
+  return cell.state === "held" ? "held" : `not judged: ${cell.why}`;
 }

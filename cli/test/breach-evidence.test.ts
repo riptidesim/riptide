@@ -4,15 +4,14 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { ASSESSMENT_CONTEXT_FILE, checkContext } from "../src/assess/context.js";
 import { checkBreachEvidence } from "../src/assess/breach-evidence.js";
-import { ingestAssessmentWorkspace } from "../src/assess/model.js";
 import type { CommandError } from "../src/contract/index.js";
 import { runValidate } from "../src/commands/validate.js";
-import { AXIS, deliver, drive, workspace, type AssessmentSpec, type Context } from "./swept-workspace.js";
+import { AXIS, deliver, drive, singleRunModel, workspace, type AssessmentSpec, type Context } from "./swept-workspace.js";
 
 const BROKEN = "debt_below_max_borrow";
 const OTHER = "debt_below_collateral";
@@ -145,23 +144,15 @@ test("validate: checks after every flow step name a broken invariant even withou
 async function singleRun(outcome: string, iteration: object, evidence?: object): Promise<string[]> {
   const cwd = await workspace();
   const dir = await deliver(cwd, "001", { claim: report(BROKEN, outcome) });
-  const root = path.join(cwd, "single");
-  await mkdir(path.join(root, "sim", "artifacts", "main"), { recursive: true });
-  await writeFile(
-    path.join(root, "sim", "artifacts", "main", "guided-sim-run.json"),
-    JSON.stringify({
-      status: "failed",
-      base_seed: "1337",
-      flows_per_iteration: 1,
-      ...(evidence ? { evidence } : {}),
-      totals: { iterations: 1, flows: 1, tx_success: 1, expected_errors: 0, unexpected_errors: 0, errors: 1, panics: 0 },
-      iterations: [{ iteration: 0, seed: "00", status: "failed", error: "violated", ...iteration }]
-    })
-  );
+  const run = await singleRunModel(cwd, {
+    ...(evidence ? { evidence } : {}),
+    totals: { errors: 1 },
+    iterations: [{ status: "failed", error: "violated", ...iteration }]
+  });
   const problems: CommandError[] = [];
   const context = await checkContext({ dir: path.join(cwd, dir), label: dir, rerun: "then rerun" }, problems, 20);
   assert.ok(context, await readFile(path.join(cwd, dir, ASSESSMENT_CONTEXT_FILE), "utf8"));
-  checkBreachEvidence(await ingestAssessmentWorkspace({ campaignRoot: root }), context, "then rerun", problems);
+  checkBreachEvidence(run, context, "then rerun", problems);
   return problems.map((problem) => problem.message);
 }
 

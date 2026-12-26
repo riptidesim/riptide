@@ -9,16 +9,17 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+/** Control, format and blank characters that show nothing or reorder what follows them; tab and line feed are left. */
+const UNSEEN = /[\p{Cf}\p{Zl}\p{Zp}\u0000-\u0008\u000b-\u001f\u007f-\u009f\u034f\u115f\u1160\u17b4\u17b5\u3164\uffa0]/gu;
+
 /**
- * Escape text for an element or a quoted attribute. Control, bidirectional and
- * zero-width characters are shown as `\u202e`: a name that carries one could
- * otherwise reorder or hide part of what the reader sees.
+ * Escape text for an element or a quoted attribute. Characters a reader cannot
+ * see are shown as `\u202e`: a name that carries one could otherwise reorder
+ * or hide part of what the reader sees.
  */
 export function escapeHtml(text: string): string {
-  return text
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, (char) =>
-      `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`
-    )
+  return String(text)
+    .replace(UNSEEN, (char) => `\\u${char.codePointAt(0)!.toString(16).padStart(4, "0")}`)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -26,8 +27,40 @@ export function escapeHtml(text: string): string {
     .replace(/'/g, "&#39;");
 }
 
-export function code(text: string): string {
-  return `<code>${escapeHtml(text)}</code>`;
+/** Markup that is safe to put in a page. Only `html`, `joined` and `trusted` make it, so plain text cannot pass for it. */
+export class Markup {
+  readonly #text: string;
+  constructor(text: string) {
+    this.#text = text;
+  }
+  toString(): string {
+    return this.#text;
+  }
+}
+
+type Part = Markup | string | number | readonly Part[];
+
+/** A template whose every value is escaped, unless it is Markup already. A list is put end to end. */
+export function html(strings: TemplateStringsArray, ...parts: Part[]): Markup {
+  return new Markup(strings.reduce((out, string, index) => out + show(parts[index - 1]!) + string));
+}
+
+function show(part: Part): string {
+  if (part instanceof Markup) return part.toString();
+  return Array.isArray(part) ? part.map(show).join("") : escapeHtml(String(part));
+}
+
+export function joined(parts: readonly Part[], separator = "\n"): Markup {
+  return new Markup(parts.map(show).join(separator));
+}
+
+/** Markup from this package's own files or its Markdown converter. Never pass it a value read from an Assessment. */
+export function trusted(text: string): Markup {
+  return new Markup(text);
+}
+
+export function code(text: string): Markup {
+  return html`<code>${text}</code>`;
 }
 
 /** `100 or 95`, `100, 95 or 90`. */
@@ -56,15 +89,11 @@ const PLAIN_COMMAND = /^[A-Za-z0-9 _@%+=:,./-]+$/;
  * own Workspace, so a command holding a character a shell would act on is
  * shown without the button and says why.
  */
-export function commandBlock(command: string, label: string): string {
-  const shown = `<pre class="cmd" tabindex="0" aria-label="${escapeHtml(label)}"><code>${escapeHtml(command)}</code></pre>`;
-  if (!PLAIN_COMMAND.test(command)) {
-    return `<div class="cmd-box">${shown}<p class="note">This command contains characters a shell acts on. Read it before you run it.</p></div>`;
-  }
-  return (
-    `<div class="cmd-box">${shown}` +
-    `<button type="button" class="copy" hidden aria-label="Copy: ${escapeHtml(label)}">Copy</button></div>`
-  );
+export function commandBlock(command: string, label: string): Markup {
+  const shown = html`<pre class="cmd" tabindex="0" aria-label="${label}"><code>${command}</code></pre>`;
+  return PLAIN_COMMAND.test(command)
+    ? html`<div class="cmd-box">${shown}<button type="button" class="copy" hidden aria-label="Copy: ${label}">Copy</button></div>`
+    : html`<div class="cmd-box">${shown}<p class="note">This command contains characters a shell acts on. Read it before you run it.</p></div>`;
 }
 
 const COPY_SCRIPT = `
@@ -95,12 +124,12 @@ const CONTENT_SECURITY_POLICY =
 export interface PageOptions {
   title: string;
   /** Markup before `<main>`, such as the PDF's cover. */
-  before?: string;
+  before?: Markup;
   /** Extra rules, after the shared ones. */
   styles?: string;
   /** Fix the theme rather than follow the reader's: the PDF prints dark. */
   theme?: "dark";
-  body: string[];
+  body: Markup[];
 }
 
 export function renderPage(options: PageOptions): string {
@@ -117,10 +146,10 @@ export function renderPage(options: PageOptions): string {
     "</head>",
     "<body>",
     '<a class="skip" href="#main">Skip to the result</a>',
-    ...(options.before ? [options.before] : []),
-    `<header class="top">${RIPTIDE_LOGO_SVG}</header>`,
+    ...(options.before ? [options.before.toString()] : []),
+    `<header class="top">${RIPTIDE_LOGO}</header>`,
     '<main id="main" tabindex="-1">',
-    ...options.body,
+    joined(options.body).toString(),
     "</main>",
     '<p id="copy-status" class="sr" role="status"></p>',
     `<script>${COPY_SCRIPT}</script>`,
@@ -151,14 +180,14 @@ export function readBrandAsset(file: string): Buffer {
  * The Riptide logo, inlined. Its opaque backplate is stripped and its white
  * wordmark follows the text color, so it reads in both themes.
  */
-export const RIPTIDE_LOGO_SVG = readBrandAsset("riptide-logo.svg")
+export const RIPTIDE_LOGO = trusted(readBrandAsset("riptide-logo.svg")
   .toString("utf8")
   .trim()
   .replace(/<rect width="1200" height="270" fill="#070b11"\/>\s*/, "")
   .replace(
     /<svg\b[^>]*>/,
     '<svg class="rt-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 270" role="img" aria-label="Riptide">'
-  );
+  ));
 
 const DARK_TOKENS = `
   color-scheme:dark;

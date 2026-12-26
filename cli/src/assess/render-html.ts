@@ -5,7 +5,7 @@ import type {
 } from "../campaign/surface.js";
 
 import { cliPackageVersion } from "../version.js";
-import { breachTable, describeCell, outcomesOf, type BreachRow, type BreachTable, type Cell } from "./breach-table.js";
+import { breachTable, outcomesOf, type BreachRow, type BreachTable, type Cell } from "./breach-table.js";
 import { breachReplayCommand, type AssessmentContext } from "./context.js";
 import {
   allOf,
@@ -13,17 +13,22 @@ import {
   code,
   commandBlock,
   escapeHtml,
+  html,
+  joined,
+  Markup,
   plural,
   readBrandAsset,
   renderPage,
-  RIPTIDE_LOGO_SVG
+  RIPTIDE_LOGO,
+  trusted
 } from "./html-page.js";
 import type { AssessmentModel } from "./model.js";
 
 /**
  * The HTML report. The first screen says what broke, at which tested value and
  * how to replay it; below it come the results per tested value, each Breach,
- * the Gaps, and the Engine's full `assessment.md` in a closed section.
+ * the Gaps, and the Engine's full `assessment.md` in a closed section. What
+ * held, broke or was not judged is read from the table, never worked out here.
  *
  * It is a rendering of `assessment.json` and, once written, the Assessment
  * Context. It is outside the byte-hash gate, so it can change without moving a
@@ -52,7 +57,7 @@ export function renderAssessmentHtml(
       ...resultsSection(model, table, context),
       ...breachesSection(context),
       ...gapsSection(model, context),
-      ...invariantsSection(context),
+      ...invariantsSection(context, table),
       ...scopeSection(context),
       ...rerunSection(model),
       engineOutputSection(markdown, model, options.cover === true)
@@ -67,115 +72,130 @@ export function renderAssessmentHtml(
 const VERDICT_WORDS: Record<AssessmentModel["verdict"]["value"], string> = {
   ready_to_send: "ready to send",
   needs_guided_sim: "needs more simulation",
-  needs_campaign_tuning: "holds in part of the tested region",
+  needs_campaign_tuning: "needs parameter tuning",
   needs_fix: "needs a program fix",
   blocked: "blocked",
   unsupported: "not supported"
 };
 
-function verdictSection(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable): string[] {
-  const broke = table.rows.filter((row) => row.cells.some((cell) => cell.state === "broke"));
-  const swept = table.axes.length > 0;
-  // Each value is markup, already escaped.
-  const facts: Array<[string, string]> = [
-    ...(swept
-      ? ([["Tested", escapeHtml(`${plural(table.values.length, "value")} of ${table.axes.join(" and ")}`)]] as Array<[string, string]>)
+function verdictSection(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable): Markup[] {
+  const broke = table.rows.filter((row) => row.verdict === "broke");
+  const facts: Array<[string, string | Markup]> = [
+    ...(table.axes.length > 0
+      ? ([["Tested", `${plural(table.values.length, "value")} of ${table.axes.join(" and ")}`]] as Array<[string, string]>)
       : []),
     ["Runs", runsFact(model, table)],
     ...(context
       ? ([
           ["Instructions exercised", ratio(context.coverage.instructions)],
-          ["Not tested", `<a href="#gaps">${plural(context.gaps.length, "Gap")}</a>`]
-        ] as Array<[string, string]>)
+          ["Not tested", html`<a href="#gaps">${plural(context.gaps.length, "Gap")}</a>`]
+        ] as Array<[string, string | Markup]>)
       : []),
     ["Engine verdict", `${VERDICT_WORDS[model.verdict.value]} (${model.verdict.source})`]
   ];
   return [
-    `<p class="subject">Assessment of <strong>${escapeHtml(model.protocol.name)}</strong></p>`,
+    html`<p class="subject">Assessment of <strong>${model.protocol.name}</strong></p>`,
     ...headline(model, context, table, broke),
     ...claim(model),
     ...(broke.length > 0 ? firstReplay(model, context, table, broke[0]!) : []),
-    `<dl class="facts">${facts
-      .map(([term, value]) => `<div><dt>${escapeHtml(term)}</dt><dd>${value}</dd></div>`)
-      .join("")}</dl>`,
-    `<p class="note">This is simulation evidence for the values and seeds listed here, not audit signoff. ` +
-      `A value that is not listed was not tested.</p>`
+    html`<dl class="facts">${facts.map(([term, value]) => html`<div><dt>${term}</dt><dd>${value}</dd></div>`)}</dl>`,
+    html`<p class="note">This is simulation evidence for the values and seeds listed here, not audit signoff. A value that is not listed was not tested.</p>`
   ];
 }
 
 /** The Assessment's own summary, when someone wrote one; the Engine's default restates the region. */
-function claim(model: AssessmentModel): string[] {
+function claim(model: AssessmentModel): Markup[] {
   const text = model.risk_plan.target_claim;
-  return /^Bounded (simulation-evidence|correctness) claim/.test(text) ? [] : [`<p>In the Assessment's words: ${inline(text)}</p>`];
+  return /^Bounded (simulation-evidence|correctness) claim/.test(text) ? [] : [html`<p>In the Assessment's words: ${prose(text)}</p>`];
 }
 
-function headline(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable, broke: BreachRow[]): string[] {
-  const oneAxis = table.axes.length === 1;
-  const swept = table.axes.length > 0;
+type Tone = "bad" | "warn" | "quiet";
+
+function opening(tone: Tone, state: string, title: string, ...lede: Array<string | Markup>): Markup[] {
+  return [
+    html`<p class="state ${tone}">${state}</p>`,
+    html`<h1>${title}</h1>`,
+    ...lede.filter((entry) => entry !== "").map((entry) => (entry instanceof Markup ? entry : html`<p class="lede">${entry}</p>`))
+  ];
+}
+
+function headline(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable, broke: BreachRow[]): Markup[] {
+  const open = table.rows.filter((row) => row.verdict === "not-judged");
   if (broke.length > 0) {
     const first = Math.min(...broke.map((row) => row.cells.findIndex((cell) => cell.state === "broke")));
-    const unnamedEarlier = table.values.slice(0, first).some((value) => value.broke);
-    const where = oneAxis && !unnamedEarlier ? `, first at ${table.axes[0]} ${table.values[first]!.label}` : "";
-    const title = context
-      ? `${plural(broke.length, "invariant")} broke${where}`
-      : `${plural(broke.length, "invariant")} fired${where}`;
-    return [
-      `<p class="state bad">${context ? "Breach" : "An invariant fired"}</p>`,
-      `<h1>${escapeHtml(title)}</h1>`,
-      `<ul class="lede">${broke.map((row) => `<li>${code(row.invariant)} ${escapeHtml(breakRange(row, table))}</li>`).join("")}</ul>`,
-      ...quietValues(table)
-    ];
+    // "First" needs these invariants to have held at every value before it.
+    const heldBefore = table.values
+      .slice(0, first)
+      .every((value, index) => !value.broke && broke.every((row) => row.cells[index]!.state === "held"));
+    const where = table.axes.length === 1 && heldBefore ? `, first at ${table.axes[0]} ${table.values[first]!.label}` : "";
+    const partly = broke.some((row) => row.cells.some((cell) => cell.state === "not-judged"));
+    const rest =
+      open.length > 0 ? `; ${open.length} more not fully judged` : partly ? "; not judged at every tested value" : "";
+    return opening(
+      "bad",
+      context ? "Breach" : "An invariant fired",
+      `${plural(broke.length, "invariant")} ${context ? "broke" : "fired"}${where}${rest}`,
+      html`<ul class="lede">${broke.map((row) => html`<li>${code(row.invariant)} ${breakRange(row, table)}</li>`)}</ul>`,
+      elsewhere(table)
+    );
   }
 
   const failed = model.totals?.invariant_failed_runs ?? 0;
   if (failed > 0) {
-    return [
-      '<p class="state bad">An invariant fired</p>',
-      `<h1>An invariant fired in ${failed} of ${model.totals!.completed_runs} runs</h1>`,
-      `<p class="lede">This Assessment does not record which one. The table below shows where.</p>`
-    ];
+    return opening(
+      "bad",
+      "An invariant fired",
+      `An invariant fired in ${failed} of ${model.totals!.completed_runs} runs`,
+      "This Assessment does not record which one. The table below shows where."
+    );
   }
 
-  const unexpected = model.correctness?.guided_sim;
-  if (unexpected && unexpected.unexpected_errors + unexpected.panics > 0) {
-    return [
-      '<p class="state warn">Needs a look</p>',
-      `<h1>No invariant broke, but ${plural(unexpected.unexpected_errors + unexpected.panics, "transaction")} failed unexpectedly</h1>`,
-      '<p class="lede">The Engine Output at the end of this page names the flows.</p>'
-    ];
-  }
-
-  const everywhere = swept ? ` at all ${table.values.length} tested values` : "";
+  const run = model.correctness?.guided_sim;
+  const unexpected = run ? run.unexpected_errors : 0;
+  const failures = unexpected > 0 ? `${plural(unexpected, "transaction")} failed unexpectedly; the Engine Output at the end of this page names the flows.` : "";
+  const recorded = table.values.every((value) => value.broke === false);
   if (context === null) {
-    return [
-      '<p class="state quiet">No invariant fired</p>',
-      `<h1>No invariant fired${everywhere}</h1>`,
-      '<p class="lede">Whether each one could have fired is settled by its Firing Check, which this page does not have yet.</p>'
-    ];
+    return opening(
+      "warn",
+      "Not judged yet",
+      recorded ? "No invariant fired, and none is judged yet" : "No invariant is judged yet",
+      "Whether each one could have fired is settled by its Firing Check, which this page does not have yet.",
+      failures
+    );
   }
-  const held = table.rows.filter((row) => row.cells.every((cell) => cell.state === "held"));
-  const rest = table.rows.length - held.length;
-  if (held.length === 0) {
-    return [
-      '<p class="state warn">Inconclusive</p>',
-      "<h1>No invariant could be judged at every tested value</h1>",
-      `<p class="lede">${
-        table.values.every((value) => value.broke === false)
-          ? "Nothing broke, but this does not show that any invariant held throughout."
-          : "This Assessment does not record whether any invariant broke."
-      } The table below says where and why.</p>`
-    ];
+
+  const everywhere = table.axes.length > 0 ? ` at all ${table.values.length} tested values` : "";
+  const held = table.rows.filter((row) => row.verdict === "held");
+  if (table.verdict === "held") {
+    const title = `${plural(held.length, "invariant")} held${everywhere}`;
+    const fired = "Each one was first shown to fire on an injected violation.";
+    return unexpected > 0
+      ? opening("warn", "Needs a look", `${title}, but ${plural(unexpected, "transaction")} failed unexpectedly`, fired, failures)
+      : opening("quiet", "No Breach", title, fired);
   }
-  return [
-    `<p class="state ${rest > 0 ? "warn" : "quiet"}">No Breach</p>`,
-    `<h1>${escapeHtml(`${plural(held.length, "invariant")} held${everywhere}`)}</h1>`,
-    `<p class="lede">Each one was first shown to fire on an injected violation.${
-      rest > 0 ? ` ${plural(rest, "other invariant")} could not be judged; the table below says why.` : ""
-    }</p>`
-  ];
+  if (held.length > 0) {
+    return opening(
+      "warn",
+      "Not fully judged",
+      `${plural(held.length, "invariant")} held${everywhere}; ${open.length} more not fully judged`,
+      "The table below says where and why.",
+      failures
+    );
+  }
+  return opening(
+    "warn",
+    "Not judged",
+    table.axes.length > 0 ? "No invariant could be judged at every tested value" : "No invariant could be judged",
+    `${
+      recorded
+        ? "No break was recorded, which does not show that any invariant held throughout."
+        : "This Assessment does not record whether any invariant broke."
+    } The table below says where and why.`,
+    failures
+  );
 }
 
-/** `breaks from 90 through 50`, or the values one by one when it held somewhere in between. */
+/** `broke at every tested value from 90 to 50`, or the values one by one when it did not break at one in between. */
 function breakRange(row: BreachRow, table: BreachTable): string {
   const at = row.cells.flatMap((cell, index) => (cell.state === "broke" ? [index] : []));
   if (table.axes.length === 0) return "broke";
@@ -189,32 +209,38 @@ function breakRange(row: BreachRow, table: BreachTable): string {
     : `broke at ${at.map(label).join(", ")}`;
 }
 
-function quietValues(table: BreachTable): string[] {
-  if (table.axes.length !== 1) return [];
+/** What the values without a named Breach showed. "Nothing broke" is said only of a value where every invariant held. */
+function elsewhere(table: BreachTable): string {
+  const unjudged = table.values.filter((value) => value.verdict === "not-judged");
+  if (table.axes.length !== 1) {
+    return table.axes.length > 1 && unjudged.length > 0
+      ? `Not every invariant was judged at ${unjudged.length} of ${table.values.length} tested values.`
+      : "";
+  }
   const labels = (values: BreachTable["values"]) => values.map((value) => value.label);
   const unnamed = table.values.filter((value, index) => value.broke && table.rows.every((row) => row.cells[index]!.state !== "broke"));
-  const quiet = table.values.filter((value) => value.broke === false && value.unfinished_runs === 0);
-  const sentences = [
+  const quiet = table.values.filter((value) => value.verdict === "held");
+  return [
     ...(unnamed.length > 0
       ? [`Something also broke at ${allOf(labels(unnamed))}; this Assessment does not record which invariant.`]
       : []),
+    ...(unjudged.length > 0 ? [`Not every invariant was judged at ${anyOf(labels(unjudged))}.`] : []),
     ...(quiet.length > 0 ? [`Nothing broke at ${anyOf(labels(quiet))}.`] : []),
     ...(table.values.every((value) => value.broke) ? ["Something broke at every tested value."] : [])
-  ];
-  return sentences.length > 0 ? [`<p class="lede">${escapeHtml(sentences.join(" "))}</p>`] : [];
+  ].join(" ");
 }
 
-function firstReplay(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable, row: BreachRow): string[] {
+function firstReplay(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable, row: BreachRow): Markup[] {
   const index = row.cells.findIndex((cell) => cell.state === "broke");
   const command = replayAt(model, context, table, row, index);
   if (command === null) return [];
   const where = table.axes.length > 0 ? ` at ${table.axes.length === 1 ? `${table.axes[0]} ` : ""}${table.values[index]!.label}` : "";
   return [
-    '<section class="first" aria-labelledby="replay">',
-    '<h2 id="replay">Replay the first one</h2>',
-    `<p>${code(row.invariant)}${escapeHtml(where)}. Run this in the folder that holds ${code(".riptide/")}:</p>`,
-    commandBlock(command, `replay ${row.invariant}${where}`),
-    "</section>"
+    html`<section class="first" aria-labelledby="replay">
+<h2 id="replay">Replay the first one</h2>
+<p>${code(row.invariant)}${where}. Run this in the folder that holds ${code(".riptide/")}:</p>
+${commandBlock(command, `replay ${row.invariant}${where}`)}
+</section>`
   ];
 }
 
@@ -243,10 +269,13 @@ function replayAt(
 
 function runsFact(model: AssessmentModel, table: BreachTable): string {
   const total = table.values.reduce((sum, value) => sum + value.runs, 0);
-  const stopped = table.values.reduce((sum, value) => sum + value.unfinished_runs, 0);
-  const requested = model.totals?.requested_runs ?? total;
-  if (stopped > 0) return `${total}, of which ${stopped} stopped early`;
-  return requested > total ? `${total} of ${requested} placed` : String(total);
+  const missing = outcomesOf(model)?.missing_runs ?? 0;
+  const absent = missing > 0 ? `; ${missing} more planned and missing` : "";
+  if (table.values.some((value) => value.unfinished_runs === null)) {
+    return `${total} of ${model.totals?.requested_runs ?? "an unknown number"} finished`;
+  }
+  const stopped = table.values.reduce((sum, value) => sum + value.unfinished_runs!, 0);
+  return `${total}${stopped > 0 ? `, of which ${stopped} did not finish` : ""}${absent}`;
 }
 
 function ratio(exercise: { exercised: string[]; not_exercised: string[] }): string {
@@ -257,20 +286,20 @@ function ratio(exercise: { exercised: string[]; not_exercised: string[] }): stri
 // Results per tested value
 // ---------------------------------------------------------------------------
 
-function resultsSection(model: AssessmentModel, table: BreachTable, context: AssessmentContext | null): string[] {
+function resultsSection(model: AssessmentModel, table: BreachTable, context: AssessmentContext | null): Markup[] {
   if (table.rows.length === 0 && model.surface === null) return [];
   const named = table.rows.length > 0 && !(context === null && outcomesOf(model) === undefined);
-  const heatmap = model.surface && (!named || table.axes.length > 1 || !outcomesOf(model)) ? renderHeatmapHtml(model.surface) : "";
+  const heatmap = model.surface && (!named || table.axes.length > 1 || !outcomesOf(model)) ? renderHeatmapHtml(model.surface) : null;
   return [
-    "<h2>Result at each tested value</h2>",
+    html`<h2>Result at each tested value</h2>`,
     ...(named
       ? table.axes.length > 1
         ? [valueList(table)]
         : [
-            ...(outcomesOf(model)?.values[0] && table.axes.length === 1
-              ? [`<p class="note">Values of ${code(table.axes[0]!)}, in the order the sweep lists them.</p>`]
+            ...(table.axes.length === 1
+              ? [html`<p class="note">Values of ${code(table.axes[0]!)}, in the order the sweep lists them.</p>`]
               : []),
-            valueMap(table)
+            ...valueMap(table)
           ]
       : []),
     ...(heatmap ? [heatmap] : []),
@@ -283,33 +312,22 @@ export function valueMapTable(
   table: Pick<BreachTable, "values" | "axes">,
   rows: Array<{ invariant: string; cells: Array<{ cls: string; mark: string; detail: string }> }>,
   caption: string
-): string {
-  const head = table.values
-    .map((value) => `<th scope="col" role="columnheader">${escapeHtml(value.label)}</th>`)
-    .join("");
-  const body = rows
-    .map(
-      (row) =>
-        `<tr role="row"><th scope="row" role="rowheader">${code(row.invariant)}</th>` +
-        row.cells
-          .map(
-            (cell, index) =>
-              `<td role="cell" class="${cell.cls}"><span class="v">${escapeHtml(table.values[index]!.label)}</span>` +
-              `<b>${escapeHtml(cell.mark)}</b>${escapeHtml(cell.detail)}</td>`
-          )
-          .join("") +
-        "</tr>"
-    )
-    .join("\n");
-  return (
-    `<div class="scroll" tabindex="0" role="region" aria-label="${escapeHtml(caption)}">` +
-    `<table class="map" role="table"><caption>${escapeHtml(caption)}</caption>` +
-    `<thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Invariant</th>${head}</tr></thead>` +
-    `<tbody role="rowgroup">\n${body}\n</tbody></table></div>`
+): Markup {
+  const body = rows.map(
+    (row) =>
+      html`<tr role="row"><th scope="row" role="rowheader">${code(row.invariant)}</th>${row.cells.map(
+        (cell, index) =>
+          html`<td role="cell" class="${cell.cls}"><span class="v">${table.values[index]!.label}</span><b>${cell.mark}</b>${cell.detail}</td>`
+      )}</tr>`
   );
+  return html`<div class="scroll" tabindex="0" role="region" aria-label="${caption}"><table class="map" role="table"><caption>${caption}</caption><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Invariant</th>${table.values.map(
+    (value) => html`<th scope="col" role="columnheader">${value.label}</th>`
+  )}</tr></thead><tbody role="rowgroup">
+${joined(body)}
+</tbody></table></div>`;
 }
 
-function valueMap(table: BreachTable): string {
+function valueMap(table: BreachTable): Markup[] {
   const rows = table.rows.map((row) => ({
     invariant: row.invariant,
     cells: row.cells.map((cell, index) => mapCell(cell, table.values[index]!.runs))
@@ -319,17 +337,15 @@ function valueMap(table: BreachTable): string {
     row.cells.forEach((cell, index) => {
       if (cell.state === "not-judged") why.set(cell.why, [...(why.get(cell.why) ?? []), table.values[index]!.label]);
     });
-    return [...why].map(
-      ([reason, labels]) =>
-        `<li>${code(row.invariant)} was not judged${
-          labels.length === table.values.length ? "" : ` at ${escapeHtml(labels.join(", "))}`
-        }: ${escapeHtml(reason)}.</li>`
-    );
+    return [...why].map(([reason, labels]) => {
+      const at = labels.length === table.values.length ? "" : ` at ${labels.join(", ")}`;
+      return html`<li>${code(row.invariant)} was not judged${at}: ${reason}.</li>`;
+    });
   });
   return [
     valueMapTable(table, rows, "Each invariant at each tested value, and in how many runs"),
-    ...(reasons.length > 0 ? [`<ul class="note">${reasons.join("")}</ul>`] : [])
-  ].join("\n");
+    ...(reasons.length > 0 ? [html`<ul class="note">${reasons}</ul>`] : [])
+  ];
 }
 
 function mapCell(cell: Cell, runs: number): { cls: string; mark: string; detail: string } {
@@ -340,33 +356,30 @@ function mapCell(cell: Cell, runs: number): { cls: string; mark: string; detail:
       return { cls: "c-held", mark: "Held", detail: `${runs} of ${runs}` };
     case "not-judged":
       return { cls: "c-none", mark: "Not judged", detail: "" };
-    case "unknown":
-      return { cls: "c-none", mark: "Not recorded", detail: "" };
   }
 }
 
-/** With several axes a grid per invariant would not fit; list what broke at each combination instead. */
-function valueList(table: BreachTable): string {
-  const rows = table.values
-    .map((value, index) => {
-      const broke = table.rows.flatMap((row) => {
-        const cell = row.cells[index]!;
-        return cell.state === "broke" ? [`${code(row.invariant)} (${escapeHtml(describeCell(cell, value.runs))})`] : [];
-      });
-      const unjudged = table.rows.filter((row) => ["not-judged", "unknown"].includes(row.cells[index]!.state)).length;
-      const cell = broke.length > 0 ? broke.join("<br>") : unjudged > 0 ? `Nothing seen to break; ${unjudged} not judged` : "Nothing broke";
-      return `<tr><th scope="row">${escapeHtml(value.label)}</th><td>${value.runs}</td><td>${cell}</td></tr>`;
-    })
-    .join("\n");
-  return (
-    '<div class="scroll" tabindex="0" role="region" aria-label="What broke at each tested combination"><table>' +
-    "<caption>What broke at each tested combination</caption>" +
-    '<thead><tr><th scope="col">Tested values</th><th scope="col">Runs</th><th scope="col">What broke</th></tr></thead>' +
-    `<tbody>\n${rows}\n</tbody></table></div>`
-  );
+/** With several axes a grid per invariant would not fit; list what each combination showed instead. */
+function valueList(table: BreachTable): Markup {
+  const rows = table.values.map((value, index) => {
+    const broke = table.rows.flatMap((row) => {
+      const cell = row.cells[index]!;
+      return cell.state === "broke" ? [html`${code(row.invariant)} broke${cell.runs === null ? "" : ` in ${cell.runs}`}`] : [];
+    });
+    const open = table.rows.filter((row) => row.cells[index]!.state === "not-judged").map((row) => code(row.invariant));
+    const cell = [
+      ...(value.broke && broke.length === 0 ? [html`Something broke; which invariant is not recorded`] : broke),
+      ...(open.length > 0 ? [html`Not judged: ${joined(open, ", ")}`] : []),
+      ...(value.verdict === "held" ? [html`Every invariant held`] : [])
+    ];
+    return html`<tr><th scope="row">${value.label}</th><td>${value.runs}</td><td>${joined(cell, "<br>")}</td></tr>`;
+  });
+  return html`<div class="scroll" tabindex="0" role="region" aria-label="Result at each tested combination"><table><caption>Result at each tested combination</caption><thead><tr><th scope="col">Tested values</th><th scope="col">Runs</th><th scope="col">Result</th></tr></thead><tbody>
+${joined(rows)}
+</tbody></table></div>`;
 }
 
-function replayList(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable): string[] {
+function replayList(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable): Markup[] {
   if (table.axes.length === 0) return [];
   const items = table.values.flatMap((value, index) => {
     const commands = new Map<string, string[]>();
@@ -376,12 +389,12 @@ function replayList(model: AssessmentModel, context: AssessmentContext | null, t
     }
     return [...commands].map(
       ([command, invariants]) =>
-        `<h4>${escapeHtml(value.label)}: ${invariants.map(code).join(", ")}</h4>${commandBlock(command, `replay ${value.label}, ${invariants.join(", ")}`)}`
+        html`<h4>${value.label}: ${joined(invariants.map(code), ", ")}</h4>${commandBlock(command, `replay ${value.label}, ${invariants.join(", ")}`)}`
     );
   });
   if (items.length < 2) return [];
   return [
-    `<details><summary>Replay any value that broke (${plural(items.length, "command")})</summary><div class="in">${items.join("\n")}</div></details>`
+    html`<details><summary>Replay any value that broke (${plural(items.length, "command")})</summary><div class="in">${joined(items)}</div></details>`
   ];
 }
 
@@ -389,44 +402,40 @@ function replayList(model: AssessmentModel, context: AssessmentContext | null, t
 // Assessment Context: Breaches, Gaps, invariants, Scope Declaration
 // ---------------------------------------------------------------------------
 
-function breachesSection(context: AssessmentContext | null): string[] {
+function breachesSection(context: AssessmentContext | null): Markup[] {
   if (context === null || context.breaches.length === 0) return [];
   return [
-    `<h2>${context.breaches.length === 1 ? "The Breach" : "Breaches"}, step by step</h2>`,
+    html`<h2>${context.breaches.length === 1 ? "The Breach" : "Breaches"}, step by step</h2>`,
     ...context.breaches.map((breach) => {
       const at = Object.entries(breach.coordinate ?? {})
         .map(([axis, value]) => `${axis} ${value}`)
         .join(", ");
-      return [
-        '<article class="item">',
-        `<h3>${code(breach.invariant_id)}${at ? ` at ${escapeHtml(at)}` : ""}</h3>`,
-        ...(breach.replay_command
-          ? [commandBlock(breach.replay_command, `replay ${breach.invariant_id}${at ? ` at ${at}` : ""}`)]
-          : []),
+      const where = at ? ` at ${at}` : "";
+      return joined([
+        html`<article class="item">`,
+        html`<h3>${code(breach.invariant_id)}${where}</h3>`,
+        ...(breach.replay_command ? [commandBlock(breach.replay_command, `replay ${breach.invariant_id}${where}`)] : []),
         // Headings inside the trace sit below this Breach's own.
-        markdownToHtml(breach.causal_trace ?? "", 3),
-        "</article>"
-      ].join("\n");
+        trusted(markdownToHtml(breach.causal_trace ?? "", 3)),
+        html`</article>`
+      ]);
     })
   ];
 }
 
-export function gapList(gaps: AssessmentContext["gaps"]): string {
-  return `<ul class="gaps">${gaps
-    .map(
-      (gap) =>
-        `<li><strong>${escapeHtml(gap.subject)}</strong><p>${inline(gap.reason)}</p>` +
-        `<p class="note">To test it: ${inline(gap.unblock)}</p></li>`
-    )
-    .join("\n")}</ul>`;
+export function gapList(gaps: AssessmentContext["gaps"]): Markup {
+  return html`<ul class="gaps">${gaps.map(
+    (gap) =>
+      html`<li><strong>${gap.subject}</strong><p>${prose(gap.reason)}</p><p class="note">To test it: ${prose(gap.unblock)}</p></li>`
+  )}</ul>`;
 }
 
-function gapsSection(model: AssessmentModel, context: AssessmentContext | null): string[] {
-  const title = '<h2 id="gaps">What was not tested</h2>';
+function gapsSection(model: AssessmentModel, context: AssessmentContext | null): Markup[] {
+  const title = html`<h2 id="gaps">What was not tested</h2>`;
   if (context !== null) {
     return context.gaps.length > 0
-      ? [title, "<p>Nothing in this Assessment says whether these are safe.</p>", gapList(context.gaps)]
-      : [title, "<p>No Gap is recorded. Values and seeds outside the ones above were still not tested.</p>"];
+      ? [title, html`<p>Nothing in this Assessment says whether these are safe.</p>`, gapList(context.gaps)]
+      : [title, html`<p>No Gap is recorded. Values and seeds outside the ones above were still not tested.</p>`];
   }
   const limits = [
     ...model.coverage_statement.blocked.map((row) => `${row.flow} (${row.status}): ${row.notes}`),
@@ -434,109 +443,104 @@ function gapsSection(model: AssessmentModel, context: AssessmentContext | null):
   ];
   return [
     title,
-    "<p>This page was rendered from Engine Output alone. The Gaps, Firing Checks and Causal Traces come with the delivered Assessment.</p>",
-    ...(limits.length > 0 ? [`<ul>${limits.map((limit) => `<li>${inline(limit)}</li>`).join("")}</ul>`] : [])
+    html`<p>This page was rendered from Engine Output alone. The Gaps, Firing Checks and Causal Traces come with the delivered Assessment.</p>`,
+    ...(limits.length > 0 ? [html`<ul>${limits.map((limit) => html`<li>${prose(limit)}</li>`)}</ul>`] : [])
   ];
 }
 
 const FIRING_CHECK_WORDS = { fired: "fired", "did-not-fire": "did not fire", "not-run": "not run" } as const;
 
-function invariantsSection(context: AssessmentContext | null): string[] {
+function invariantsSection(context: AssessmentContext | null, table: BreachTable): Markup[] {
   if (context === null || context.invariants.length === 0) return [];
-  const rows = context.invariants
-    .map(
-      (invariant) =>
-        `<tr><th scope="row">${code(invariant.id)}</th><td>${
-          invariant.provenance === "floor" ? `Floor Invariant (${escapeHtml(context.family)})` : "written for this program"
-        }</td><td>${FIRING_CHECK_WORDS[invariant.firing_check]}</td><td>${invariant.outcome === "gap" ? "Gap" : invariant.outcome}</td></tr>`
-    )
-    .join("\n");
+  const judged = new Map(table.rows.map((row) => [row.invariant, row]));
+  const rows = context.invariants.map(
+    (invariant) =>
+      html`<tr><th scope="row">${code(invariant.id)}</th><td>${
+        invariant.provenance === "floor" ? `Floor Invariant (${context.family})` : "written for this program"
+      }</td><td>${FIRING_CHECK_WORDS[invariant.firing_check]}</td><td>${outcomeWords(invariant.outcome, judged.get(invariant.id)!, table)}</td></tr>`
+  );
   return [
-    "<h2>Invariants</h2>",
-    "<p>A Firing Check injects a violation to prove the invariant can catch one. Without it, silence counts for nothing.</p>",
-    '<div class="scroll" tabindex="0" role="region" aria-label="Invariants"><table>' +
-      '<thead><tr><th scope="col">Invariant</th><th scope="col">Where it comes from</th><th scope="col">Firing Check</th><th scope="col">Outcome</th></tr></thead>' +
-      `<tbody>\n${rows}\n</tbody></table></div>`
+    html`<h2>Invariants</h2>`,
+    html`<p>A Firing Check injects a violation to prove the invariant can catch one. Without it, silence counts for nothing.</p>`,
+    html`<div class="scroll" tabindex="0" role="region" aria-label="Invariants"><table><thead><tr><th scope="col">Invariant</th><th scope="col">Where it comes from</th><th scope="col">Firing Check</th><th scope="col">Outcome</th></tr></thead><tbody>
+${joined(rows)}
+</tbody></table></div>`
   ];
 }
 
-export function assumptionList(assumptions: AssessmentContext["scope_declaration"]): string {
-  return `<ul class="gaps">${assumptions
-    .map(
-      (entry) =>
-        `<li>${inline(entry.assumption)}<p class="note">Why: ${inline(entry.reason)}</p>` +
-        `<p class="note">To change it: ${code(entry.override)}</p></li>`
-    )
-    .join("\n")}</ul>`;
+/** The outcome the Assessment reports, unless it says held and the run does not show that at every value. */
+function outcomeWords(outcome: AssessmentContext["invariants"][number]["outcome"], row: BreachRow, table: BreachTable): string {
+  if (outcome !== "held" || row.verdict === "held") return outcome === "gap" ? "Gap" : outcome;
+  const open = table.values.filter((_, index) => row.cells[index]!.state !== "held");
+  if (open.length === table.values.length) return "not judged";
+  return `not judged at ${open.length > 4 ? `${open.length} tested values` : anyOf(open.map((value) => value.label))}`;
 }
 
-function scopeSection(context: AssessmentContext | null): string[] {
+export function assumptionList(assumptions: AssessmentContext["scope_declaration"]): Markup {
+  return html`<ul class="gaps">${assumptions.map(
+    (entry) =>
+      html`<li>${prose(entry.assumption)}<p class="note">Why: ${prose(entry.reason)}</p><p class="note">To change it: ${code(entry.override)}</p></li>`
+  )}</ul>`;
+}
+
+function scopeSection(context: AssessmentContext | null): Markup[] {
   if (context === null) return [];
-  const names = (values: string[]) => (values.length > 0 ? values.map(code).join(", ") : "none");
+  const names = (values: string[]) => (values.length > 0 ? joined(values.map(code), ", ") : "none");
   const { instructions, actors } = context.coverage;
   return [
-    "<h2>What was assumed and exercised</h2>",
-    `<p>Instructions exercised: ${names(instructions.exercised)}. Not exercised: ${names(instructions.not_exercised)}.</p>`,
-    `<p>Actors exercised: ${names(actors.exercised)}. Not exercised: ${names(actors.not_exercised)}.</p>`,
+    html`<h2>What was assumed and exercised</h2>`,
+    html`<p>Instructions exercised: ${names(instructions.exercised)}. Not exercised: ${names(instructions.not_exercised)}.</p>`,
+    html`<p>Actors exercised: ${names(actors.exercised)}. Not exercised: ${names(actors.not_exercised)}.</p>`,
     ...(context.scope_declaration.length > 0
       ? [
-          `<details><summary>${plural(context.scope_declaration.length, "assumption")} made in place of asking (Depth: ${escapeHtml(context.depth)})</summary>` +
-            `<div class="in">${assumptionList(context.scope_declaration)}</div></details>`
+          html`<details><summary>${plural(context.scope_declaration.length, "assumption")} made in place of asking (Depth: ${context.depth})</summary><div class="in">${assumptionList(context.scope_declaration)}</div></details>`
         ]
       : [])
   ];
 }
 
-function rerunSection(model: AssessmentModel): string[] {
+function rerunSection(model: AssessmentModel): Markup[] {
   const { commands } = model.reproduction;
   if (commands.length === 0) return [];
   return [
-    "<h2>Rerun the whole Assessment</h2>",
-    `<p>In order, in the folder that holds ${code(".riptide/")}:</p>`,
+    html`<h2>Rerun the whole Assessment</h2>`,
+    html`<p>In order, in the folder that holds ${code(".riptide/")}:</p>`,
     ...commands.map((command, index) => commandBlock(command, `rerun step ${index + 1} of ${commands.length}`))
   ];
 }
 
-function engineOutputSection(markdown: string, model: AssessmentModel, open: boolean): string {
+function engineOutputSection(markdown: string, model: AssessmentModel, open: boolean): Markup {
   let body = markdownToHtml(markdown, 1).replace(/<h2 class="rt-h1">[\s\S]*?<\/h2>\n?/, "");
-  const heatmap = model.surface ? renderHeatmapHtml(model.surface) : "";
-  if (heatmap) body = replaceFailureHeatmapSection(body, heatmap);
-  return [
-    "<h2>Full Engine Output</h2>",
-    `<p class="note">Assessment digest ${code(model.assessment_digest)}</p>`,
-    `<details${open ? " open" : ""}><summary>Everything the Engine recorded</summary><div class="in engine">`,
-    body,
-    "</div></details>"
-  ].join("\n");
+  const heatmap = model.surface ? renderHeatmapHtml(model.surface) : null;
+  if (heatmap) body = replaceFailureHeatmapSection(body, heatmap.toString());
+  return html`<h2>Full Engine Output</h2>
+<p class="note">Assessment digest ${code(model.assessment_digest)}</p>
+<details${trusted(open ? " open" : "")}><summary>Everything the Engine recorded</summary><div class="in engine">
+${trusted(body)}
+</div></details>`;
 }
 
 // ---------------------------------------------------------------------------
 // Cover page for the PDF
 // ---------------------------------------------------------------------------
 
-function coverPage(model: AssessmentModel): string {
-  const meta = [
-    metaItem("Protocol", model.protocol.name),
-    metaItem("Verdict", VERDICT_WORDS[model.verdict.value]),
-    ...(model.protocol.assessment_date?.trim() ? [metaItem("Date", model.protocol.assessment_date)] : []),
-    metaItem("Commit", model.protocol.commit?.trim() || "not declared")
+function coverPage(model: AssessmentModel): Markup {
+  const meta: Array<[string, string]> = [
+    ["Protocol", model.protocol.name],
+    ["Verdict", VERDICT_WORDS[model.verdict.value]],
+    ...(model.protocol.assessment_date?.trim() ? ([["Date", model.protocol.assessment_date]] as Array<[string, string]>) : []),
+    ["Commit", model.protocol.commit?.trim() || "not declared"]
   ];
   const art = readBrandAsset("cover-art.png").toString("base64");
-  return [
-    '<section class="rt-cover">',
-    `<div class="rt-cover-art" aria-hidden="true"><img class="rt-cover-art-img" src="data:image/png;base64,${art}" alt=""></div>`,
-    '<div class="rt-cover-inner">',
-    `<div class="rt-brand">${RIPTIDE_LOGO_SVG}</div>`,
-    `<div class="rt-cover-mid"><p class="rt-cover-title">${escapeHtml(model.protocol.name)} Assessment</p>`,
-    '<p class="rt-cover-boundary">Simulation evidence over a declared, fixed-seed region. It is not audit signoff, formal verification or a mainnet prediction.</p></div>',
-    `<dl class="rt-cover-meta">${meta.join("")}</dl>`,
-    "</div>",
-    "</section>"
-  ].join("\n");
-}
-
-function metaItem(label: string, value: string): string {
-  return `<div class="rt-cover-cell"><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`;
+  return html`<section class="rt-cover">
+<div class="rt-cover-art" aria-hidden="true"><img class="rt-cover-art-img" src="data:image/png;base64,${art}" alt=""></div>
+<div class="rt-cover-inner">
+<div class="rt-brand">${RIPTIDE_LOGO}</div>
+<div class="rt-cover-mid"><p class="rt-cover-title">${model.protocol.name} Assessment</p>
+<p class="rt-cover-boundary">Simulation evidence over a declared, fixed-seed region. It is not audit signoff, formal verification or a mainnet prediction.</p></div>
+<dl class="rt-cover-meta">${meta.map(([label, value]) => html`<div class="rt-cover-cell"><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>
+</div>
+</section>`;
 }
 
 /** Swap the markdown glyph heatmap for the drawn one; the headings are one level down, inside the Engine Output. */
@@ -559,97 +563,68 @@ interface PooledRate {
   rate: number | null;
 }
 
-/** Render the visual heatmap, or `""` when the surface has no placeable runs. */
-function renderHeatmapHtml(surface: RiskSurfaceDocument): string {
+/** Render the visual heatmap, or null when the surface has no placeable runs. */
+function renderHeatmapHtml(surface: RiskSurfaceDocument): Markup | null {
   const ranked = surface.sensitivity.ranking;
-  if (surface.axes.length === 0 || ranked.length === 0) return "";
-  if (!surface.cells.some((cell) => cell.run_count > 0)) return "";
+  if (surface.axes.length === 0 || ranked.length === 0) return null;
+  if (!surface.cells.some((cell) => cell.run_count > 0)) return null;
 
   const rowAxis = axisByName(surface, ranked[0]!.axis);
-  if (!rowAxis) return "";
+  if (!rowAxis) return null;
   const colAxis = ranked.length >= 2 ? axisByName(surface, ranked[1]!.axis) ?? null : null;
 
   return colAxis ? render2dHeatmap(surface, rowAxis, colAxis) : render1dHeatmap(surface, rowAxis);
 }
 
-function render2dHeatmap(
-  surface: RiskSurfaceDocument,
-  rowAxis: RiskSurfaceAxis,
-  colAxis: RiskSurfaceAxis
-): string {
-  const head = [
-    `<th class="rt-hm-corner" scope="col">${escapeHtml(rowAxis.name)} ↓ / ${escapeHtml(colAxis.name)} →</th>`,
-    ...colAxis.bins.map((bin) => `<th class="rt-hm-axis" scope="col">${escapeHtml(bin.label)}</th>`)
-  ].join("");
-
-  const rows = rowAxis.bins
-    .map((rowBin) => {
-      const cells = colAxis.bins
-        .map((colBin) =>
-          heatmapCell(
-            poolCells(surface.cells, [
-              [rowAxis.name, rowBin.index],
-              [colAxis.name, colBin.index]
-            ])
-          )
+function render2dHeatmap(surface: RiskSurfaceDocument, rowAxis: RiskSurfaceAxis, colAxis: RiskSurfaceAxis): Markup {
+  const rows = rowAxis.bins.map(
+    (rowBin) =>
+      html`<tr><th class="rt-hm-axis" scope="row">${rowBin.label}</th>${colAxis.bins.map((colBin) =>
+        heatmapCell(
+          poolCells(surface.cells, [
+            [rowAxis.name, rowBin.index],
+            [colAxis.name, colBin.index]
+          ])
         )
-        .join("");
-      return `<tr><th class="rt-hm-axis" scope="row">${escapeHtml(rowBin.label)}</th>${cells}</tr>`;
-    })
-    .join("\n");
-
-  return [
-    '<figure class="rt-heatmap">',
-    `<figcaption class="rt-label">Rows: ${escapeHtml(rowAxis.name)} (rank 1) · Columns: ${escapeHtml(colAxis.name)} (rank 2)</figcaption>`,
-    '<table class="rt-hm-grid">',
-    `<thead><tr>${head}</tr></thead>`,
-    `<tbody>\n${rows}\n</tbody>`,
-    "</table>",
-    HEATMAP_LEGEND,
-    "</figure>"
-  ].join("\n");
-}
-
-function render1dHeatmap(surface: RiskSurfaceDocument, rowAxis: RiskSurfaceAxis): string {
-  const rows = rowAxis.bins
-    .map((bin) => {
-      const pooled = poolCells(surface.cells, [[rowAxis.name, bin.index]]);
-      return `<tr><th class="rt-hm-axis" scope="row">${escapeHtml(bin.label)}</th>${heatmapCell(pooled)}<td class="rt-hm-n-col">${pooled.runs}</td></tr>`;
-    })
-    .join("\n");
-  return [
-    '<figure class="rt-heatmap">',
-    `<figcaption class="rt-label">Axis: ${escapeHtml(rowAxis.name)} (most sensitive)</figcaption>`,
-    '<table class="rt-hm-grid">',
-    `<thead><tr><th class="rt-hm-corner" scope="col">${escapeHtml(rowAxis.name)}</th><th class="rt-hm-axis" scope="col">Failure rate</th><th class="rt-hm-axis" scope="col">Runs</th></tr></thead>`,
-    `<tbody>\n${rows}\n</tbody>`,
-    "</table>",
-    HEATMAP_LEGEND,
-    "</figure>"
-  ].join("\n");
-}
-
-function heatmapCell(pooled: PooledRate): string {
-  if (pooled.rate === null) {
-    return '<td class="rt-hm-cell rt-hm-empty">—</td>';
-  }
-  const bucket = shadeBucket(pooled.rate);
-  return (
-    `<td class="rt-hm-cell ${bucket.cls}">` +
-    `<span class="rt-hm-rate">${formatPercent(pooled.rate)}</span>` +
-    `<span class="rt-hm-n">n=${pooled.runs}</span>` +
-    "</td>"
+      )}</tr>`
   );
+  return html`<figure class="rt-heatmap">
+<figcaption class="rt-label">Rows: ${rowAxis.name} (rank 1) · Columns: ${colAxis.name} (rank 2)</figcaption>
+<table class="rt-hm-grid">
+<thead><tr><th class="rt-hm-corner" scope="col">${rowAxis.name} ↓ / ${colAxis.name} →</th>${colAxis.bins.map(
+    (bin) => html`<th class="rt-hm-axis" scope="col">${bin.label}</th>`
+  )}</tr></thead>
+<tbody>
+${joined(rows)}
+</tbody>
+</table>
+${HEATMAP_LEGEND}
+</figure>`;
 }
 
-const HEATMAP_LEGEND =
-  '<div class="rt-hm-legend">' +
-  '<span class="rt-hm-key rt-hm-b0">0–25%</span>' +
-  '<span class="rt-hm-key rt-hm-b1">25–50%</span>' +
-  '<span class="rt-hm-key rt-hm-b2">50–75%</span>' +
-  '<span class="rt-hm-key rt-hm-b3">75–100%</span>' +
-  '<span class="rt-hm-key rt-hm-empty">no runs</span>' +
-  "</div>";
+function render1dHeatmap(surface: RiskSurfaceDocument, rowAxis: RiskSurfaceAxis): Markup {
+  const rows = rowAxis.bins.map((bin) => {
+    const pooled = poolCells(surface.cells, [[rowAxis.name, bin.index]]);
+    return html`<tr><th class="rt-hm-axis" scope="row">${bin.label}</th>${heatmapCell(pooled)}<td class="rt-hm-n-col">${pooled.runs}</td></tr>`;
+  });
+  return html`<figure class="rt-heatmap">
+<figcaption class="rt-label">Axis: ${rowAxis.name} (most sensitive)</figcaption>
+<table class="rt-hm-grid">
+<thead><tr><th class="rt-hm-corner" scope="col">${rowAxis.name}</th><th class="rt-hm-axis" scope="col">Failure rate</th><th class="rt-hm-axis" scope="col">Runs</th></tr></thead>
+<tbody>
+${joined(rows)}
+</tbody>
+</table>
+${HEATMAP_LEGEND}
+</figure>`;
+}
+
+function heatmapCell(pooled: PooledRate): Markup {
+  if (pooled.rate === null) return html`<td class="rt-hm-cell rt-hm-empty">—</td>`;
+  return html`<td class="rt-hm-cell ${shadeBucket(pooled.rate).cls}"><span class="rt-hm-rate">${formatPercent(pooled.rate)}</span><span class="rt-hm-n">n=${pooled.runs}</span></td>`;
+}
+
+const HEATMAP_LEGEND = html`<div class="rt-hm-legend"><span class="rt-hm-key rt-hm-b0">0–25%</span><span class="rt-hm-key rt-hm-b1">25–50%</span><span class="rt-hm-key rt-hm-b2">50–75%</span><span class="rt-hm-key rt-hm-b3">75–100%</span><span class="rt-hm-key rt-hm-empty">no runs</span></div>`;
 
 function shadeBucket(rate: number): { cls: string } {
   if (rate < 0.25) return { cls: "rt-hm-b0" };
@@ -823,6 +798,11 @@ function splitRow(row: string): string[] {
 // ---------------------------------------------------------------------------
 // Inline formatting + escaping
 // ---------------------------------------------------------------------------
+
+/** Program-supplied prose, with its backticks and bold drawn. */
+function prose(text: string): Markup {
+  return trusted(inline(text));
+}
 
 function inline(text: string): string {
   let html = escapeHtml(text);
