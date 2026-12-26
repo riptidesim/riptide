@@ -103,7 +103,8 @@ is the whole answer: `added`, `broke-now`, `not-judged` or `clear`.
 the runs: when the simulation changed too, say that a moved result may come
 from it. Report the added Breaches first. `--html <file>` also writes the
 comparison as one self-contained page, such as
-`.riptide/assessments/002/delta.html`.
+`.riptide/assessments/002/delta.html`. A worked example, from the changed line
+to what to tell the developer: [`./examples/comparison.md`](./examples/comparison.md).
 
 CI may rerun an existing Assessment's own pinned commands and compare the
 result. It never creates an Assessment, so the rerun has no Assessment Context
