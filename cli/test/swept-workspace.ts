@@ -38,6 +38,8 @@ export interface AssessmentSpec extends SweepSpec {
   protocolName?: string;
   gap?: { subject: string; reason: string; unblock: string };
   trace?: string;
+  /** The surface came from an Engine that did not record which invariant broke at which value. */
+  unnamed?: boolean;
 }
 
 export interface Driven {
@@ -139,6 +141,11 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
 /** Render and compose one Assessment into `.riptide/assessments/<name>`; returns its directory. */
 export async function deliver(cwd: string, name: string, spec: AssessmentSpec = {}): Promise<string> {
   await surface(cwd, spec);
+  if (spec.unnamed) {
+    const file = path.join(cwd, ".riptide", "campaign-summary.json");
+    const { guided_sim_value_outcomes: _named, ...older } = JSON.parse(await readFile(file, "utf8"));
+    await writeFile(file, JSON.stringify(older));
+  }
   const dir = `.riptide/assessments/${name}`;
   const engine = cliPackageVersion();
   const input = path.join(cwd, "input.json");

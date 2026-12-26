@@ -124,6 +124,14 @@ test("html report: a failing gate writes no page", async () => {
   await assert.rejects(readFile(path.join(cwd, dir, "assessment.html")));
 });
 
+test("html report: an Assessment from before the Engine named invariants per value still validates, and shows only what it records", async () => {
+  const html = await page({ breaks: { debt_below_max_borrow: [90, 80] }, unnamed: true });
+  assert.match(html, /<h1>1 invariant broke, first at oracle_price 90<\/h1>/);
+  const cells = row(html, "debt_below_max_borrow");
+  assert.equal(cells[1], "90 Broke");
+  assert.doesNotMatch(cells[2]!, /Held/, "a value where something broke is not shown as held");
+});
+
 // ---------------------------------------------------------------------------
 // Comparison
 // ---------------------------------------------------------------------------
@@ -188,6 +196,15 @@ test("delta: a Breach whose invariant can no longer be judged is not a fix", asy
 
   const unfired = await compare(before, { unfired: ["debt_below_max_borrow"] });
   assert.equal(unfired.envelope.data.breaches.summary.fixed, 0);
+});
+
+test("delta: an Assessment that does not name invariants per value is compared, and never read as a fix it cannot show", async () => {
+  const breaks = { debt_below_max_borrow: [90, 80] };
+  const { exitCode, envelope } = await compare({ breaks, unnamed: true }, { breaks });
+  assert.equal(exitCode, 0, JSON.stringify(envelope.error));
+  assert.equal(envelope.data.breaches.summary.fixed, 0);
+  assert.equal(envelope.data.breaches.summary.added, 0);
+  assert.ok(changesOf(envelope).includes("unchanged debt_below_max_borrow 90"));
 });
 
 test("delta: refuses Assessments that are not comparable, and says why", async () => {

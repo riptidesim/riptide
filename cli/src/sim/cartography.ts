@@ -8,6 +8,7 @@ import { canonicalJson, sha256Hex } from "../state-pack/json.js";
 import {
   buildRiskSurfaceDocument,
   serializeRiskSurface,
+  type RiskSurfaceAxis,
   type RiskSurfaceRunInput
 } from "../campaign/surface.js";
 import type {
@@ -20,6 +21,7 @@ import type {
   GuidedSimStepCheck,
   GuidedSimStoppedRun
 } from "../campaign/aggregation.js";
+import { valueOutcomes, type ValueOutcomeRun } from "../campaign/value-outcomes.js";
 import { AXIS_CONTROLS, type AxisControl, type JsonScalar, type ParameterDistribution, type RetentionLabel } from "../campaign/schema.js";
 import {
   buildExecutionHonestyReport,
@@ -302,6 +304,23 @@ function finishedMetrics(iteration: GuidedSimIteration): Record<string, number> 
   return iterationFinished(iteration) ? (iteration.metrics ?? {}) : null;
 }
 
+/** What each iteration says about each invariant, for the per-value outcomes. */
+export function valueOutcomeRuns(runDoc: GuidedSimRunDocument): ValueOutcomeRun[] {
+  return runDoc.iterations.map((iteration) => ({
+    coordinate: iteration.parameters ?? {},
+    seed: iteration.seed,
+    finished: iterationFinished(iteration),
+    broke: iteration.invariant_fires ?? [],
+    unjudged: (iteration.step_checked_invariants ?? []).filter((invariant) => neverJudged(iteration, invariant))
+  }));
+}
+
+/** Whether no check after a flow step could read what `invariant` needs. */
+function neverJudged(iteration: GuidedSimIteration, invariant: string): boolean {
+  const changes = (iteration.invariant_steps ?? []).filter((entry) => entry.invariant === invariant);
+  return changes.length === 1 && changes[0]!.outcome === "unavailable" && changes[0]!.step === 0;
+}
+
 /** The runs that broke an invariant and then stopped with an error. */
 export function stoppedAfterBreach(runDoc: GuidedSimRunDocument): GuidedSimStoppedRun[] {
   return runDoc.iterations
@@ -491,6 +510,7 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     sweep,
     runs,
     runDoc,
+    surfaceAxes: surface.axes,
     executionHonesty,
     ...(input.simCrate !== undefined ? { simCrate: input.simCrate } : {}),
     ...(input.provenance !== undefined ? { provenance: input.provenance } : {})
@@ -523,6 +543,7 @@ interface SynthesizeSummaryInput {
   sweep: SweepConfig;
   runs: RiskSurfaceRunInput[];
   runDoc: GuidedSimRunDocument;
+  surfaceAxes: RiskSurfaceAxis[];
   executionHonesty: ExecutionHonestyReport;
   simCrate?: string;
   provenance?: SummaryProvenance;
@@ -673,7 +694,7 @@ export function stepChecks(runDoc: GuidedSimRunDocument): GuidedSimStepCheck[] {
         }
         if (changes[changes.length - 1]!.outcome === "held") tally.recovered += 1;
       }
-      if (changes.length === 1 && changes[0]!.outcome === "unavailable" && changes[0]!.step === 0) tally.unjudged += 1;
+      if (neverJudged(iteration, invariant)) tally.unjudged += 1;
       tallies.set(invariant, tally);
     }
   }
@@ -867,6 +888,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     ...withNonEmpty("guided_sim_skips", skippedActions(input.runDoc)),
     ...withNonEmpty("guided_sim_step_checks", stepChecks(input.runDoc)),
     ...withNonEmpty("guided_sim_stopped_after_breach", stoppedAfterBreach(input.runDoc)),
+    ...withDefined("guided_sim_value_outcomes", valueOutcomes(input.surfaceAxes, valueOutcomeRuns(input.runDoc))),
     ...(input.runDoc.flows_per_iteration !== undefined
       ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
       : {}),

@@ -350,6 +350,52 @@ test("sim cartography: a 2-D sweep maps both axes into a full 2-D surface + rows
   assert.match(narrative, /\| 300 \| █ 100\.0% \| █ 100\.0% \| ▓ 50\.0% \|/);
 });
 
+test("sim cartography: the summary names which invariant broke at which tested value", () => {
+  const run = (value: number, seed: string, extra: object = {}) => ({
+    iteration: 0,
+    seed,
+    status: "passed",
+    parameters: { rate_shock_bps: value },
+    ...extra
+  });
+  const { campaignSummary } = buildCartographyArtifacts({
+    runDoc: {
+      status: "passed",
+      base_seed: "52".repeat(32),
+      retained_failing_seed: null,
+      iterations: [
+        run(0, "a"),
+        run(0, "b", { status: "failed", error: "boom" }),
+        run(300, "c", { invariant_fires: ["solvency", "floor"] }),
+        run(300, "d", {
+          invariant_fires: ["solvency"],
+          step_checked_invariants: ["price"],
+          invariant_steps: [{ invariant: "price", step: 0, outcome: "unavailable" }]
+        })
+      ]
+    },
+    sweep: { name: "rate_shock_bps", values: [300, 0], seedsPerValue: 2 },
+    cartography: CARTO
+  });
+  assert.deepEqual(campaignSummary.guided_sim_value_outcomes, {
+    schema_version: "value-outcomes.v1",
+    axes: ["rate_shock_bps"],
+    values: [
+      {
+        coordinate: { rate_shock_bps: 300 },
+        runs: 2,
+        unfinished_runs: 0,
+        broke: [
+          { invariant: "floor", runs: 1, seed: "c" },
+          { invariant: "solvency", runs: 2, seed: "c" }
+        ],
+        unjudged: [{ invariant: "price", runs: 1 }]
+      },
+      { coordinate: { rate_shock_bps: 0 }, runs: 2, unfinished_runs: 1, broke: [], unjudged: [] }
+    ]
+  });
+});
+
 test("sim cartography: a sweep axis declares who controls it, in both manifest forms", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "carto-control-"));
   try {

@@ -4,6 +4,7 @@
 // weaker is named as what it is, never as a pass.
 
 import { compareCodePoints } from "../compare.js";
+import type { ValueOutcomes } from "../campaign/value-outcomes.js";
 import type { AssessmentContext } from "./context.js";
 import type { AssessmentModel } from "./model.js";
 
@@ -37,18 +38,20 @@ export interface BreachTable {
   rows: BreachRow[];
 }
 
+const WHOLE_RUN = "whole run";
 const NO_FIRING_CHECK = "no Firing Check fired";
 const NO_CONTEXT = "Firing Check not recorded here";
 
 /** Build the table from Engine Output, and from the Assessment Context once it is written. */
 export function breachTable(model: AssessmentModel, context: AssessmentContext | null): BreachTable {
-  const axes = model.value_outcomes?.axes ?? model.surface?.axes.map((axis) => axis.name) ?? [];
+  const outcomes = outcomesOf(model);
+  const axes = outcomes?.axes ?? model.surface?.axes.map((axis) => axis.name) ?? [];
   const declared = new Map((context?.invariants ?? []).map((invariant) => [invariant.id, invariant]));
   const names = new Set([
     ...declared.keys(),
     ...(context?.breaches ?? []).map((breach) => breach.invariant_id),
     ...(model.scope.step_checks ?? []).map((check) => check.invariant),
-    ...(model.value_outcomes?.values ?? []).flatMap((value) => value.broke.map((entry) => entry.invariant))
+    ...(outcomes?.values ?? []).flatMap((value) => value.broke.map((entry) => entry.invariant))
   ]);
   const values = testedValues(model, axes);
   const rows = [...names].map((invariant): BreachRow => {
@@ -69,11 +72,17 @@ export function breachTable(model: AssessmentModel, context: AssessmentContext |
   return { axes, values, rows };
 }
 
+/** Which invariant broke where, as the Engine recorded it; undefined on Engine Output from before it did. */
+export function outcomesOf(model: AssessmentModel): ValueOutcomes | undefined {
+  return model.value_outcomes ?? model.correctness?.guided_sim?.value_outcomes;
+}
+
 function testedValues(model: AssessmentModel, axes: string[]): TestedValue[] {
-  if (model.value_outcomes) {
-    return model.value_outcomes.values.map((value) => ({
+  const outcomes = outcomesOf(model);
+  if (outcomes) {
+    return outcomes.values.map((value) => ({
       label: labelOf(axes.map((axis) => [axis, String(value.coordinate[axis])])),
-      coordinate: value.coordinate,
+      coordinate: axes.length > 0 ? value.coordinate : null,
       runs: value.runs,
       unfinished_runs: value.unfinished_runs
     }));
@@ -94,10 +103,11 @@ function testedValues(model: AssessmentModel, axes: string[]): TestedValue[] {
       };
     });
   }
-  return [{ label: "whole run", coordinate: null, runs: model.correctness?.guided_sim?.iterations ?? 0, unfinished_runs: 0 }];
+  return [{ label: WHOLE_RUN, coordinate: null, runs: model.correctness?.guided_sim?.iterations ?? 0, unfinished_runs: 0 }];
 }
 
 function labelOf(parts: Array<[string, string]>): string {
+  if (parts.length === 0) return WHOLE_RUN;
   return parts.length === 1 ? parts[0]![1] : parts.map(([axis, value]) => `${axis}=${value}`).join(", ");
 }
 
@@ -109,7 +119,7 @@ function cellOf(
   index: number,
   unchecked: string | null
 ): Cell {
-  const outcome = model.value_outcomes?.values[index];
+  const outcome = outcomesOf(model)?.values[index];
   if (outcome) {
     const broke = outcome.broke.find((entry) => entry.invariant === invariant);
     if (broke) return { state: "broke", runs: broke.runs, seed: broke.seed };

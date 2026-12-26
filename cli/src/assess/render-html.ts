@@ -5,7 +5,7 @@ import type {
 } from "../campaign/surface.js";
 
 import { cliPackageVersion } from "../version.js";
-import { breachTable, describeCell, type BreachRow, type BreachTable, type Cell } from "./breach-table.js";
+import { breachTable, describeCell, outcomesOf, type BreachRow, type BreachTable, type Cell } from "./breach-table.js";
 import { breachReplayCommand, type AssessmentContext } from "./context.js";
 import {
   anyOf,
@@ -245,15 +245,15 @@ function ratio(exercise: { exercised: string[]; not_exercised: string[] }): stri
 
 function resultsSection(model: AssessmentModel, table: BreachTable, context: AssessmentContext | null): string[] {
   if (table.rows.length === 0 && model.surface === null) return [];
-  const named = table.rows.length > 0 && !(context === null && model.value_outcomes === undefined);
-  const heatmap = model.surface && (!named || table.axes.length > 1 || !model.value_outcomes) ? renderHeatmapHtml(model.surface) : "";
+  const named = table.rows.length > 0 && !(context === null && outcomesOf(model) === undefined);
+  const heatmap = model.surface && (!named || table.axes.length > 1 || !outcomesOf(model)) ? renderHeatmapHtml(model.surface) : "";
   return [
     "<h2>Result at each tested value</h2>",
     ...(named
       ? table.axes.length > 1
         ? [valueList(table)]
         : [
-            ...(model.value_outcomes?.values[0] && table.axes.length === 1
+            ...(outcomesOf(model)?.values[0] && table.axes.length === 1
               ? [`<p class="note">Values of ${code(table.axes[0]!)}, in the order the sweep lists them.</p>`]
               : []),
             valueMap(table)

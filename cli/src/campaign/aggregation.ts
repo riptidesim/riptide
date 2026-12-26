@@ -2,6 +2,7 @@ import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
 import type { JsonValue } from "../state-pack/json.js";
 
 import type { JsonScalar, RetentionLabel } from "./schema.js";
+import type { ValueOutcomes } from "./value-outcomes.js";
 
 /** Transactions of one instruction the program refused with one error. */
 export interface GuidedSimSkip {
@@ -183,6 +184,12 @@ export interface CampaignSummaryJson {
    * did not finish. Absent when there were none.
    */
   guided_sim_stopped_after_breach?: GuidedSimStoppedRun[];
+  /**
+   * Additive, optional: which invariant broke at which tested value. The
+   * surface pools every invariant into one failure rate per cell. Absent when
+   * an axis is not a list of values, and in summaries written before.
+   */
+  guided_sim_value_outcomes?: ValueOutcomes;
   /**
    * Additive, optional: the execution-honesty gate report for a guided-sim
    * sweep (positive control / lifecycle-executed / determinism). Set only by the

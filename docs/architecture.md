@@ -367,10 +367,10 @@ text output without it is a debugging aid for contributors.
   either side at each tested value as `added`, `fixed`, `unchanged` or
   `not_judged`, and `program_changed` / `simulation_changed` say whether the
   loaded binaries and the sim crate's inputs differ (`null` when not
-  recorded). It reads the Engine Output's `value_outcomes`, which `assess`
-  fills from the run document whose sha256 the surface recorded, when that
-  run is in the root; an Assessment without it falls back to the Breaches its
-  Assessment Context names, and marks what that cannot settle `not_judged`.
+  recorded). It reads the Engine Output's `value_outcomes`, which `sim
+  surface` records in the campaign summary as `guided_sim_value_outcomes`; an
+  Assessment without it falls back to the Breaches its Assessment Context
+  names, and marks what that cannot settle `not_judged`.
   `--html <file>` also writes the comparison as a page.
   `--fail-on-added-breach` exits 3 when a Breach was added or a result can no
   longer be judged. Two Assessments are of the same program when the program
