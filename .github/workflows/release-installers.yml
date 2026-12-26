@@ -40,3 +40,10 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/install-release.ps1 -DryRun -ReleaseBaseUrl "https://example.test/releases"
+      - name: Refuse without a mirror, since no Windows bundle is published
+        shell: pwsh
+        run: |
+          $output = ./scripts/install-release.ps1 -DryRun *>&1 | Out-String
+          Write-Host $output
+          if ($LASTEXITCODE -ne 1 -or $output -notmatch "not published yet") { exit 1 }
+          exit 0

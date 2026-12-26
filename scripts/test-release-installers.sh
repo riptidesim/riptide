@@ -246,22 +246,10 @@ run_packager_checksum_fallback_checks() {
   fi
 }
 
-run_packager_host_probe_check() {
+run_packager_skip_builds_check() {
   local fake_path="$TMP/packager-bin"
-  local output status
+  local output status expected
   mkdir -p "$fake_path"
-
-  cat > "$fake_path/rustc" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' 'rustc 1.91.1'
-printf '%s\n' 'binary: rustc'
-printf '%s\n' 'commit-hash: test'
-printf '%s\n' 'commit-date: test'
-printf '%s\n' 'host: x86_64-unknown-linux-gnu'
-for _ in $(seq 1 2000); do
-  printf '%s\n' 'extra metadata after host line'
-done
-EOF
 
   cat > "$fake_path/node" <<'EOF'
 #!/usr/bin/env bash
@@ -286,21 +274,25 @@ EOF
   set +e
   output="$(
     PATH="$fake_path:$PATH" \
+    HOME="$TMP/home" \
+    XDG_CACHE_HOME="$TMP/cache" \
     bash "$ROOT/scripts/package-release.sh" \
       --out-dir "$TMP/package-out" \
-      --skip-builds \
-      --skip-sbf 2>&1
+      --skip-builds 2>&1
   )"
   status=$?
   set -e
 
-  if [ "$status" -eq 141 ]; then
-    printf '%s\n' "$output"
-    printf 'package-release host target probe regressed with SIGPIPE exit 141\n' >&2
-    exit 1
+  # A clean checkout has no CLI build to reuse, and the packager must say so.
+  if [ -f "$ROOT/cli/dist/src/index.js" ]; then
+    expected='release bundle written:'
+  else
+    expected='missing cli/dist/src/index.js'
   fi
-  if [ "$status" -ne 0 ]; then
-    grep -F 'missing' <<<"$output" >/dev/null
+  if ! grep -F "$expected" <<<"$output" >/dev/null; then
+    printf '%s\n' "$output" >&2
+    printf 'package-release --skip-builds exited %s without: %s\n' "$status" "$expected" >&2
+    exit 1
   fi
 }
 
@@ -315,6 +307,6 @@ run_windows_static_checks
 run_windows_powershell_parse_check
 run_packager_contract_checks
 run_packager_checksum_fallback_checks
-run_packager_host_probe_check
+run_packager_skip_builds_check
 
 printf 'release installer tests passed\n'

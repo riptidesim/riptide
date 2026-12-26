@@ -119,7 +119,11 @@ function Get-Target {
 
   switch -Regex ($arch) {
     "^(X64|AMD64)$" {
-      Die "Windows release bundles are not currently published for v0.11.0. Use WSL/Linux, macOS, or build from source until riptide-x86_64-pc-windows-msvc.zip is attached to a release."
+      # Riptide's releases carry no Windows bundle; a mirror may.
+      if (-not $ReleaseBaseUrl) {
+        Die "Windows release bundles are not published yet. Use WSL, Linux or macOS, or set RIPTIDE_RELEASE_BASE_URL to a mirror that has riptide-x86_64-pc-windows-msvc.zip."
+      }
+      return "x86_64-pc-windows-msvc"
     }
     default {
       Die "no prebuilt Riptide release bundle for Windows $arch yet."
