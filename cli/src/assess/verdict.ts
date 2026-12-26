@@ -34,7 +34,7 @@ export function judge(evidence: Evidence): Judgement {
   if (broke === "yes") return { state: "broke" };
   const why =
     broke === "unnamed"
-      ? "an invariant broke here, but which one is not recorded"
+      ? "an invariant broke here, and the Engine Output does not say which"
       : fired === null
         ? "Firing Check not recorded here"
         : !fired

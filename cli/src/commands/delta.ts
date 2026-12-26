@@ -46,6 +46,14 @@ const FAILURE_CODES: Record<Exclude<ComparisonVerdict, "clear">, string> = {
   "not-judged": "delta_breach_not_judged"
 };
 
+const FAILURE_NEXT: Record<Exclude<ComparisonVerdict, "clear">, string> = {
+  added:
+    "replay each Breach at its seed with `riptide sim debug`, then fix the program or, if the change is intended, deliver a new Assessment",
+  "broke-now":
+    "replay each Breach at its seed with `riptide sim debug`; the previous Assessment cannot say whether it is new, so deliver a new Assessment to compare with from now on",
+  "not-judged": "each result says why it was not judged: make its Firing Check fire, or fix what stopped the runs, and rerun the Assessment"
+};
+
 /** The kinds of change behind those results: a Breach the previous Assessment does not show, or a result left open. */
 const NOT_CLEAR: ChangeKind[] = ["added", "broke_not_judged_before", "no_longer_judged", "never_judged"];
 
@@ -185,16 +193,13 @@ export async function runDelta(
       const failing = comparison.changes.filter((change) => NOT_CLEAR.includes(change.change));
       const named = failing.slice(0, 5).map((change) => `${change.invariant} at ${change.value} (${change.previous}, then ${change.current})`);
       if (failing.length > named.length) named.push(`${failing.length - named.length} more in data.breaches.changes`);
-      const breaks = comparison.verdict !== "not-judged";
       return fail(
         {
           code: FAILURE_CODES[comparison.verdict],
           message: oneLineMessage(
             `${countWords(comparison.summary, NOT_CLEAR) || "no invariant to compare"} since ${previousLabel}${named.length > 0 ? `: ${named.join("; ")}` : ""}`
           ),
-          next: breaks
-            ? "replay each Breach at its seed with `riptide sim debug`, then fix the program or, if the change is intended, deliver a new Assessment"
-            : "each result says why it was not judged: make its Firing Check fire, or fix what stopped the runs, and rerun the Assessment"
+          next: FAILURE_NEXT[comparison.verdict]
         },
         data,
         BREACH_ADDED_EXIT_CODE

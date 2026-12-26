@@ -130,7 +130,7 @@ function headline(model: AssessmentModel, context: AssessmentContext | null, tab
     const where = table.axes.length === 1 && heldBefore ? `, first at ${table.axes[0]} ${table.values[first]!.label}` : "";
     const partly = broke.some((row) => row.cells.some((cell) => cell.state === "not-judged"));
     const rest =
-      open.length > 0 ? `; ${open.length} more not fully judged` : partly ? "; not judged at every tested value" : "";
+      open.length > 0 ? `; ${open.length} more not fully judged` : partly ? "; some results not judged" : "";
     return opening(
       "bad",
       context ? "Breach" : "An invariant fired",

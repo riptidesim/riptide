@@ -139,6 +139,23 @@ test("html report: an Assessment from before the Engine named invariants per val
   assert.match(visible(html), /Something also broke at 80; this Assessment does not record which invariant\. Nothing broke at 100\./);
 });
 
+test("html report: the example Assessment from Engine 0.13.0 calls no value quiet where a run broke something", async () => {
+  const example = path.resolve(process.cwd(), "../programs/lending_pool/.riptide/assessments/001");
+  const read = async (file: string) => JSON.parse(await readFile(path.join(example, file), "utf8"));
+  const model = await read("assessment.json");
+  assert.equal(model.value_outcomes, undefined, "it does not name invariants per value");
+  const html = renderAssessmentHtml("", model, { context: await read("assessment-context.json") });
+  const quiet = /Nothing broke at ([^.]*)\./.exec(visible(html))?.[1] ?? "";
+  const axis = model.surface.axes[0];
+  for (const cell of model.surface.cells) {
+    const { label } = axis.bins[cell.coords[0].bin_index];
+    if (cell.invariant_failure_rate > 0) assert.ok(!quiet.match(/\d+/g)?.includes(label), `${label} broke, and the page says: ${quiet}`);
+  }
+  assert.equal(quiet, "100 or 95");
+  assert.match(visible(html), /3 invariants broke, first at oracle_price 90; some results not judged/);
+  assert.match(visible(html), /Something also broke at .*; this Assessment does not record which invariant\./);
+});
+
 test("html report: an unnamed break before the first Breach is not hidden behind it", async () => {
   const html = await page({
     breaks: { debt_below_max_borrow: [90, 80] },
