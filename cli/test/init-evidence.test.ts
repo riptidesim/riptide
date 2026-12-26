@@ -23,7 +23,7 @@ interface Mapping {
   amount: string | null;
   args: Record<string, number>;
   source_read: boolean;
-  accounts: Array<{ slot: string; how: string; evidence: string; basis: string }>;
+  accounts: Array<{ slot: string; how: string; entry?: string; evidence: string; basis: string }>;
 }
 interface AdapterJson {
   mapped_instructions: string[];
@@ -33,7 +33,7 @@ interface AdapterJson {
 }
 interface AdapterToml {
   accounts: Record<string, { kind: string; space: number; idl_type?: string; decoder?: string; address?: string }>;
-  instructions: Record<string, { action: string; amount?: string; args?: Record<string, number> }>;
+  instructions: Record<string, { action: string; amount?: string; args?: Record<string, number>; account_entries?: Record<string, string> }>;
   lineage: { inferred_assumptions: string[]; unsupported_fields: string[] };
 }
 
@@ -416,6 +416,31 @@ test("a slot already declared for another instruction is not offered a second en
   assert.doesNotMatch(next, /\[accounts\.position\]/);
 });
 
+test("the lines offered for an instruction whose slot means something else elsewhere give it an entry of its own", async () => {
+  const [, deposit] = BANK_IDL.instructions;
+  // `move_out` calls the actor's own tokens `vault_tokens`, and says nothing about `destination`.
+  const moveOut = {
+    name: "move_out",
+    discriminator: [10],
+    accounts: [{ name: "user", signer: true }, { name: "vault_tokens", writable: true }, { name: "destination", writable: true }],
+    args: [u64("amount")]
+  };
+  const source = `${BANK_RS.replace("pub fn preview", "pub fn move_out(ctx: Context<MoveOut>, amount: u64) -> Result<()> { Ok(()) }\n    pub fn preview")}
+#[derive(Accounts)]
+pub struct MoveOut<'info> {
+    pub user: Signer<'info>,
+    #[account(mut, constraint = vault_tokens.owner == user.key())]
+    pub vault_tokens: InterfaceAccount<'info, TokenAccount>,
+    #[account(mut)]
+    pub destination: InterfaceAccount<'info, TokenAccount>,
+}`;
+  const { json } = await init({ ...BANK_IDL, instructions: [deposit, moveOut] }, source);
+  const { next } = unmapped(json, "move_out");
+  const [, entry] = /account_entries = \{ vault_tokens = "(\w+)" \}/.exec(next)!;
+  assert.notEqual(entry, "vault_tokens");
+  assert.match(next, new RegExp(`\\[accounts\\.${entry}\\]\` with \`kind = "agent"`));
+});
+
 test("an adapter with nothing mapped shows the action and persona its first instruction needs", async () => {
   const only = BANK_IDL.instructions.filter(({ name }) => name === "claim_epoch");
   const { cwd, adapterPath, body, json } = await init({ ...BANK_IDL, instructions: only }, BANK_RS);
@@ -475,7 +500,7 @@ test("without source, a PDA seed's annotation still proves an account's type", a
   assert.notEqual(json.readiness.status, "rejected", json.readiness.findings.join("\n"));
 });
 
-test("one slot name holding two types maps the instructions that agree and explains the rest", async () => {
+test("one slot name holding two types is two accounts, and the less used one gets a name of its own", async () => {
   const flash = (name: string, type: string) => ({
     name,
     discriminator: [name.length],
@@ -492,8 +517,11 @@ test("one slot name holding two types maps the instructions that agree and expla
     types: [session("LoanSession"), session("AuctionSession")]
   });
   assert.equal(toml.accounts.session?.idl_type, "LoanSession");
-  assert.deepEqual([...json.mapped_instructions].sort(), ["extend_loan", "settle_loan"]);
-  assert.match(unmapped(json, "settle_auction").reason, /`session` is a shared `AuctionSession` here but not in `settle_loan`/);
+  assert.deepEqual([...json.mapped_instructions].sort(), ["extend_loan", "settle_auction", "settle_loan"]);
+  assert.equal(toml.accounts.session_in_settle_auction?.idl_type, "AuctionSession");
+  assert.deepEqual(toml.instructions.settle_auction?.account_entries, { session: "session_in_settle_auction" });
+  assert.equal(slotOf(json, "settle_auction", "session")?.entry, "session_in_settle_auction");
+  assert.equal(slotOf(json, "settle_loan", "session")?.entry, "session");
 });
 
 test("an account the call itself creates is not laid down for it at tick 0", async () => {
@@ -802,7 +830,7 @@ pub struct ${name}<'info> {
 }`;
   const names = [["stake", "gem_mint"], ["unstake", "gem_mint"], ["deposit", "usdc_mint"]] as const;
   const camel = (name: string) => name[0]!.toUpperCase() + name.slice(1);
-  const { json } = await init(
+  const { json, toml } = await init(
     {
       instructions: names.map(([name, mint]) => move(name, mint)),
       accounts: [],
@@ -815,8 +843,12 @@ ${names.map(([name]) => `    pub fn ${name}(ctx: Context<${camel(name)}>, amount
 }
 ${names.map(([name, mint]) => struct(camel(name), mint)).join("\n")}`
   );
-  assert.deepEqual([...json.mapped_instructions].sort(), ["stake", "unstake"]);
-  assert.match(unmapped(json, "deposit").reason, /`owner_tokens` is a token account for `usdc_mint` here but for `gem_mint` in `stake`, `unstake`/);
+  assert.deepEqual([...json.mapped_instructions].sort(), ["deposit", "stake", "unstake"]);
+  assert.deepEqual(toml.instructions.deposit?.account_entries, { owner_tokens: "owner_tokens_usdc_mint" });
+  assert.equal(toml.instructions.stake?.account_entries, undefined);
+  assert.deepEqual(toml.accounts.owner_tokens_usdc_mint, toml.accounts.owner_tokens);
+  // Its mint is not declared, so nothing shows it is not the same vault.
+  assert.equal(slotOf(json, "deposit", "bank_vault")?.entry, "bank_vault");
 });
 
 // Accounts that store the actor's profile PDA, not the actor's own key.

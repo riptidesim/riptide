@@ -210,7 +210,7 @@ function initResultJson(result: ScaffoldResult): InitResultJson {
         amount: entry.amount ?? null,
         args: Object.fromEntries(entry.floors.map((name) => [name, 0])),
         source_read: entry.sourceRead,
-        accounts: entry.accounts.map(({ slot, how, evidence, basis }) => ({ slot, how, evidence, basis }))
+        accounts: entry.accounts.map(({ slot, how, entry: account, evidence, basis }) => ({ slot, how, ...(account ? { entry: account } : {}), evidence, basis }))
       })),
       unmapped_instructions: adapter.unmapped.map((entry) => ({
         instruction: entry.instruction,

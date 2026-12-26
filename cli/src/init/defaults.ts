@@ -27,8 +27,10 @@ import { NO_ANCHOR_FACTS, type AnchorProgramFacts, type UnlistedPda } from "../s
 import { DEFAULT_ACTOR_PERSONA } from "./personas-catalog.js";
 
 export interface DefaultedAccount {
-  /** Adapter key — the instruction account slot name. */
+  /** Adapter key: the slot name, or another when a different account has that name. */
   name: string;
+  /** The instruction account slot it fills. */
+  slot: string;
   kind: "agent" | "shared";
   space: number;
   holds: AccountRole["holds"];
@@ -98,12 +100,16 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
   const unsupportedFields: string[] = [];
   const candidates = facts.instructions.map((instruction): Candidate => ({ instruction, accounts: evidence.instruction(instruction) }));
   const roles = chooseRoles(candidates, facts, unsupportedFields);
-  const problemsOf = ({ accounts }: Candidate) => [...accounts.problems, ...accounts.mappings.flatMap((mapping) => roles.conflict(mapping))];
-  const resolved = candidates.filter((candidate) => !candidate.accounts.withheld && problemsOf(candidate).length === 0);
+  const fillsOf = ({ instruction, accounts }: Candidate) => accounts.mappings.map((mapping) => roles.fill(mapping, instruction.name));
+  const resolved = candidates.flatMap((candidate) => {
+    const { withheld, problems } = candidate.accounts;
+    const fills = fillsOf(candidate);
+    return withheld || problems.length > 0 || fills.some((fill) => "reason" in fill) ? [] : [fills as SlotMapping[]];
+  });
   // An account no usable instruction takes would widen the observed surface
   // without anything ever writing to it. With none usable, every sized account
   // stays: whoever maps the first instruction needs it.
-  const touched = new Set(resolved.flatMap(({ accounts }) => accounts.mappings.map((mapping) => mapping.slot)));
+  const touched = new Set(resolved.flatMap((mappings) => mappings.map((mapping) => mapping.entry)));
   const declared = roles.accounts.filter((account) => resolved.length === 0 || touched.has(account.name));
 
   const instructions: DefaultedInstruction[] = [];
@@ -114,7 +120,9 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
       unmapped.push({ instruction: instruction.name, accountsResolved: false, ...accounts.withheld });
       continue;
     }
-    const problems = problemsOf(candidate);
+    const fills = fillsOf(candidate);
+    const problems = [...accounts.problems, ...fills.flatMap((fill) => ("reason" in fill ? [fill] : []))];
+    const mappings = fills.flatMap((fill) => ("reason" in fill ? [] : [fill]));
     if (problems.length > 0) {
       unmapped.push({
         instruction: instruction.name,
@@ -122,14 +130,11 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
         reason: `account slot(s) ${problems.map(({ slot }) => `\`${slot}\``).join(", ")} could not be resolved (${problems
           .map(({ slot, reason }) => `\`${slot}\` ${reason}`)
           .join("; ")})`,
-        next:
-          accounts.problems.length === 0
-            ? "send it from a hand-authored flow, or map it in place of the instructions it disagrees with"
-            : whatToDeclare(candidate, declared, facts, evidence)
+        next: whatToDeclare(candidate, mappings, declared, facts, evidence)
       });
       continue;
     }
-    const args = planArgs(instruction, undecidedAccounts(instruction, accounts.mappings, evidence), evidence);
+    const args = planArgs(instruction, mappings, undecidedAccounts(instruction, mappings, evidence), evidence);
     const sourceRead = evidence.sourceRead(instruction);
     if ("reason" in args) {
       unmapped.push({ instruction: instruction.name, accountsResolved: true, ...args });
@@ -142,12 +147,12 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
       amount: args.amount,
       floors: args.floors,
       sourceRead,
-      evidence: !sourceRead || args.amount !== undefined || args.floors.length > 0 || accounts.mappings.some((mapping) => mapping.evidence === "guessed") ? "guessed" : "proven",
-      accounts: accounts.mappings
+      evidence: !sourceRead || args.amount !== undefined || args.floors.length > 0 || mappings.some((mapping) => mapping.evidence === "guessed") ? "guessed" : "proven",
+      accounts: mappings
     });
   }
 
-  const observed = new Set(instructions.flatMap((instruction) => instruction.accounts.map((mapping) => mapping.slot)));
+  const observed = new Set(instructions.flatMap((instruction) => instruction.accounts.map((mapping) => mapping.entry)));
   const accounts = declared.map((account) =>
     instructions.length === 0 || observed.has(account.name) ? account : { ...account, observations: [] }
   );
@@ -181,6 +186,7 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
 /** The `[accounts]` entries and the `[instructions]` line that map an instruction once somebody says whose its open accounts are. */
 function whatToDeclare(
   { instruction, accounts }: Candidate,
+  mappings: SlotMapping[],
   declared: DefaultedAccount[],
   facts: IdlFacts,
   evidence: AccountEvidence
@@ -194,21 +200,26 @@ function whatToDeclare(
   if (flow) return flow;
   const entry = (name: string, kind: string, holds: AccountRole["holds"] | undefined) =>
     `\`[accounts.${tomlKey(name)}]\` with \`kind = ${tomlString(kind)}\`, \`space = ${(holds && holdsSpace(holds, facts)) ?? "<bytes>"}\`${holds ? holdsLines({ name, holds }).map((line) => `, \`${line}\``).join("") : ""}`;
-  const known = accounts.mappings.flatMap(({ slot, role }) =>
-    role && !declared.some(({ name }) => name === slot) ? [entry(slot, role.kind, role.holds)] : []
+  const known = mappings.flatMap(({ entry: name, role }) =>
+    role && name !== undefined && !declared.some((account) => account.name === name) ? [entry(name, role.kind, role.holds)] : []
   );
   const already = accounts.problems.flatMap(({ slot }) => declared.filter(({ name }) => name === slot));
   const open = accounts.problems.filter(({ slot }) => !already.some(({ name }) => name === slot));
-  const entries = [...open.map(({ slot, holds }) => entry(slot, "<agent or shared>", holds)), ...known];
+  const unsized = accounts.mappings.filter(({ slot, role }) => role && !mappings.some((mapping) => mapping.slot === slot));
+  const entries = [
+    ...unsized.map(({ slot, role }) => entry(slot, role!.kind, role!.holds)),
+    ...open.map(({ slot, holds }) => entry(slot, "<agent or shared>", holds)),
+    ...known
+  ];
   const unknown = open.some(({ holds }) => holds === undefined) && facts.accounts.length > 0;
-  const undecided = undecidedAccounts(instruction, accounts.mappings, evidence);
+  const undecided = undecidedAccounts(instruction, mappings, evidence);
   return (
     [
-      ...already.map(({ name, kind }) => `\`${name}\` is declared as \`${kind}\`, for the instructions where that is known: check it is the one this instruction should take`),
+      ...already.map(({ name, kind }) => `\`${name}\` is declared as \`${kind}\`, for the instructions where that is known: check it is the one this instruction should take, or declare another and name it in \`account_entries\``),
       ...(entries.length > 0 ? [`declare ${entries.join("; ")}`] : [])
     ].join(". ") +
-    `. \`agent\` is one account per persona, \`shared\` one for all of them` +
-    `${unknown ? `. Add \`idl_type\` when it holds one of ${facts.accounts.length > 5 ? "the IDL's account types" : facts.accounts.map(({ name }) => `\`${name}\``).join(", ")}` : ""}. Then add ${mappingLine(instruction, amounts, floors)} to [instructions] with an action and a persona weight for it` +
+    (accounts.problems.length > 0 ? `. \`agent\` is one account per persona, \`shared\` one for all of them` : "") +
+    `${unknown ? `. Add \`idl_type\` when it holds one of ${facts.accounts.length > 5 ? "the IDL's account types" : facts.accounts.map(({ name }) => `\`${name}\``).join(", ")}` : ""}. Then add ${mappingLine(instruction, mappings, amounts, floors)} to [instructions] with an action and a persona weight for it` +
     (undecided ? `. Check first: ${undecided.what}` : "")
   );
 }
@@ -230,14 +241,14 @@ function assumptions(accounts: DefaultedAccount[], instructions: DefaultedInstru
   for (const account of accounts) {
     if (account.evidence === "guessed") lines.push(`GUESSED \`[accounts.${account.name}]\` is ${account.kind}: ${account.basis}.`);
   }
-  const unlisted = accounts.filter((account) => pdas.has(account.name));
+  const unlisted = accounts.filter((account) => pdas.has(account.slot));
   if (unlisted.length > 0) {
     lines.push(
       `The source seeds ${unlisted.map((account) => `\`${account.name}\``).join(", ")} as PDAs the IDL leaves out: setup must derive their addresses, as \`setup-gaps.json\` says for each.`
     );
   }
   for (const account of unlisted) {
-    const same = pdas.get(account.name)!.sameAs.filter((other) => other > account.name || !accounts.some(({ name }) => name === other));
+    const same = pdas.get(account.slot)!.sameAs.filter((other) => other > account.name || !accounts.some(({ name }) => name === other));
     for (const other of same) lines.push(`\`${account.name}\` and \`${other}\` have the same seeds: setup must give both names one address.`);
   }
   for (const instruction of instructions) {
@@ -266,9 +277,11 @@ const GUESS_WORDING: Record<SlotMapping["how"], string> = {
 };
 
 /**
- * One `[accounts]` entry per slot name, since an adapter fills a slot by its
- * name. When instructions put different things in slots of one name, the
- * reading most of them share wins and the others stay unmapped.
+ * The `[accounts]` entries that fill the slots. Slots of one name share an
+ * entry while they hold the same kind of account; when instructions put
+ * different ones there, the reading most of them share keeps the name and each
+ * other reading gets an entry of its own, which its instructions name under
+ * `account_entries`.
  */
 function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: string[]) {
   // A name that signs is a wallet wherever it appears, unless it signs only to be created.
@@ -277,118 +290,148 @@ function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: stri
       instruction.accounts.filter((slot) => slot.signer && !signsForItself(slot, instruction)).map((slot) => slot.name)
     )
   );
-  interface Vote {
-    mapping: SlotMapping;
-    users: string[];
-    /** Per instruction, which token account it wants here. */
-    tokens: Array<{ user: string } & NonNullable<AccountRole["token"]>>;
-  }
-  const votes = new Map<string, Map<string, Vote>>();
+  const taken = new Set([...wallets, ...facts.instructions.flatMap((instruction) => instruction.accounts.map((slot) => slot.name))]);
+
+  const uses = new Map<string, Use[]>();
   for (const { instruction, accounts } of candidates) {
     const usable = accounts.withheld === undefined && accounts.problems.length === 0;
     for (const mapping of accounts.mappings) {
-      if (!mapping.role || wallets.has(mapping.slot)) continue;
-      const slot = votes.get(mapping.slot) ?? new Map<string, Vote>();
-      votes.set(mapping.slot, slot);
-      const vote = slot.get(roleKey(mapping.role)) ?? { mapping, users: [], tokens: [] };
-      // The strongest evidence any instruction gives for this reading stands for it.
-      if (vote.mapping.evidence === "guessed" && mapping.evidence === "proven") vote.mapping = mapping;
-      if (usable) {
-        vote.users.push(instruction.name);
-        vote.tokens.push({ user: instruction.name, ...mapping.role.token });
-      }
-      slot.set(roleKey(mapping.role), vote);
+      if (!mapping.role) continue;
+      uses.set(mapping.slot, [...(uses.get(mapping.slot) ?? []), { instruction: instruction.name, role: mapping.role, mapping, usable }]);
     }
   }
 
   const accounts: DefaultedAccount[] = [];
-  const chosen = new Map<string, { key: string; users: string[]; token: { mint?: Common; authority?: Common } }>();
-  const unsized = new Map<string, string>();
-  for (const [name, readings] of [...votes].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    const [key, vote] = [...readings].reduce((best, entry) => (entry[1].users.length > best[1].users.length ? entry : best));
-    const { kind, holds } = vote.mapping.role!;
-    const type = "idlType" in holds ? facts.accounts.find((account) => account.name === holds.idlType) : undefined;
-    const space = holdsSpace(holds, facts);
-    if (space === undefined) {
-      unsized.set(name, type!.name);
-      unsupported.push(
-        `account \`${type!.name}\` — byte size is not derivable from the IDL (dynamically sized or unresolved field types); declare \`[accounts.${name}].space\` to model it`
-      );
-      continue;
-    }
-    chosen.set(name, { key, users: vote.users, token: { mint: mostNamed(vote.tokens, "mint"), authority: mostNamed(vote.tokens, "authority") } });
-    accounts.push({
-      name,
-      kind,
-      space,
-      holds,
-      evidence: vote.mapping.evidence,
-      basis: vote.mapping.basis,
-      observations:
-        "decoder" in holds
-          ? [{ field: DECODER_OBSERVES[holds.decoder], type: "uint" }]
-          : (type?.fields ?? []).flatMap((field) => {
-              const observed = observationTypeFor(field.type);
-              return observed ? [{ field: field.name, type: observed }] : [];
-            })
+  /** By slot and instruction: the entry that fills it, or the type init could not size. */
+  const filled = new Map<string, { entry: string } | { unsized: string }>();
+  for (const [slot, all] of [...uses].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const readings = distinctReadings(all);
+    readings.forEach((reading, index) => {
+      const { role } = reading;
+      const entry = index === 0 && !wallets.has(slot) ? slot : freeName(slot, reading, readings, taken);
+      const { holds } = role;
+      const type = "idlType" in holds ? facts.accounts.find((account) => account.name === holds.idlType) : undefined;
+      const space = holdsSpace(holds, facts);
+      for (const use of reading.uses) filled.set(useKey(slot, use.instruction), space === undefined ? { unsized: type!.name } : { entry });
+      if (index > 0 && !reading.uses.some((use) => use.usable)) return;
+      if (space === undefined) {
+        unsupported.push(
+          `account \`${type!.name}\` — byte size is not derivable from the IDL (dynamically sized or unresolved field types); declare \`[accounts.${entry}].space\` to model it`
+        );
+        return;
+      }
+      // The strongest evidence any instruction gives for this reading stands for it.
+      const { mapping } = reading.uses.find((use) => use.mapping.evidence === "proven") ?? reading.uses[0]!;
+      accounts.push({
+        name: entry,
+        slot,
+        kind: role.kind,
+        space,
+        holds,
+        evidence: mapping.evidence,
+        basis: mapping.basis,
+        observations:
+          "decoder" in holds
+            ? [{ field: DECODER_OBSERVES[holds.decoder], type: "uint" }]
+            : (type?.fields ?? []).flatMap((field) => {
+                const observed = observationTypeFor(field.type);
+                return observed ? [{ field: field.name, type: observed }] : [];
+              })
+      });
     });
   }
 
   return {
     accounts,
-    /** Why the adapter's entry for this slot name does not fit this instruction. */
-    conflict(mapping: SlotMapping): Array<{ slot: string; reason: string }> {
-      if (!mapping.role) return [];
-      const problem = (reason: string) => [{ slot: mapping.slot, reason }];
-      if (wallets.has(mapping.slot)) return problem("is a wallet that signs in another instruction, and an adapter has one entry per slot name");
-      const type = unsized.get(mapping.slot);
-      if (type) return problem(`holds a \`${type}\`, whose size the IDL does not fix`);
-      const entry = chosen.get(mapping.slot)!;
-      if (entry.key !== roleKey(mapping.role)) {
-        return problem(`is ${describeRole(mapping.role)} here but not in ${someNames(entry.users)}, and an adapter has one entry per slot name`);
-      }
-      // Two token accounts of different mints are two addresses, whatever they are called.
-      for (const [part, relation] of [["mint", "for"], ["authority", "of"]] as const) {
-        const here = mapping.role.token?.[part];
-        const common = entry.token[part];
-        if (here !== undefined && common !== undefined && here !== common.name) {
-          return problem(
-            `is a token account ${relation} \`${here}\` here but ${relation} \`${common.name}\` in ${someNames(common.users)}, and an adapter has one entry per slot name`
-          );
-        }
-      }
-      return [];
+    /** The mapping with the entry that fills it, or why none does. */
+    fill(mapping: SlotMapping, instruction: string): SlotMapping | { slot: string; reason: string } {
+      if (!mapping.role) return mapping;
+      const found = filled.get(useKey(mapping.slot, instruction))!;
+      return "entry" in found
+        ? { ...mapping, entry: found.entry }
+        : { slot: mapping.slot, reason: `holds a \`${found.unsized}\`, whose size the IDL does not fix` };
     }
   };
 }
 
-interface Common {
-  name: string;
-  users: string[];
+interface Use {
+  instruction: string;
+  role: AccountRole;
+  mapping: SlotMapping;
+  /** Its other accounts resolve too, so an adapter can map the instruction. */
+  usable: boolean;
 }
 
-/** The mint, or the authority, most instructions name for a slot; the first on a tie. */
-function mostNamed(tokens: Array<{ user: string; mint?: string; authority?: string }>, part: "mint" | "authority"): Common | undefined {
-  const named = new Map<string, string[]>();
-  for (const token of tokens) {
-    const name = token[part];
-    if (name !== undefined) named.set(name, [...(named.get(name) ?? []), token.user]);
+interface Reading {
+  role: AccountRole;
+  uses: Use[];
+}
+
+/**
+ * The different accounts one slot name stands for, the most used first. Two
+ * token accounts of different mints, or of different authorities, are two
+ * accounts; one whose mint or authority the source does not name is taken for
+ * the most used one that fits.
+ */
+function distinctReadings(uses: Use[]): Reading[] {
+  const count = (reading: Reading) => reading.uses.filter((use) => use.usable).length;
+  const byUse = (readings: Reading[]) => readings.sort((a, b) => count(b) - count(a));
+  const grouped = new Map<string, Use[]>();
+  for (const use of uses) grouped.set(roleKey(use.role), [...(grouped.get(roleKey(use.role)) ?? []), use]);
+  const readings = [...grouped.values()].flatMap((alike) => {
+    const named = new Map<string, Reading>();
+    const vague: Use[] = [];
+    for (const use of alike) {
+      const { mint, authority } = use.role.token ?? {};
+      if (mint === undefined || authority === undefined) vague.push(use);
+      else {
+        const key = JSON.stringify([mint, authority]);
+        named.set(key, { role: use.role, uses: [...(named.get(key)?.uses ?? []), use] });
+      }
+    }
+    const found = byUse([...named.values()]);
+    for (const use of vague) {
+      const fits = found.find((reading) => sameWhereNamed(reading.role, use.role));
+      if (fits) {
+        fits.uses.push(use);
+        fits.role = { ...fits.role, token: { ...use.role.token, ...fits.role.token } };
+      } else found.push({ role: use.role, uses: [use] });
+    }
+    return found;
+  });
+  return byUse(readings);
+}
+
+function sameWhereNamed(left: AccountRole, right: AccountRole): boolean {
+  return (["mint", "authority"] as const).every((part) => {
+    const [a, b] = [left.token?.[part], right.token?.[part]];
+    return a === undefined || b === undefined || a === b;
+  });
+}
+
+function useKey(slot: string, instruction: string): string {
+  return JSON.stringify([slot, instruction]);
+}
+
+/** A name for a second account under one slot name: after what sets it apart, else after an instruction that takes it. */
+function freeName(slot: string, reading: Reading, readings: Reading[], taken: Set<string>): string {
+  const apart = (["mint", "authority"] as const).flatMap((part) => {
+    const name = reading.role.token?.[part];
+    return name !== undefined && readings.some((other) => other !== reading && other.role.token?.[part] !== name) ? [`${slot}_${name}`] : [];
+  });
+  const user = (reading.uses.find((use) => use.usable) ?? reading.uses[0]!).instruction;
+  const names = [...apart, `${slot}_in_${user}`];
+  let name = names.find((candidate) => !taken.has(candidate));
+  for (let suffix = 2; name === undefined; suffix += 1) {
+    const numbered = `${names.at(-1)}_${suffix}`;
+    if (!taken.has(numbered)) name = numbered;
   }
-  return [...named].map(([name, users]) => ({ name, users })).reduce<Common | undefined>((best, entry) => (best && best.users.length >= entry.users.length ? best : entry), undefined);
-}
-
-function someNames(names: string[]): string {
-  return names.slice(0, 3).map((name) => `\`${name}\``).join(", ");
+  taken.add(name);
+  return name;
 }
 
 function roleKey(role: AccountRole): string {
   return JSON.stringify([role.kind, Object.entries(role.holds)]);
-}
-
-function describeRole(role: AccountRole): string {
-  const what =
-    "idlType" in role.holds ? `\`${role.holds.idlType}\`` : "decoder" in role.holds ? (role.holds.decoder === "spl_mint" ? "mint" : "token account") : "program";
-  return `${role.kind === "agent" ? "the actor's own" : "a shared"} ${what}`;
 }
 
 function holdsSpace(holds: AccountRole["holds"], facts: IdlFacts): number | undefined {
@@ -456,6 +499,7 @@ function sortArgs(instruction: IdlInstructionFacts, evidence: AccountEvidence): 
 /** The arg a persona's per-decision size goes into, or what init would have to invent to send the instruction. */
 function planArgs(
   instruction: IdlInstructionFacts,
+  mappings: SlotMapping[],
   undecided: { what: string; check: string } | undefined,
   evidence: AccountEvidence
 ): { amount?: string; floors: string[] } | { reason: string; next: string } {
@@ -463,7 +507,7 @@ function planArgs(
   if (undecided) {
     return {
       reason: `its accounts are all known, but ${undecided.what}`,
-      next: needsFlow(args, evidence) ?? `${undecided.check}, add ${mappingLine(instruction, amounts, floors)} to [instructions] with an action and a persona weight for it`
+      next: needsFlow(args, evidence) ?? `${undecided.check}, add ${mappingLine(instruction, mappings, amounts, floors)} to [instructions] with an action and a persona weight for it`
     };
   }
   const zeroed = floors.map((arg) => arg.path);
@@ -475,7 +519,7 @@ function planArgs(
   return {
     reason:
       args.length === 1 ? `takes ${names}, which is not named like an amount and has no value init can derive` : `takes ${instruction.args.length} args (${all})`,
-    next: needsFlow(args, evidence) ?? `choose the values and add ${mappingLine(instruction, amounts, floors)} to [instructions] with an action and a persona weight for it; a value may be \`"@persona.<name>"\``
+    next: needsFlow(args, evidence) ?? `choose the values and add ${mappingLine(instruction, mappings, amounts, floors)} to [instructions] with an action and a persona weight for it; a value may be \`"@persona.<name>"\``
   };
 }
 
@@ -501,13 +545,21 @@ function wordsOf(arg: ArgLeaf): string[] {
 }
 
 /** The `[instructions]` line that maps it, each value to choose as `<type>`. */
-function mappingLine(instruction: IdlInstructionFacts, amounts: ArgLeaf[], floors: ArgLeaf[]): string {
+function mappingLine(instruction: IdlInstructionFacts, mappings: SlotMapping[], amounts: ArgLeaf[], floors: ArgLeaf[]): string {
   const amount = amounts.length === 1 ? amounts[0] : undefined;
   const rest = instruction.args.filter((arg) => arg !== amount);
   const parts = [`action = ${tomlString(instruction.name)}`];
   if (amount) parts.push(`amount = ${tomlString(amount.path)}`);
   if (rest.length > 0) parts.push(`args = { ${rest.map((arg) => `${argKey(arg.path)} = ${floors.includes(arg) ? "0" : placeholder(arg)}`).join(", ")} }`);
+  const entries = renamedSlots(mappings);
+  if (entries) parts.push(entries);
   return `\`${tomlKey(instruction.name)} = { ${parts.join(", ")} }\``;
+}
+
+/** `account_entries = { slot = "entry" }` for the slots an entry of another name fills. */
+function renamedSlots(mappings: SlotMapping[]): string | undefined {
+  const renamed = mappings.filter((mapping) => mapping.entry !== undefined && mapping.entry !== mapping.slot);
+  return renamed.length === 0 ? undefined : `account_entries = { ${renamed.map(({ slot, entry }) => `${tomlKey(slot)} = ${tomlString(entry!)}`).join(", ")} }`;
 }
 
 function argKey(path: string): string {
@@ -565,7 +617,9 @@ ${[`space = ${account.space}`, ...holdsLines(account)].join("\n")}`
       const amount =
         instruction.amount === undefined ? "" : `, amount = ${tomlString(instruction.amount)}`;
       const floors = instruction.floors.length === 0 ? "" : `, args = { ${instruction.floors.map((name) => `${argKey(name)} = 0`).join(", ")} }`;
-      return `# ${instruction.evidence}\n${tomlKey(instruction.name)} = { action = ${tomlString(instruction.action)}${amount}${floors} }`;
+      const renamed = renamedSlots(instruction.accounts);
+      const accounts = renamed === undefined ? "" : `, ${renamed}`;
+      return `# ${instruction.evidence}\n${tomlKey(instruction.name)} = { action = ${tomlString(instruction.action)}${amount}${floors}${accounts} }`;
     })
     .join("\n");
 

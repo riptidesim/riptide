@@ -4,6 +4,7 @@
 // IDL cannot say (amounts, which actor signs, account balances) is left as a
 // `<decide: ...>` placeholder that `sim generate` refuses, and listed.
 import type { Adapter } from "../schemas/adapter.js";
+import { entrySlots } from "./entry-slots.js";
 import type { GenericIdl, GenericInstruction } from "./idl.js";
 import { argRustType } from "./render-flows.js";
 import { planInstructionResolution, type ResolvePlan } from "./resolve-plan.js";
@@ -46,7 +47,8 @@ export function draftRecipe(adapter: Adapter, idl: GenericIdl): RecipeDraft {
 
   // The accounts the sim needs to exist: every role, and every account a mapped
   // action is handed rather than derives.
-  const needed: string[] = Object.keys(adapter.accounts);
+  const { slotsOf, isShared } = entrySlots(adapter, idl);
+  const needed: string[] = Object.keys(adapter.accounts).flatMap(slotsOf);
   for (const name of mapped) {
     const entry = planned.get(name);
     if (entry) needed.push(...supplied(entry));
@@ -81,7 +83,7 @@ export function draftRecipe(adapter: Adapter, idl: GenericIdl): RecipeDraft {
         continue;
       }
       if (!step.plan.free.includes(account.name) || wellKnownPubkey(account.name)) continue;
-      const producer = producedBy.get(account.name);
+      const producer = isShared(account.name) ? undefined : producedBy.get(account.name);
       if (producer && producer !== name) accounts[account.name] = `@${producer}.${account.name}`;
       else if (isMint(account.name)) {
         mints.add(account.name);
@@ -135,11 +137,22 @@ export function draftRecipe(adapter: Adapter, idl: GenericIdl): RecipeDraft {
   const exports: Array<Record<string, TomlValue>> = [];
   for (const [role, definition] of Object.entries(adapter.accounts)) {
     if (definition.address) continue;
-    const producer = producedBy.get(role);
-    const from = producer ? `@${producer}.${role}` : mints.has(role) ? `@${role}` : undefined;
+    const sources = slotsOf(role).flatMap((slot) => {
+      const producer = producedBy.get(slot);
+      const from = producer ? `@${producer}.${slot}` : mints.has(slot) ? `@${slot}` : undefined;
+      return from ? [{ slot, from }] : [];
+    });
+    // A step's account is this role's only when no other role shares its slot.
+    const from = sources.length === 1 && !isShared(sources[0]!.slot) ? sources[0]!.from : undefined;
     if (definition.kind === "agent") {
       decisions.push(`[accounts].${role} is per actor: export it with per_actor = true from a for_each fixture or step, or bind it`);
     } else if (from) exports.push({ role, from });
+    else if (sources.length > 0) {
+      decisions.push(
+        `[accounts].${role}: it may be ${sources.map((source) => `\`${source.from}\``).join(" or ")}, but ` +
+          `${sources.length > 1 ? "it fills more than one slot" : `another entry fills \`${sources[0]!.slot}\` too`}, so the draft does not choose: export it from the step that creates it`
+      );
+    }
     else decisions.push(`[accounts].${role}: no drafted step creates it; export it from the fixture or step that does, or bind it per actor`);
   }
 

@@ -218,12 +218,21 @@ export const InstructionMappingSchema = z.object({
   bindings: z.record(z.string(), ArgLiteralSchema).optional(),
   // Accounts of this instruction that must exist for the action to be sent:
   // without one it is a skip naming it, not a send the program refuses.
-  requires: z.array(z.string().min(1)).optional()
+  requires: z.array(z.string().min(1)).optional(),
+  // The `[accounts]` entry that fills a slot, by slot name, where it is not the
+  // entry of that name: two instructions may give one name to two accounts.
+  account_entries: z.record(z.string(), z.string().min(1)).optional()
 }).strict();
 type ParsedInstructionMapping = z.infer<typeof InstructionMappingSchema>;
 export type InstructionMapping = Omit<ParsedInstructionMapping, "bindings"> & {
   bindings?: ParsedInstructionMapping["bindings"];
 };
+
+/** The `[accounts]` entry that fills `slot` of a mapped instruction, unless a recipe binds the slot for the actor. */
+export function accountEntryFor(mapping: Pick<InstructionMapping, "account_entries">, slot: string): string {
+  const entries = mapping.account_entries;
+  return entries && Object.prototype.hasOwnProperty.call(entries, slot) ? entries[slot]! : slot;
+}
 
 export const AccountKindSchema = z.enum(["agent", "shared"]);
 
@@ -639,6 +648,14 @@ function validateAdapterIdentifiers(adapter: Adapter, path: string): void {
     // identifier allow-list as every other adapter-supplied name.
     for (const argName of Object.keys(mapping.args)) {
       checkIdentifier(path, `[instructions].${ixName}.args`, argName);
+    }
+    for (const [slot, entry] of Object.entries(mapping.account_entries ?? {})) {
+      checkIdentifier(path, `[instructions].${ixName}.account_entries`, slot);
+      if (!Object.prototype.hasOwnProperty.call(adapter.accounts, entry)) {
+        throw new Error(
+          `${path}: \`[instructions].${ixName}.account_entries.${slot}\`: \`${entry}\` is not declared under \`[accounts]\`; expected one of ${JSON.stringify(Object.keys(adapter.accounts))}`
+        );
+      }
     }
   }
   for (const [key, logical] of Object.entries(adapter.state_mapping)) {

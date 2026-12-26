@@ -1,8 +1,9 @@
-import type {
-  Adapter,
-  AccountDefinition,
-  ArgLiteral,
-  InstructionMapping
+import {
+  accountEntryFor,
+  type Adapter,
+  type AccountDefinition,
+  type ArgLiteral,
+  type InstructionMapping
 } from "../schemas/adapter.js";
 import {
   planGenesis,
@@ -106,8 +107,8 @@ export interface ObservationRead {
   account: string;
   isAgent: boolean;
   layout: { offset: number; width: number; signed: boolean };
-  /** A shared role the recipe binds per actor: each actor reads the account its bindings give it. */
-  bound?: boolean;
+  /** A shared role the recipe binds per actor: the `Bindings` call that finds the deciding actor's account. */
+  bound?: string;
   /** An account that does not exist reads as 0 (`missing = "zero"`), rather than leaving the observation unavailable. */
   missingZero: boolean;
 }
@@ -163,6 +164,20 @@ export function declaredObservationReads(adapter: Adapter, idl: GenericIdl): { r
   return { reads, problems };
 }
 
+/** What each recipe binding fills, by the `[accounts]` entry it stands in for. */
+export function boundEntries(adapter: Adapter): Array<{ entry: string; slot: string; instruction: string; actor: string; account: string }> {
+  return (adapter.genesis?.bindings ?? []).flatMap((binding) => {
+    const mapping = adapter.instructions[binding.instruction];
+    return Object.entries(binding.accounts).map(([slot, account]) => ({
+      entry: mapping ? accountEntryFor(mapping, slot) : slot,
+      slot,
+      instruction: binding.instruction,
+      actor: binding.actor,
+      account: String(account)
+    }));
+  });
+}
+
 /**
  * Shared roles an observation reads that the recipe binds for some actors but
  * not others: those others read the role's export, which may be another
@@ -177,8 +192,9 @@ export function partlyBoundObservations(adapter: Adapter, idl: GenericIdl): Arra
       .map((read) => read.account)
   );
   const found: Array<{ role: string; unbound: string[] }> = [];
+  const bindings = boundEntries(adapter);
   for (const role of [...roles].sort(compareCodePoints)) {
-    const bound = new Set(genesis.bindings.filter((binding) => role in binding.accounts).map((binding) => binding.actor));
+    const bound = new Set(bindings.filter((binding) => binding.entry === role).map((binding) => binding.actor));
     if (bound.size === 0) continue;
     const unbound = genesis.actors.map((actor) => actor.id).filter((id) => !bound.has(id));
     if (unbound.length > 0) found.push({ role, unbound });
@@ -204,11 +220,12 @@ export function ambiguouslyBoundObservations(
       .map((read) => read.account)
   );
   const found: Array<{ role: string; actor: string; accounts: Array<{ instruction: string; account: string }> }> = [];
+  const bindings = boundEntries(adapter);
   for (const role of [...roles].sort(compareCodePoints)) {
     for (const actor of genesis.actors.map((entry) => entry.id)) {
-      const accounts = genesis.bindings
-        .filter((binding) => binding.actor === actor && role in binding.accounts)
-        .map((binding) => ({ instruction: binding.instruction, account: String(binding.accounts[role]) }));
+      const accounts = bindings
+        .filter((binding) => binding.actor === actor && binding.entry === role)
+        .map(({ instruction, account }) => ({ instruction, account }));
       if (new Set(accounts.map((entry) => entry.account)).size > 1) found.push({ role, actor, accounts });
     }
   }
@@ -254,7 +271,7 @@ function renderDeclaredObservations(reads: ObservationRead[]): string {
         .agents
         .iter()
         .zip(sim.actors.iter())
-        .filter_map(|(agent, actor)| sim.bindings.slot(actor, ${rustStr(account)}).map(|account| (agent.agent_id.clone(), account)))
+        .filter_map(|(agent, actor)| sim.bindings.${bound}.map(|account| (agent.agent_id.clone(), account)))
         .collect();`
         : isAgent
         ? `    let obs_${rustIdent(account)}: BTreeMap<String, Pubkey> = sim
@@ -330,11 +347,20 @@ fn observed_int(world: &World, addr: &Pubkey, offset: usize, width: usize) -> Op
 export function renderExecutor(adapter: Adapter, idl: GenericIdl): string {
   const model = analyzeExecutor(adapter, idl);
   if (!model) return renderExecutorStub();
-  const boundSlots = new Set((adapter.genesis?.bindings ?? []).flatMap((binding) => Object.keys(binding.accounts)));
+  const bindings = boundEntries(adapter);
   const reads = declaredObservationReads(adapter, idl).reads.map((read) =>
-    !read.isAgent && boundSlots.has(read.account) ? { ...read, bound: true } : read
+    !read.isAgent && bindings.some((binding) => binding.entry === read.account) ? { ...read, bound: boundLookup(read.account, bindings) } : read
   );
   return assembleExecutor(model, reads);
+}
+
+/** How the sim finds the account an actor's bindings give `entry`: by slot name, unless a mapping renames a slot. */
+function boundLookup(entry: string, bindings: ReturnType<typeof boundEntries>): string {
+  if (bindings.every(({ slot, entry: filled }) => (slot === entry) === (filled === entry))) return `slot(actor, ${rustStr(entry)})`;
+  const seats = new Set(
+    bindings.filter((binding) => binding.entry === entry).map(({ instruction, slot }) => `(${rustStr(instruction)}, ${rustStr(slot)})`)
+  );
+  return `one_of(actor, &[${[...seats].join(", ")}])`;
 }
 
 interface ExecutorModel {
@@ -481,6 +507,7 @@ function resolveAccounts(
     const writable = account.writable === true;
     const resolved = resolveOneAccount(
       account,
+      accountEntryFor(entry.mapping, account.name),
       adapter,
       signerSeen,
       sharedFields,
@@ -508,6 +535,8 @@ function resolveAccounts(
 
 function resolveOneAccount(
   account: GenericInstructionAccount,
+  /** The `[accounts]` entry the mapping fills this slot from. */
+  name: string,
   adapter: Adapter,
   signerSeen: boolean,
   sharedFields: Map<string, string>,
@@ -516,12 +545,12 @@ function resolveOneAccount(
   recipeInstruction?: string
 ): { pubkey: string; consumedSigner: boolean; todo?: string } {
   // (1) a signer seat the actor fills -> the on-chain actor (the persona's signer).
-  if (actorFillsSignerSeat(account, { firstSignerSeen: signerSeen, declaredByAdapter: account.name in adapter.accounts })) {
+  if (actorFillsSignerSeat(account, { firstSignerSeen: signerSeen, declaredByAdapter: name in adapter.accounts })) {
     return { pubkey: "*actor", consumedSigner: true };
   }
 
-  const definition: AccountDefinition | undefined = adapter.accounts[account.name];
-  const ident = rustIdent(account.name);
+  const definition: AccountDefinition | undefined = adapter.accounts[name];
+  const ident = rustIdent(name);
 
   if (definition) {
     // (2) adapter account with a fixed address / well-known alias.
@@ -537,16 +566,16 @@ function resolveOneAccount(
         ? `riptide_sim::AccountUnassigned::error(${rustStr(recipeInstruction)}, ${rustStr(account.name)})`
         : undefined;
     if (definition.kind === "agent") {
-      agentFields.set(ident, account.name);
+      agentFields.set(ident, name);
       return {
         pubkey: unassigned
           ? `*self.${ident}.get(actor).ok_or_else(|| ${unassigned})?`
-          : `*self.${ident}.get(actor).ok_or_else(|| anyhow!("GeneratedExecutor: agent account \`${account.name}\` missing for actor {actor}"))?`,
+          : `*self.${ident}.get(actor).ok_or_else(|| anyhow!("GeneratedExecutor: agent account \`${name}\` missing for actor {actor}"))?`,
         consumedSigner: false
       };
     }
     // (4) shared account -> captured from sim.accounts.
-    sharedFields.set(ident, account.name);
+    sharedFields.set(ident, name);
     return { pubkey: unassigned ? `self.${ident}.ok_or_else(|| ${unassigned})?` : `self.${ident}`, consumedSigner: false };
   }
 
@@ -1470,6 +1499,21 @@ export function argLiteralProblems(adapter: Adapter, idl: GenericIdl): string[] 
       if (!instruction.accounts.some((account) => account.name === slot)) {
         problems.push(
           `[instructions].${ixName}.requires names \`${slot}\`, which is not an account of ${ixName} (it has ${instruction.accounts.map((account) => account.name).join(", ")})`
+        );
+      }
+    }
+    const derivedSlots = new Set(planInstructionResolution(instruction, idl)?.steps.map((step) => step.account));
+    for (const slot of Object.keys(mapping.account_entries ?? {})) {
+      const account = instruction.accounts.find((candidate) => candidate.name === slot);
+      if (!account) {
+        problems.push(
+          `[instructions].${ixName}.account_entries names \`${slot}\`, which is not an account of ${ixName} (it has ${instruction.accounts.map((entry) => entry.name).join(", ")})`
+        );
+      } else if (account.signer) {
+        problems.push(`[instructions].${ixName}.account_entries names \`${slot}\`, a signer seat: an [accounts] entry has no key to sign with`);
+      } else if (derivedSlots.has(slot)) {
+        problems.push(
+          `[instructions].${ixName}.account_entries names \`${slot}\`, whose address the IDL derives (a PDA, a fixed address or a \`has_one\` relation): the sim sends the derived account, so no [accounts] entry can fill it; leave it out`
         );
       }
     }

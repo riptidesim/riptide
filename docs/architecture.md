@@ -62,6 +62,17 @@ flowchart TB
    Examples: `lending.toml`, `perpetuals.toml`, `amm.toml`,
    `liquid-staking.toml`, `stablecoin.toml`, `resource-grinder.toml`. The
    adapter is the wiring contract and the input to codegen.
+
+   An instruction names its accounts by **slot**, the IDL's name; the adapter
+   names them by **entry**, a key of `[accounts]`. A slot is filled by the
+   entry of its own name unless the mapping's `account_entries = { <slot> =
+   "<entry>" }` names another, as when two instructions put different token
+   accounts in slots of one name. That is a default: a `[[genesis.bindings]]`
+   for the actor wins over it. Only a slot the IDL leaves open can be given an
+   entry; a derived address (a PDA, a fixed address, a `has_one` relation) and
+   a signer seat are refused. `requires`, `[[genesis.bindings]]` and IDL seeds
+   use slot names; `[accounts.<entry>].pda` seeds, `[observations]` and
+   `[[genesis.exports]]` use entry names.
 2. **Guided-sim crate** — the Rust crate `riptide sim generate` scaffolds
    at `.riptide/sim/`. Generated `types.rs` (typed IDL builders),
    `accounts.rs` (address storage) and `executor.rs` (the persona roster and
@@ -313,9 +324,10 @@ text output without it is a debugging aid for contributors.
 
 - **`init`**: `data` lists the programs, the files created, each
   adapter and the scaffold warnings. An adapter's `mappings` says, per
-  mapped instruction, what fills each account slot (`how`), the `amount`
-  arg, the `args` sent as a fixed value (a slippage floor such as
-  `min_shares_out`, sent as 0), and whether each is `proven` (the IDL or the program's source
+  mapped instruction, what fills each account slot (`how`, and in `entry`
+  the `[accounts]` entry when one does), the `amount` arg, the `args`
+  sent as a fixed value (a slippage floor such as `min_shares_out`, sent
+  as 0), and whether each is `proven` (the IDL or the program's source
   declares it) or `guessed` (read into a name), with its `basis`. An
   instruction whose source was not found has `source_read: false` and is
   never `proven` as a whole. Its

@@ -128,9 +128,11 @@ crate.
 - An account named unlike the IDL type it holds declares
   `idl_type = "<Type>"`, so `space = "auto"`, `[observations.auto]` and the
   tick-0 discriminator use that type.
-- A slot name has one `[accounts.<name>]` entry for the whole adapter. When two
-  instructions put different accounts in slots of one name, map the ones that
-  agree and send the others from a hand-authored flow.
+- A slot is filled by the `[accounts.<name>]` entry of its own name. When two
+  instructions put different accounts in slots of one name (a deposit's
+  `owner_tokens` holds USDC, a stake's holds the staked token), declare an entry
+  for each and name it in the mapping's `account_entries`:
+  `deposit = { action = "deposit", amount = "amount", account_entries = { owner_tokens = "owner_tokens_usdc" } }`.
 - An account inside a nested account group is named by its own slot name, or
   `<group>_<name>` when two slots of the instruction share one.
 - An account that holds no data, such as a PDA that only signs (a pool

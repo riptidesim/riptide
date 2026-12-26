@@ -36,6 +36,8 @@ export interface SlotMapping {
   basis: string;
   /** Set for `how: "account"`. */
   role?: AccountRole;
+  /** The `[accounts]` entry that fills the slot; set once init has named the entries. */
+  entry?: string;
 }
 
 export interface SlotProblem {

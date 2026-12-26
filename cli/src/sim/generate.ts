@@ -303,7 +303,7 @@ export async function generateSim(
   }
   for (const { role, unbound } of partlyBoundObservations(resolved.adapter, idl)) {
     warnings.push(
-      `an observation reads [accounts].${role}, which [[genesis.bindings]] give some actors but not ${unbound.map((id) => `\`${id}\``).join(", ")}: they read its export, which may be another actor's account; bind \`${role}\` for them too`
+      `an observation reads [accounts].${role}, which [[genesis.bindings]] give some actors but not ${unbound.map((id) => `\`${id}\``).join(", ")}: they read its export, which may be another actor's account; bind it for them too`
     );
   }
   for (const { role, actor, accounts } of ambiguouslyBoundObservations(resolved.adapter, idl)) {
