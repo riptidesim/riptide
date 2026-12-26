@@ -300,7 +300,7 @@ test("a program_account fixture exported to an [accounts] role with another owne
 
 test("the native lending-pool recipe allocates its state accounts and builds tick 0 from them", () => {
   const adapterPath = path.join(FIXTURES, "recipes", "lending-pool", "adapter.toml");
-  const idl = GenericIdlSchema.parse(JSON.parse(readFileSync(path.join(FIXTURES, "idls", "lending_pool.json"), "utf8")));
+  const idl = GenericIdlSchema.parse(JSON.parse(readFileSync(path.join(FIXTURES, "..", "programs", "lending_pool", "idl", "lending_pool.json"), "utf8")));
   const compiled = compileRecipe(validateAdapter(parseToml(readFileSync(adapterPath, "utf8"), adapterPath), adapterPath), idl);
   assert.deepEqual(compiled.problems, []);
   const rs = compiled.genesisRs!;

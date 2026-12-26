@@ -1,0 +1,6 @@
+# Riptide Workspace: build output and run scratch.
+target/
+runs/
+last-run.json
+sim/artifacts/
+rerun/

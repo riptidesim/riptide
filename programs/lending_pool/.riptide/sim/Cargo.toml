@@ -1,0 +1,13 @@
+[package]
+name = "lending-pool-riptide-sim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1.0"
+borsh = { version = "1.6.1", features = ["derive"] }
+riptide-sim = { path = "vendor/riptide-sim" }
+riptide-sim-macros = { path = "vendor/riptide-sim-macros" }

@@ -38,6 +38,24 @@ Your machine needs `cargo`, the Solana SBF toolchain (`cargo-build-sbf`) and
 `node >= 20`. There is nothing else to install: on first use the Skill fetches
 the exact Engine version it pins.
 
+## Try it first
+
+The [lending pool example](programs/lending_pool/README.md) comes with a saved
+Assessment. Ben borrows 70% of his collateral's value at price 100, then the
+price falls:
+
+| Price | Result |
+| ---: | --- |
+| 100, 95 | Nothing breaks |
+| 90 | Ben is over his borrowing limit |
+| 85, 75 | He is liquidated and the pool loses nothing |
+| 65 | The pool is left with about 8,500,000 of bad debt |
+
+The Breaches from 90 down are what a successful run looks like here: they show
+where the loan goes bad. A [CI job](.github/workflows/riptide-example.yml) reruns
+the Assessment on every push and fails if a result moves; you can copy it for
+your own program.
+
 ## Run it
 
 Open your program repo in your agent and run:

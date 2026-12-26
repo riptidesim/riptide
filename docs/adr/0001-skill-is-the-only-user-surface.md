@@ -17,3 +17,4 @@ Riptide is used only through the `/riptide-assess` Skill. The Engine CLI still e
 - A CLI with no human docs is intentional. Don't "fix" it by adding them back.
 - `riptide-config` and `riptide-narrative` are stages inside the Skill, not separate skills.
 - The Skill and the Engine are released together from this monorepo, so the exact Version Pin can't drift.
+- CI may call the pinned Engine directly to rerun an existing Assessment's own commands and compare the result. Only the Skill creates an Assessment.

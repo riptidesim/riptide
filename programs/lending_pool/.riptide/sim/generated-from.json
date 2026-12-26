@@ -1,0 +1,10 @@
+{
+  "schema_version": "generated-from.v1",
+  "adapter": "../adapters/lending-pool.toml",
+  "fingerprint": "b21a91261d5b5f46e4de9af5641895c91c1e7f2cb8f93c1496f2f20069ac7ff5",
+  "inputs_fingerprint": "53117e90e5c541b3acfc6fab4033cbd31d383dfe20cd8fb9bd5dce82922f4602",
+  "acting_personas": [
+    "borrower",
+    "liquidator"
+  ]
+}

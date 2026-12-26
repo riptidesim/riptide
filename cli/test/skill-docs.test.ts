@@ -328,6 +328,7 @@ test("the README describes only installing and invoking the Skill and reading th
   const headings = [...readme.matchAll(/^## (.+)$/gm)].map((match) => match[1]);
   assert.deepEqual(headings, [
     "Install the Skill",
+    "Try it first",
     "Run it",
     "Read your Assessment",
     "What it does not claim",

@@ -166,5 +166,20 @@
         ]
       }
     }
+  ],
+  "errors": [
+    { "code": 0, "name": "InvalidAccountOwner", "msg": "invalid account owner" },
+    { "code": 1, "name": "InvalidAccountData", "msg": "invalid account data" },
+    { "code": 2, "name": "MissingOracleAccount", "msg": "missing oracle account" },
+    { "code": 3, "name": "Unauthorized", "msg": "unauthorized" },
+    { "code": 4, "name": "UninitializedPool", "msg": "pool is uninitialized" },
+    { "code": 5, "name": "UninitializedOracle", "msg": "oracle is uninitialized" },
+    { "code": 6, "name": "PositionLiquidated", "msg": "position is liquidated" },
+    { "code": 7, "name": "PositionHealthy", "msg": "position is healthy" },
+    { "code": 8, "name": "InsufficientCollateral", "msg": "insufficient collateral" },
+    { "code": 9, "name": "InsufficientLiquidity", "msg": "insufficient liquidity" },
+    { "code": 10, "name": "DepositLimitExceeded", "msg": "deposit limit exceeded" },
+    { "code": 11, "name": "BorrowLimitExceeded", "msg": "borrow limit exceeded" },
+    { "code": 12, "name": "MathOverflow", "msg": "math overflow" }
   ]
 }
