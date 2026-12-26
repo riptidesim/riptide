@@ -224,6 +224,18 @@ function totalSize(types: unknown[], tables: TypeTables, depth: number): number 
   return total;
 }
 
+/** The names of the keys a struct stores, in it or in a struct inside it: `pubkey` fields, and the 32 bytes of one. */
+export function storedKeyNames(fields: IdlFieldFacts[], tables: Pick<IdlFacts, "typeFields">, depth = 0): string[] {
+  if (depth > MAX_TYPE_DEPTH) return [];
+  return fields.flatMap((field) => {
+    const shape = record(field.type);
+    const bytes = array(shape?.array);
+    if (observationTypeFor(field.type) === "pubkey" || (bytes[0] === "u8" && bytes[1] === 32)) return [field.name.toLowerCase()];
+    const inner = shape && "defined" in shape ? definedTypeName(shape.defined) : null;
+    return inner ? storedKeyNames(tables.typeFields.get(normalizeIdlName(inner)) ?? [], tables, depth + 1) : [];
+  });
+}
+
 function variantTypes(raw: unknown): unknown[] {
   return array(record(raw)?.fields).map((field) => record(field)?.type ?? field);
 }

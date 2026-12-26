@@ -9,6 +9,7 @@
 import {
   normalizeIdlName,
   observationTypeFor,
+  storedKeyNames,
   type IdlAccountFacts,
   type IdlAccountSlot,
   type IdlFacts,
@@ -252,7 +253,8 @@ export class AccountEvidence {
   private whoseData(
     slot: IdlAccountSlot,
     instruction: IdlInstructionFacts,
-    type: IdlAccountFacts
+    type: IdlAccountFacts,
+    depth = 0
   ): { kind: AccountRole["kind"]; evidence: Evidence; basis: string } | { reason: string } {
     const usage = this.usage.get(type.name)!;
     if (usage.singleton) return { kind: "shared", evidence: "proven", basis: "its seeds are constants, so there is one" };
@@ -263,8 +265,17 @@ export class AccountEvidence {
       .flatMap((signer) => this.storedKeyTies(instruction, slot.name, signer.name))[0];
     if (tie) return { kind: "agent", evidence: this.ownsByField(type, tie) ?? "guessed", basis: `\`${slot.name}.${tie}\` must be the signer` };
 
-    const owner = pubkeyFields(type).find((field) => OWNER_FIELDS.has(field));
-    const named = actor && pubkeyFields(type).includes(actor) && (owner === actor || (actor === "authority" && !usage.usedUntied));
+    const keys = storedKeyNames(type.fields, this.facts);
+    const owner = keys.find((field) => OWNER_FIELDS.has(field));
+    const through = this.tieThroughActorsAccount(instruction, slot.name, depth);
+    if (through) {
+      const owns = OWNER_FIELDS.has(lastName(through.key));
+      return owns || owner
+        ? { kind: "agent", evidence: owns ? through.evidence : "guessed", basis: `\`${through.key}\` must be \`${through.account}\`, the actor's own` }
+        : { reason: `is a \`${type.name}\` whose \`${through.key}\` must be \`${through.account}\`, the actor's own: whether each actor has one is not declared` };
+    }
+
+    const named = actor && keys.includes(actor) && (owner === actor || (actor === "authority" && !usage.usedUntied));
     if (named) return { kind: "agent", evidence: "guessed", basis: `it stores \`${actor}\`, which is also the signer's name` };
     if (owner) {
       const signers = instruction.accounts.filter((other) => other.signer);
@@ -284,6 +295,21 @@ export class AccountEvidence {
       evidence: seeded ? "proven" : "guessed",
       basis: seeded ? "no signer or owner is in its seeds" : `\`${type.name}\` stores no owner init recognizes`
     };
+  }
+
+  /** The key `slot` stores that must be an account of the actor's own, such as a profile PDA seeded by the signer. */
+  private tieThroughActorsAccount(
+    instruction: IdlInstructionFacts,
+    slot: string,
+    depth: number
+  ): { key: string; account: string; evidence: Evidence } | undefined {
+    for (const account of instruction.accounts) {
+      if (account.signer || account.name === slot) continue;
+      const key = this.tiesOf(instruction, account.name).find(({ other }) => other.startsWith(`${slot}.`))?.other;
+      const whose = key === undefined ? undefined : this.whose(account.name, instruction, depth + 1);
+      if (whose?.kind === "agent") return { key: key!, account: account.name, evidence: whose.evidence };
+    }
+    return undefined;
   }
 
   /** Where an account of this instruction that has an owner also stores a key that acts for them. */
@@ -313,7 +339,7 @@ export class AccountEvidence {
       };
     }
     if (!data) return slot.address !== undefined || this.field(instruction, name)?.token?.kind === "mint" ? { kind: "shared", evidence: "proven" } : undefined;
-    const whose = this.whoseData(slot, instruction, data.type);
+    const whose = this.whoseData(slot, instruction, data.type, depth);
     return "reason" in whose ? undefined : { kind: whose.kind, evidence: data.evidence === "proven" ? whose.evidence : "guessed" };
   }
 
@@ -362,7 +388,7 @@ export class AccountEvidence {
           if (bySigner || byOwner) usage.perUser = true;
         }
         const tied = signers.some(
-          (signer) => pubkeyFields(type).includes(signer.name) || this.storedKeyTies(instruction, slot.name, signer.name).length > 0
+          (signer) => storedKeyNames(type.fields, this.facts).includes(signer.name) || this.storedKeyTies(instruction, slot.name, signer.name).length > 0
         );
         // An instruction whose struct was not read may tie it out of sight.
         const hidden = slot.optional || (hasSource && !this.fields(instruction));
@@ -380,7 +406,7 @@ export class AccountEvidence {
   private ownsByField(type: IdlAccountFacts, field: string): Evidence | undefined {
     const usage = this.usage.get(type.name)!;
     if (usage.singleton) return undefined;
-    if (OWNER_FIELDS.has(field)) return usage.perUser ? "proven" : usage.usedUntied ? undefined : "guessed";
+    if (OWNER_FIELDS.has(lastName(field))) return usage.perUser ? "proven" : usage.usedUntied ? undefined : "guessed";
     return field === "authority" && !usage.usedUntied ? "guessed" : undefined;
   }
 
@@ -492,11 +518,11 @@ export class AccountEvidence {
 
   // ---------- lookups ----------
 
-  /** The keys `holder` stores that must equal the account `slot`, by field name. */
+  /** The keys `holder` stores that must equal the account `slot`, by field path. */
   private storedKeyTies(instruction: IdlInstructionFacts, holder: string, slot: string): string[] {
     return this.tiesOf(instruction, slot).flatMap(({ other }) => {
-      const [account, field, ...rest] = other.split(".");
-      return account === holder && field !== undefined && rest.length === 0 ? [field] : [];
+      const [account, ...field] = other.split(".");
+      return account === holder && field.length > 0 ? [field.join(".")] : [];
     });
   }
 

@@ -657,3 +657,56 @@ ${names.map(([name, mint]) => struct(camel(name), mint)).join("\n")}`
   assert.deepEqual([...json.mapped_instructions].sort(), ["stake", "unstake"]);
   assert.match(unmapped(json, "deposit").reason, /`owner_tokens` is a token account for `usdc_mint` here but for `gem_mint` in `stake`, `unstake`/);
 });
+
+// Accounts that store the actor's profile PDA, not the actor's own key.
+const LOAN_IDL = {
+  instructions: [
+    {
+      name: "cancel",
+      discriminator: [1],
+      accounts: [
+        { name: "player_wallet", signer: true },
+        { name: "profile", pda: { seeds: [seed("profile"), key("player_wallet")] } },
+        { name: "loan", writable: true }
+      ],
+      args: []
+    },
+    { name: "expire", discriminator: [2], accounts: [{ name: "caller", signer: true }, { name: "loan", writable: true }], args: [] }
+  ],
+  accounts: [
+    { name: "Loan", discriminator: DISCRIMINATOR },
+    { name: "Profile", discriminator: DISCRIMINATOR }
+  ],
+  types: [
+    { name: "Profile", type: { kind: "struct", fields: [u64("wins")] } },
+    { name: "Terms", type: { kind: "struct", fields: [{ name: "player", type: { array: ["u8", 32] } }, u64("amount")] } },
+    { name: "Loan", type: { kind: "struct", fields: [u64("nonce"), { name: "terms", type: { defined: { name: "Terms" } } }] } }
+  ]
+};
+const loanSource = (visibility: string) => `
+#[program]
+pub mod bank {
+    pub fn cancel(ctx: Context<Cancel>) -> Result<()> { Ok(()) }
+    pub fn expire(ctx: Context<Expire>) -> Result<()> { Ok(()) }
+}
+#[derive(Accounts)]
+pub struct Cancel<'info> {
+    pub player_wallet: Signer<'info>,
+    #[account(seeds = [b"profile", player_wallet.key().as_ref()], bump)]
+    pub profile: Account<'info, Profile>,
+    #[account(mut, constraint = loan.terms.player == profile.key().to_bytes() @ BankError::NotYours)]
+    ${visibility}loan: Account<'info, Loan>,
+}
+#[derive(Accounts)]
+pub struct Expire<'info> {
+    pub caller: Signer<'info>,
+    #[account(mut)]
+    ${visibility}loan: Account<'info, Loan>,
+}`;
+
+test("an account that must store the actor's own PDA is the actor's, not one all share", async () => {
+  const { json, toml } = await init(LOAN_IDL, loanSource("pub "));
+  assert.equal(toml.accounts.loan?.kind, "agent");
+  assert.match(slotOf(json, "cancel", "loan")!.basis, /`loan\.terms\.player` must be `profile`, the actor's own/);
+  assert.match(unmapped(json, "expire").reason, /`loan` is a `Loan` that stores its `player`, and nothing ties it to a signer/);
+});
