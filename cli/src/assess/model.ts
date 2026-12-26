@@ -1644,7 +1644,9 @@ function transactionEvidence(
   // A runtime that records `evidence` records every invariant that broke; from
   // an older one, no break recorded is not the same as none.
   const judged = run.evidence !== undefined || run.iterations.some((entry) => entry.invariant_fires || entry.step_checked_invariants);
-  const outcomes = judged ? valueOutcomes([], valueOutcomeRuns(run), run.iterations_requested) : undefined;
+  const outcomes = judged
+    ? valueOutcomes({ axes: [], ...valueOutcomeRuns(run, null), planned: run.iterations_requested ?? null })
+    : undefined;
   return {
     ...(outcomes ? { value_outcomes: outcomes } : {}),
     ...(instructions !== undefined ? { instructions_exercised: instructions } : {}),

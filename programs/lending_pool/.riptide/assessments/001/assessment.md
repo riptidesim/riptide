@@ -116,7 +116,7 @@ At this seed and price a full liquidation leaves the pool short. Next: prices be
 
 ## Engine Output
 
-Assessment digest: 81fec1bc05d8c60db47a35c7cb811516d3296eefed25bee629232d4415bc7df1
+Assessment digest: ced2a356e47d235a928aff9ce0f02b1d8229fc2ec1116f66fcda36a0fccfb47e
 
 # Protocol assessment — lending_pool
 
@@ -349,7 +349,7 @@ Expected artifacts:
 
 | Artifact | Hash or result |
 | --- | --- |
-| programs/lending_pool/.riptide/campaign-summary.json | a3be3a70664ded3f490f31271a085de3898ea3bb683e5bd9e9439481af9eee4c |
+| programs/lending_pool/.riptide/campaign-summary.json | 554ab108d6ed0522db03ab84ebaeae9709c9e611f18340820ea3552f03f6f7ea |
 | programs/lending_pool/.riptide/risk-surface.json | c681a0b89f905d5c621cf1a7b82caffab15627628b45285e23310aa769bce5ad |
 | programs/lending_pool/.riptide/retention-manifest.json | not emitted |
 

@@ -8,7 +8,7 @@ import path from "node:path";
 
 import { z } from "zod";
 
-import { checkBreachEvidence, heldNotJudged } from "./breach-evidence.js";
+import { checkBreachEvidence, heldClaims } from "./breach-evidence.js";
 import { assessmentDigestOf, type AssessmentModel } from "./model.js";
 import { generateAssessmentNarrative } from "./narrative.js";
 import { renderAssessmentMarkdown } from "./render-markdown.js";
@@ -184,7 +184,7 @@ export interface ValidatedAssessment {
   gaps: number;
   family: Family;
   invariants: Record<(typeof PROVENANCES)[number] | (typeof INVARIANT_OUTCOMES)[number], number> & {
-    /** Reported as held, but the Engine Output cannot confirm it at every tested value. */
+    /** Reported as held, but the Engine Output does not show it at every tested value; not counted in `held`. */
     not_judged: string[];
   };
   breaches: number;
@@ -221,6 +221,7 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
   await checkReport(at, model, context, problems);
 
   if (problems.length > 0 || model === null || digest === null || context === null) return { ok: false, problems };
+  const { held, not_judged } = heldClaims(model, context);
   return {
     ok: true,
     result: {
@@ -237,10 +238,10 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
       invariants: {
         floor: context.invariants.filter((inv) => inv.provenance === "floor").length,
         agent: context.invariants.filter((inv) => inv.provenance === "agent").length,
-        held: context.invariants.filter((inv) => inv.outcome === "held").length,
+        held: held.length,
         breached: context.invariants.filter((inv) => inv.outcome === "breached").length,
         gap: context.invariants.filter((inv) => inv.outcome === "gap").length,
-        not_judged: heldNotJudged(model, context)
+        not_judged
       },
       breaches: context.breaches.length,
       delta_previous: context.delta?.previous ?? null

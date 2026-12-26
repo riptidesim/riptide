@@ -40,6 +40,7 @@ const KINDS: Record<ChangeKind, KindWords> = {
   },
   no_longer_judged: { cls: "c-none", mark: "Not judged", detail: "", title: "No longer judged", counted: "no longer judged" },
   never_judged: { cls: "c-none", mark: "Not judged", detail: "", title: "Not judged in either", counted: "not judged in either" },
+  same_gap: { cls: "c-none", mark: "Gap", detail: "in both", title: "Left open by the same Gap in both", counted: "left open by the same Gap in both" },
   fixed: { cls: "c-fixed", mark: "Fixed", detail: "", title: "Fixed", counted: "fixed" },
   unchanged: { cls: "c-held", mark: "Still breaks", detail: "", title: "Still breaking", counted: "still breaking" },
   held_not_judged_before: {
@@ -106,7 +107,7 @@ export function renderDeltaHtml(input: DeltaPageInput): string {
       ...kinds.flatMap((kind) => changeSection(input, kind)),
       ...gapLines(delta),
       ...metricMoves(delta),
-      html`<p class="note">An invariant counts as held, and a Breach as fixed, only where a Firing Check fired and every run finished. This is simulation evidence for these values and seeds, not audit signoff.</p>`
+      html`<p class="note">An invariant counts as held, and a Breach as fixed, only where a Firing Check fired and every run judged it. This is simulation evidence for these values and seeds, not audit signoff.</p>`
     ]
   });
 }
@@ -125,19 +126,18 @@ function headline({ verdict, summary }: BreachComparison): { tone: string; state
       };
     case "not-judged":
       return { tone: "warn", state: "Not judged", title: open > 0 ? `${plural(open, "result")} not judged` : "Nothing was judged" };
-    case "clear":
-      return {
-        tone: "quiet",
-        state: "No new Breach",
-        title:
-          summary.fixed > 0
-            ? `${plural(summary.fixed, "Breach", "Breaches")} fixed, none added`
-            : summary.unchanged > 0
-              ? "No Breach added or fixed"
-              : summary.held_not_judged_before > 0
-                ? "No Breach now"
-                : "No Breach in either Assessment"
-      };
+    case "clear": {
+      const title =
+        summary.fixed > 0
+          ? `${plural(summary.fixed, "Breach", "Breaches")} fixed, none added`
+          : summary.unchanged > 0
+            ? "No Breach added or fixed"
+            : summary.held_not_judged_before > 0
+              ? "No Breach now"
+              : "No Breach in either Assessment";
+      const gap = summary.same_gap > 0 ? `; ${plural(summary.same_gap, "result")} left open by the same Gap in both` : "";
+      return { tone: "quiet", state: "No new Breach", title: `${title}${gap}` };
+    }
   }
 }
 

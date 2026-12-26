@@ -4,8 +4,9 @@
 // as not judged, the way Coverage treats a run that did not record what it sent.
 
 import type { CommandError } from "../contract/index.js";
-import { breachTable, outcomesOf } from "./breach-table.js";
+import { breachTable } from "./breach-table.js";
 import { ASSESSMENT_CONTEXT_FILE, breachReplayCommand, type AssessmentContext } from "./context.js";
+import { engineEvidence, type EngineEvidence } from "./evidence.js";
 import type { AssessmentModel } from "./model.js";
 
 /** Where something broke: `at oracle_price 90 in 2 of 2 runs`. */
@@ -23,27 +24,32 @@ export function checkBreachEvidence(
   rerun: string,
   problems: CommandError[]
 ): void {
-  checkUnreported(model, context, rerun, problems);
-  checkUnevidenced(model, context, rerun, problems);
+  const engine = engineEvidence(model);
+  checkUnreported(engine, model, context, rerun, problems);
+  checkUnevidenced(engine, context, rerun, problems);
 }
 
-/** Invariants reported as held that the Engine Output cannot confirm at every tested value. */
-export function heldNotJudged(model: AssessmentModel, context: AssessmentContext): string[] {
-  const held = new Set(context.invariants.filter((entry) => entry.outcome === "held").map((entry) => entry.id));
-  return breachTable(model, context)
-    .rows.filter((row) => held.has(row.invariant) && row.cells.some((cell) => cell.state !== "held"))
-    .map((row) => row.invariant)
-    .sort();
+/** The invariants an Assessment Context reports as held: those the run shows held at every tested value, and the rest. */
+export function heldClaims(model: AssessmentModel, context: AssessmentContext): { held: string[]; not_judged: string[] } {
+  const claimed = new Set(context.invariants.filter((entry) => entry.outcome === "held").map((entry) => entry.id));
+  const rows = breachTable(model, context).rows.filter((row) => claimed.has(row.invariant));
+  const names = (held: boolean) =>
+    rows
+      .filter((row) => (row.verdict === "held") === held)
+      .map((row) => row.invariant)
+      .sort();
+  return { held: names(true), not_judged: names(false) };
 }
 
 function checkUnreported(
+  engine: EngineEvidence,
   model: AssessmentModel,
   context: AssessmentContext,
   rerun: string,
   problems: CommandError[]
 ): void {
   const reported = new Map(context.invariants.map((entry) => [entry.id, entry]));
-  const named = brokenInvariants(model);
+  const named = brokenInvariants(engine);
   for (const [invariant, breaks] of named) {
     const entry = reported.get(invariant);
     if (entry?.outcome === "breached") continue;
@@ -62,10 +68,10 @@ function checkUnreported(
     });
   }
 
-  if (named.size > 0 || outcomesOf(model) || context.breaches.length > 0) return;
+  if (named.size > 0 || context.breaches.length > 0) return;
   // The one that broke may be the one already named as a Gap.
   if (context.invariants.some((entry) => entry.outcome === "gap")) return;
-  const breaks = brokenCells(model);
+  const breaks = unnamedBreaks(engine);
   if (breaks.length === 0) return;
   problems.push({
     code: "validate_breach_unreported",
@@ -76,21 +82,15 @@ function checkUnreported(
   });
 }
 
-function checkUnevidenced(
-  model: AssessmentModel,
-  context: AssessmentContext,
-  rerun: string,
-  problems: CommandError[]
-): void {
-  const outcomes = outcomesOf(model);
-  const axes = (model.surface?.axes ?? []).map((axis) => axis.name);
-  const named = brokenInvariants(model);
+function checkUnevidenced(engine: EngineEvidence, context: AssessmentContext, rerun: string, problems: CommandError[]): void {
+  const { axes } = engine;
+  const named = brokenInvariants(engine);
   for (const breach of context.breaches) {
     const coordinate = breach.coordinate ?? {};
     // A coordinate over other axes is refused on its own.
     if (axes.length !== Object.keys(coordinate).length || axes.some((axis) => coordinate[axis] === undefined)) continue;
     const at = axes.length > 0 ? ` at ${place(coordinate, axes)}` : "";
-    const found = outcomes ? shownBy(outcomes, breach.invariant_id, breach.seed, coordinate) : shownByCells(model, coordinate);
+    const found = contradiction(engine, breach.invariant_id, breach.seed, coordinate);
     if (found === null) continue;
     const id = JSON.stringify(breach.invariant_id);
     const elsewhere = named.get(breach.invariant_id);
@@ -115,69 +115,51 @@ function checkUnevidenced(
 }
 
 /** What contradicts a Breach: the run tested the value and it did not break there. Null when nothing does. */
-type Contradiction = "untested" | "held" | "other-seed" | "nothing" | null;
-
-function shownBy(
-  outcomes: NonNullable<ReturnType<typeof outcomesOf>>,
+function contradiction(
+  engine: EngineEvidence,
   invariant: string,
   seed: string,
   coordinate: Record<string, number>
-): Contradiction {
-  const value = outcomes.values.find((entry) => outcomes.axes.every((axis) => entry.coordinate[axis] === coordinate[axis]));
+): "untested" | "held" | "other-seed" | "nothing" | null {
+  if (engine.values.some((value) => value.coordinate === null && engine.axes.length > 0)) return null;
+  const value = engine.values.find((entry) => engine.axes.every((axis) => entry.coordinate![axis] === coordinate[axis]));
   if (!value) return "untested";
-  const broke = value.broke.find((entry) => entry.invariant === invariant);
-  if (!broke) return "held";
+  if (!engine.named) return value.broken === 0 ? "nothing" : null;
+  const result = value.results.get(invariant);
+  // A record that is not complete leaves out one of the simulation's own that never broke; a value whose counts do not add up names none.
+  if (result === undefined) return value.broken === 0 || value.results.size > 0 ? "held" : null;
+  if (result.broke === 0) return "held";
   // Only the first seed is recorded, so it settles the matter when it is the only one.
-  return broke.runs === 1 && broke.seed !== seed ? "other-seed" : null;
+  return result.broke === 1 && result.seed !== seed ? "other-seed" : null;
 }
 
-function shownByCells(model: AssessmentModel, coordinate: Record<string, number>): Contradiction {
-  const { surface } = model;
-  if (!surface || surface.axes.some((axis) => axis.binning.method !== "value")) return null;
-  const cell = surface.cells.find((entry) =>
-    entry.coords.every((coord) => {
-      const axis = surface.axes.find((candidate) => candidate.name === coord.axis)!;
-      return axis.bins[coord.bin_index]!.value === coordinate[axis.name];
-    })
-  );
-  if (!cell) return "untested";
-  return cell.invariant_failure_rate === 0 ? "nothing" : null;
-}
-
-/**
- * The invariants the Engine Output shows broke. A check after a flow step that
- * found a break always counts; one that found none proves nothing, since the
- * check at the end of the run may still have.
- */
-function brokenInvariants(model: AssessmentModel): Map<string, Break[]> {
+/** The invariants the Engine Output shows broke, and where. */
+function brokenInvariants(engine: EngineEvidence): Map<string, Break[]> {
   const broken = new Map<string, Break[]>();
-  const outcomes = outcomesOf(model);
-  for (const value of outcomes?.values ?? []) {
-    for (const { invariant, runs, seed } of value.broke) {
-      const at = outcomes!.axes.length > 0 ? `at ${place(value.coordinate, outcomes!.axes)} ` : "";
-      const entry = { where: `${at}in ${runs} of ${value.runs} runs`, seed, coordinate: value.coordinate };
+  for (const value of engine.values) {
+    for (const [invariant, { broke, seed }] of value.results) {
+      if (broke === 0) continue;
+      const at = value.coordinate ? `at ${place(value.coordinate, engine.axes)} ` : "";
+      const entry = {
+        where: `${at}in ${broke} of ${value.runs} runs`,
+        ...(seed !== null ? { seed } : {}),
+        coordinate: value.coordinate ?? {}
+      };
       broken.set(invariant, [...(broken.get(invariant) ?? []), entry]);
     }
   }
-  if (outcomes) return broken;
-  for (const check of model.scope.step_checks ?? []) {
-    if (check.breached_runs > 0) broken.set(check.invariant, [{ where: `in ${check.breached_runs} of ${check.runs} runs` }]);
-  }
+  if (engine.named) return broken;
+  for (const [invariant, { runs, of }] of engine.unplaced) broken.set(invariant, [{ where: `in ${runs} of ${of} runs` }]);
   return broken;
 }
 
-/** The tested values where some invariant broke, when the Engine Output does not say which. */
-function brokenCells(model: AssessmentModel): Break[] {
-  const { surface } = model;
-  if (!surface) return [];
-  return surface.cells
-    .filter((cell) => cell.invariant_failure_rate > 0)
-    .map((cell) => {
-      const at = cell.coords.map((coord) => {
-        const axis = surface.axes.find((entry) => entry.name === coord.axis)!;
-        return `${axis.name} ${axis.bins[coord.bin_index]!.label}`;
-      });
-      return { where: `at ${at.join(", ")} in ${Math.round(cell.invariant_failure_rate * cell.run_count)} of ${cell.run_count} runs` };
+/** The tested values where some invariant broke and the Engine Output does not say which. */
+function unnamedBreaks(engine: EngineEvidence): Break[] {
+  return engine.values
+    .filter((value) => (value.broken ?? 0) > 0)
+    .map((value) => {
+      const at = engine.axes.length === 1 ? `at ${engine.axes[0]} ${value.label} ` : engine.axes.length > 1 ? `at ${value.label} ` : "";
+      return { where: `${at}in ${value.broken} of ${value.runs} runs` };
     });
 }
 

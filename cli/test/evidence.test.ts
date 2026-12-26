@@ -1,0 +1,345 @@
+// From an Assessment's files to its verdict: what Engine 0.13.0 wrote, what
+// this Engine writes, and copies of both with something lost, short, changed
+// or contradictory. None of those may come out more favourable.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { cp, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+import { breachTable, compareBreaches, type BreachTable } from "../src/assess/breach-table.js";
+import { AssessmentContextSchema, type AssessmentContext } from "../src/assess/context.js";
+import type { AssessmentModel } from "../src/assess/model.js";
+import { renderAssessmentHtml } from "../src/assess/render-html.js";
+import { runDelta } from "../src/commands/delta.js";
+import { runValidate } from "../src/commands/validate.js";
+import { crateInvariants } from "../src/sim/generated-from.js";
+import { deliver, drive, rewriteEngineOutput, singleRunModel, workspace, type AssessmentSpec } from "./swept-workspace.js";
+
+const REPO = path.resolve(process.cwd(), "..");
+const EXAMPLE = path.join(REPO, "programs/lending_pool/.riptide");
+const LTV = "debt_below_max_borrow";
+const COLLATERAL = "debt_below_collateral";
+
+interface Assessment {
+  model: AssessmentModel;
+  context: AssessmentContext;
+}
+
+async function read(dir: string): Promise<Assessment> {
+  const json = async (file: string) => JSON.parse(await readFile(path.join(dir, file), "utf8"));
+  return { model: await json("assessment.json"), context: await json("assessment-context.json") };
+}
+
+const table = ({ model, context }: Assessment) => breachTable(model, context);
+
+/** `held`, `broke` or why not, for one invariant at each value. */
+function results(assessment: Assessment, invariant: string): string[] {
+  const row = table(assessment).rows.find((entry) => entry.invariant === invariant);
+  assert.ok(row, `no row for ${invariant}`);
+  return row.cells.map((cell) => (cell.state === "not-judged" ? cell.why : cell.state));
+}
+
+/** Two Assessments in one Workspace, each changed after the Engine wrote it, then the gate, the page and the comparison. */
+async function judged(
+  before: AssessmentSpec,
+  after: AssessmentSpec,
+  edit: { before?: (facts: any) => object; after?: (facts: any) => object } = {}
+) {
+  const cwd = await workspace();
+  const dirs = [await deliver(cwd, "001", before), await deliver(cwd, "002", after)] as const;
+  if (edit.before) await rewriteEngineOutput(path.join(cwd, dirs[0]), edit.before);
+  if (edit.after) await rewriteEngineOutput(path.join(cwd, dirs[1]), edit.after);
+  const compared = await drive(cwd, (io) => runDelta(...dirs, { json: true, failOnAddedBreach: true }, io));
+  // The gate would ask a rerun for its Delta, so it reads this one on its own.
+  const alone = path.join(await workspace(), "001");
+  await cp(path.join(cwd, dirs[1]), alone, { recursive: true });
+  const gate = await drive(path.dirname(alone), (io) => runValidate("001", { json: true }, io));
+  const current = await read(path.join(cwd, dirs[1]));
+  const html = renderAssessmentHtml("", current.model, { context: current.context });
+  return {
+    exitCode: compared.exitCode,
+    summary: JSON.parse(compared.stdout).data.breaches.summary,
+    gate: JSON.parse(gate.stdout),
+    title: /<h1>(.*?)<\/h1>/.exec(html)![1]!,
+    state: /<p class="state \w+">(.*?)<\/p>/.exec(html)![1]!,
+    current
+  };
+}
+
+test("evidence: the Assessment of Engine 0.13.0 reads as it always did: held where nothing broke, open where a break has no name", async () => {
+  const old = await read(path.join(REPO, "cli/test/fixtures/assessment-0.13.0"));
+  assert.equal(old.model.value_outcomes, undefined);
+  const unnamed = "an invariant broke here, and the Engine Output does not say which";
+  assert.deepEqual(results(old, LTV), ["held", "held", "broke", unnamed, unnamed, unnamed, unnamed]);
+  assert.deepEqual(results(old, "no_bad_debt").slice(0, 3), ["held", "held", unnamed]);
+});
+
+test("evidence: the example's Assessment names every invariant at every price", async () => {
+  const example = await read(path.join(EXAMPLE, "assessments/001"));
+  assert.deepEqual(example.model.value_outcomes!.invariants, [COLLATERAL, LTV, "no_bad_debt"]);
+  assert.deepEqual(results(example, LTV), ["held", "held", "broke", "broke", "broke", "broke", "broke"]);
+  assert.deepEqual(results(example, "no_bad_debt"), ["held", "held", "held", "held", "held", "broke", "broke"]);
+});
+
+test("evidence: the invariants a crate checks come from the adapter it was generated from", async () => {
+  const cwd = await workspace();
+  await cp(path.join(EXAMPLE, "adapters"), path.join(cwd, ".riptide/adapters"), { recursive: true });
+  await cp(path.join(EXAMPLE, "sim/generated-from.json"), path.join(cwd, ".riptide/sim/generated-from.json"));
+  await cp(path.join(REPO, "programs/lending_pool/idl"), path.join(cwd, "target/idl"), { recursive: true });
+  const crate = path.join(cwd, ".riptide/sim");
+  assert.deepEqual((await crateInvariants(crate))?.sort(), [COLLATERAL, LTV, "no_bad_debt"]);
+  const adapter = path.join(cwd, ".riptide/adapters/lending-pool.toml");
+  await writeFile(adapter, (await readFile(adapter, "utf8")).replace(/reserve\.bad_debt == 0/, "reserve.bad_debt <= 1"));
+  assert.equal(await crateInvariants(crate), null, "the adapter is no longer the one the crate came from");
+});
+
+test("evidence: an invariant the Assessment calls a Gap is not held, though its Firing Check fired and nothing broke", async () => {
+  const gap = await judged({ breaks: { [LTV]: [80] } }, {
+    claim: (context) => {
+      for (const entry of context.invariants) if (entry.id === LTV) entry.outcome = "gap";
+      context.gaps.push({ subject: LTV, reason: "it reads one position", unblock: "a rerun" });
+    }
+  });
+  assert.equal(gap.exitCode, 3);
+  assert.equal(gap.summary.fixed, 0);
+  assert.equal(gap.title, "1 invariant held at all 3 tested values; 1 more not fully judged");
+  assert.deepEqual(results(gap.current, LTV), Array(3).fill("a Gap: it reads one position"));
+});
+
+test("evidence: a value with fewer runs than the sweep planned is not held, whichever Engine wrote it", async () => {
+  for (const unnamed of [false, true]) {
+    const short = await judged({ breaks: { [LTV]: [80] }, short: 1, unnamed }, { short: 1, unnamed });
+    assert.equal(short.exitCode, 3);
+    assert.equal(short.summary.fixed, 0);
+    assert.notEqual(results(short.current, LTV)[2], "held");
+    assert.deepEqual(short.gate.data.invariants.not_judged, [COLLATERAL, LTV]);
+    assert.equal(short.gate.data.invariants.held, 0);
+  }
+});
+
+test("evidence: a run whose end-of-run check reports a break still shows the other invariants held", async () => {
+  const breaks = { [LTV]: [90, 80] };
+  const extra = ["no_bad_debt"];
+  const same = await judged({ breaks, extra, endErrors: true }, { breaks, extra, endErrors: true });
+  assert.equal(same.exitCode, 0, "an unchanged rerun");
+  assert.deepEqual(results(same.current, COLLATERAL), ["held", "held", "held"]);
+  assert.deepEqual(results(same.current, LTV), ["held", "broke", "broke"]);
+  assert.equal(same.title, "1 invariant broke, first at oracle_price 90");
+
+  const unread = await judged({}, { breaks: { [LTV]: [80] }, endErrors: true, unread: COLLATERAL });
+  const open = "could not be judged in 2 of 2 runs";
+  assert.deepEqual(results(unread.current, COLLATERAL), ["held", open, open]);
+  assert.deepEqual(results(unread.current, LTV), ["held", "held", "broke"]);
+});
+
+test("evidence: totals and a surface that show a break no result names are not held, on the page, in the comparison or at the gate", async () => {
+  const contradicted = await judged({ breaks: { [LTV]: [80] } }, { breaks: { [LTV]: [80] }, claim: (context) => {
+    context.breaches = [];
+    for (const entry of context.invariants) entry.outcome = "held";
+  } }, {
+    after: (facts) => {
+      const value = facts.value_outcomes.values[2];
+      value.broken_runs = 0;
+      for (const result of value.results) Object.assign(result, { broke: 0, held: 2, not_judged: 0, seed: null });
+      return facts;
+    }
+  });
+  assert.equal(contradicted.state, "An invariant fired");
+  assert.equal(contradicted.exitCode, 3);
+  assert.equal(contradicted.summary.fixed, 0);
+  assert.equal(contradicted.gate.ok, false);
+  assert.match(contradicted.gate.error.message, /reports no Breach, but the run shows an invariant broke at oracle_price 80 in 2 of 2 runs/);
+});
+
+test("evidence: a record that lost a field or a value is not held", async () => {
+  const lost: Record<string, (facts: any) => void> = {
+    "no missing_runs": (facts) => delete facts.value_outcomes.missing_runs,
+    "no unfinished_runs": (facts) => delete facts.value_outcomes.values[2].unfinished_runs,
+    "no last value": (facts) => facts.value_outcomes.values.pop(),
+    "no values": (facts) => (facts.value_outcomes.values = []),
+    "no record": (facts) => delete facts.value_outcomes,
+    "no totals": (facts) => (facts.totals = null)
+  };
+  for (const [what, lose] of Object.entries(lost)) {
+    const edit = (facts: any) => (lose(facts), facts);
+    const one = await judged({ breaks: { [LTV]: [80] } }, { stops: [80] }, { after: edit });
+    assert.equal(one.exitCode, 3, what);
+    assert.equal(one.summary.fixed, 0, what);
+    assert.doesNotMatch(one.title, /held at all/, what);
+    const both = await judged({}, {}, { before: edit, after: edit });
+    assert.equal(both.exitCode, 3, `${what}, on both sides`);
+    // Without its totals the file is refused outright.
+    if (both.gate.ok) assert.deepEqual(both.gate.data.invariants.not_judged, [COLLATERAL, LTV], what);
+    else assert.equal(what, "no totals");
+  }
+});
+
+test("evidence: a value where the run broke nothing is fixed, though the saved Assessment Context beside it still names its Breach", async () => {
+  const cwd = await workspace();
+  const saved = await deliver(cwd, "001", { breaks: { [LTV]: [80] }, unnamed: true });
+  const rerun = await deliver(cwd, "002", { unnamed: true });
+  await cp(path.join(cwd, saved, "assessment-context.json"), path.join(cwd, rerun, "assessment-context.json"));
+  const { exitCode, stdout } = await drive(cwd, (io) => runDelta(saved, rerun, { json: true, failOnAddedBreach: true }, io));
+  const changes = JSON.parse(stdout).data.breaches.changes.filter((change: any) => change.invariant === LTV);
+  assert.deepEqual(changes.map((change: any) => [change.value, change.change, change.current]), [["80", "fixed", "held"]]);
+  assert.equal(exitCode, 0, stdout);
+});
+
+/** A run with no sweep, whose program broke `LTV` in one of its two seeds. */
+async function single(context: AssessmentContext, run: Partial<Parameters<typeof singleRunModel>[1]> = {}): Promise<Assessment> {
+  const landed = { tx_outcomes: [{ label: "borrow", ok: true, instructions: ["borrow"] }] };
+  const iterations = [landed, { ...landed, invariant_fires: [LTV] }];
+  return { model: await singleRunModel(await workspace(), { evidence: { instructions: true, actors: true }, iterations, ...run }), context };
+}
+
+test("evidence: a name the run has no invariant for is not judged, and one of the simulation's own is", async () => {
+  const own = "vault_covers_deposits";
+  const cwd = await workspace();
+  const rename = (context: any) => {
+    for (const entry of context.invariants) if (entry.id === own) entry.id = "vault_covers_deposit";
+  };
+  const spec: AssessmentSpec = { extra: [own], declared: [LTV, COLLATERAL, own] };
+  const right = await deliver(cwd, "001", spec);
+  const other = await workspace();
+  const wrong = await deliver(other, "001", { ...spec, claim: rename });
+  assert.deepEqual(results(await read(path.join(cwd, right)), own), Array(3).fill("held"));
+  const misnamed = await read(path.join(other, wrong));
+  assert.deepEqual(results(misnamed, "vault_covers_deposit"), Array(3).fill("this run has no invariant with that name"));
+  assert.deepEqual(results(misnamed, own), Array(3).fill("no Firing Check fired"), "the one it hides is still listed");
+  const { stdout } = await drive(other, (io) => runValidate(wrong, { json: true }, io));
+  assert.deepEqual(JSON.parse(stdout).data.invariants?.not_judged, ["vault_covers_deposit"], stdout);
+  // Runtimes up to 0.13.0 do not list a simulation's own, so nothing can say the name is wrong.
+  const older = await deliver(cwd, "002", { extra: [own] });
+  assert.deepEqual(results(await read(path.join(cwd, older)), own), Array(3).fill("held"));
+});
+
+test("evidence: a run with no sweep where every transaction failed shows no fix", async () => {
+  const cwd = await workspace();
+  const { context } = await read(path.join(cwd, await deliver(cwd, "001")));
+  const refused = { tx_outcomes: [{ label: "borrow", ok: false, error: "AccountNotFound", instructions: ["borrow"] }] };
+  const after = await single(context, { iterations: [refused, refused], totals: { tx_success: 0, unexpected_errors: 2 } });
+  const { summary, verdict } = compareBreaches(table(await single(context)), table(after));
+  assert.equal(summary.fixed, 0);
+  assert.equal(verdict, "not-judged");
+  assert.equal(table(after).verdict, "not-judged");
+});
+
+// ---------------------------------------------------------------------------
+// Any one change to a valid record
+// ---------------------------------------------------------------------------
+
+type Path = Array<string | number>;
+
+/** Every field and list entry under `value`, itself left out. */
+function* places(value: unknown, at: Path = []): Generator<Path> {
+  if (value === null || typeof value !== "object") return;
+  for (const key of Array.isArray(value) ? value.keys() : Object.keys(value)) {
+    yield [...at, key];
+    yield* places((value as any)[key], [...at, key]);
+  }
+}
+
+/** Copies of `whole` with the one place at `at` removed, emptied or given another value. */
+function* changed(whole: object, at: Path): Generator<{ what: string; copy: any }> {
+  const edit = (what: string, apply: (holder: any, key: string | number) => void) => {
+    const copy = structuredClone(whole) as any;
+    apply(at.slice(0, -1).reduce((holder, key) => holder[key], copy), at[at.length - 1]!);
+    return { what: `${at.join(".")} ${what}`, copy };
+  };
+  yield edit("removed", (holder, key) => (Array.isArray(holder) ? holder.splice(key as number, 1) : delete holder[key]));
+  const now = at.reduce((holder, key) => holder[key], whole as any);
+  const others: unknown[] =
+    typeof now === "number"
+      ? [0, 1, now - 1, now + 1, now * 2]
+      : typeof now === "string"
+        ? ["", `${now}x`, COLLATERAL, LTV]
+        : typeof now === "boolean"
+          ? [!now]
+          : now === null
+            ? [0, "x"]
+            : [Array.isArray(now) ? [] : {}];
+  for (const other of [null, ...others]) {
+    if (other !== now) yield edit(`= ${JSON.stringify(other)}`, (holder, key) => (holder[key] = other));
+  }
+}
+
+/** The parts of an Engine Output, and of an Assessment Context, that a verdict rests on. */
+const RESTS_ON = {
+  model: ["value_outcomes", "surface.axes", "surface.cells", "totals", "scope.step_checks", "scope.instructions_exercised", "correctness", "tested"],
+  context: ["invariants", "gaps", "breaches"]
+};
+
+function favourable({ rows, verdict }: BreachTable): { held: Set<string>; clear: boolean } {
+  return {
+    held: new Set(rows.flatMap((row) => row.cells.flatMap((cell, index) => (cell.state === "held" ? [`${row.invariant} #${index}`] : [])))),
+    clear: verdict === "held"
+  };
+}
+
+test("evidence: removing or changing any one field never makes a result more favourable", async () => {
+  const cwd = await workspace();
+  const specs: Record<string, AssessmentSpec> = {
+    breaks: { breaks: { [LTV]: [90, 80] }, extra: ["no_bad_debt"], endErrors: true },
+    once: { breaks: { [LTV]: [90, 80], [COLLATERAL]: [80] }, breaksOnce: true, stepChecked: true },
+    stops: { breaks: { [LTV]: [90] }, stops: [90, 80] },
+    missing: { missing: 1 },
+    short: { short: 1 },
+    unread: { unread: COLLATERAL },
+    gap: { unfired: [LTV] },
+    "own invariants": { breaks: { [LTV]: [80] }, extra: ["vault_covers_deposits"], declared: [LTV, COLLATERAL, "vault_covers_deposits"] },
+    "older Engine": { breaks: { [LTV]: [80] }, unnamed: true },
+    "older Engine, short": { short: 1, unnamed: true }
+  };
+  const valid: Record<string, Assessment> = {
+    "the example": await read(path.join(EXAMPLE, "assessments/001")),
+    "the example of 0.13.0": await read(path.join(REPO, "cli/test/fixtures/assessment-0.13.0"))
+  };
+  for (const [index, [name, spec]] of Object.entries(specs).entries()) {
+    valid[name] = await read(path.join(cwd, await deliver(cwd, String(index + 1).padStart(3, "0"), spec)));
+  }
+  valid["no sweep"] = await single(valid.breaks!.context);
+  valid["no sweep, one stopped"] = await single(valid.breaks!.context, {
+    iterations: [{}, { status: "failed", error: "boom" }],
+    totals: { errors: 1 }
+  });
+
+  let tried = 0;
+  for (const [name, assessment] of Object.entries(valid)) {
+    const whole = table(assessment);
+    const base = favourable(whole);
+    // Where the run does not list the simulation's own invariants, a renamed one reads as one of them; the one it hides stays open.
+    const record = assessment.model.value_outcomes ?? assessment.model.correctness?.guided_sim?.value_outcomes;
+    const lists = record?.invariants_complete === true;
+    const known = whole.rows.map((row) => row.invariant);
+    const against = Object.values(valid)
+      .map(table)
+      .filter((other) => other.axes.join() === whole.axes.join())
+      .map((other) => ({ other, asCurrent: compareBreaches(other, whole), asPrevious: compareBreaches(whole, other) }));
+    for (const part of ["model", "context"] as const) {
+      for (const at of places(assessment[part])) {
+        const under = `${at.join(".")}.`;
+        // The other figures of a cell say nothing about what broke.
+        if (under.includes(".metrics.") || !RESTS_ON[part].some((prefix) => under.startsWith(`${prefix}.`))) continue;
+        for (const { what, copy } of changed(assessment[part], at)) {
+          // A file the schema refuses never gets this far.
+          if (part === "context" && !AssessmentContextSchema.safeParse(copy).success) continue;
+          const now = table({ ...assessment, [part]: copy });
+          const { held, clear } = favourable(now);
+          const where = `${name}: ${part}.${what}`;
+          tried += 1;
+          for (const cell of held) assert.ok(base.held.has(cell) || (!lists && !known.includes(cell.split(" #")[0]!)), `${where} makes ${cell} held`);
+          assert.ok(base.clear || !clear, `${where} makes the whole Assessment held`);
+          for (const { other, asCurrent, asPrevious } of against) {
+            const current = compareBreaches(other, now);
+            assert.ok(current.summary.fixed <= asCurrent.summary.fixed, `${where} adds a fix`);
+            assert.ok(current.verdict !== "clear" || asCurrent.verdict === "clear", `${where} makes the comparison pass`);
+            const previous = compareBreaches(now, other);
+            assert.ok(previous.verdict !== "clear" || asPrevious.verdict === "clear", `${where}, in the previous Assessment, makes the comparison pass`);
+          }
+        }
+      }
+    }
+  }
+  assert.ok(tried > 5000, `only ${tried} changes were tried`);
+});

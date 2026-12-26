@@ -3,15 +3,20 @@
 // Assessment the gate accepts. Not a `*.test.ts` file, so it runs nothing.
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { afterEach } from "node:test";
 
+import { loadAdapter } from "../src/adapter/resolve.js";
 import { breachReplayCommand } from "../src/assess/context.js";
-import { ingestAssessmentWorkspace, type AssessmentModel } from "../src/assess/model.js";
+import { assessmentDigestOf, ingestAssessmentWorkspace, type AssessmentModel } from "../src/assess/model.js";
 import { runAssess } from "../src/commands/assess.js";
 import { runSimSurface } from "../src/commands/sim.js";
 import type { CommandIO } from "../src/contract/index.js";
+import { generationFingerprint, writeGeneratedFrom } from "../src/sim/generated-from.js";
+import { canonicalJson, type JsonValue } from "../src/state-pack/json.js";
 import { cliPackageVersion } from "../src/version.js";
 import { proveRun } from "./proven-run.js";
 
@@ -30,6 +35,14 @@ export interface SweepSpec {
   values?: number[];
   /** Runs the sweep planned and did not record. */
   missing?: number;
+  /** Runs the sweep did not record at one value, which is the last one. */
+  short?: number;
+  /** Break at severity `error`, so the end-of-run check of every run that breaks returns an error too; the crate then names its adapter. */
+  endErrors?: boolean;
+  /** An invariant the end-of-run check could not judge at any value but the first, which is the positive control. */
+  unread?: string;
+  /** Every invariant the runtime recorded the simulation declares; left out, it recorded none, as before runtimes did. */
+  declared?: string[];
   flows?: number;
   /** Judge every invariant that breaks after each flow step too. */
   stepChecked?: boolean;
@@ -80,9 +93,18 @@ export async function drive(cwd: string, run: (io: Required<CommandIO>) => Promi
   return { exitCode, stdout, stderr };
 }
 
+const folders: string[] = [];
+
+/** A folder of its own for the test that asks, removed when that test ends, passed or not. */
 export async function workspace(): Promise<string> {
-  return mkdtemp(path.join(os.tmpdir(), "riptide-swept-"));
+  const folder = await mkdtemp(path.join(os.tmpdir(), "riptide-swept-"));
+  folders.push(folder);
+  return folder;
 }
+
+afterEach(async () => {
+  await Promise.all(folders.splice(0).map((folder) => rm(folder, { recursive: true, force: true })));
+});
 
 const seedOf = (index: number) => (index + 1).toString(16).padStart(64, "0");
 
@@ -112,17 +134,22 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
       ""
     ].join("\n")
   );
-  const { createHash } = await import("node:crypto");
+  if (spec.endErrors || spec.unread) await nameAdapter(cwd, sim);
   const iterations = values.flatMap((value, at) =>
     [0, 1].map((replica) => {
       const index = at * 2 + replica;
       const fires = Object.entries(spec.breaks ?? {}).flatMap(([invariant, where]) => (where.includes(value) && !(spec.breaksOnce && replica > 0) ? [invariant] : []));
       const stopped = replica === 1 && (spec.stops ?? []).includes(value);
+      const endError = [
+        ...(spec.endErrors ? fires.map((invariant) => `invariant \`${invariant}\` violated at tick 0`) : []),
+        ...(spec.unread && at > 0 ? [`invariant \`${spec.unread}\` could not be judged at tick 0: position.debt is unknown; no account holds it`] : [])
+      ].join("; ");
       return {
         iteration: index,
         seed: seedOf(index),
-        status: stopped ? "failed" : "passed",
-        error: stopped ? "custom program error" : null,
+        status: stopped || endError ? "failed" : "passed",
+        error: stopped ? "custom program error" : endError || null,
+        first_failure: stopped ? { stage: "flow" } : endError ? { stage: "end" } : null,
         panic: false,
         parameters: { [AXIS]: value },
         metrics: { bad_debt: 0 },
@@ -137,6 +164,7 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
       };
     })
   );
+  iterations.length -= spec.short ?? 0;
   await writeFile(
     path.join(run, "guided-sim-run.json"),
     JSON.stringify({
@@ -144,7 +172,7 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
       status: "passed",
       base_seed: "52".repeat(32),
       retained_failing_seed: null,
-      iterations_requested: iterations.length + (spec.missing ?? 0),
+      iterations_requested: values.length * 2 + (spec.missing ?? 0),
       flows_per_iteration: spec.flows ?? 20,
       programs: [
         {
@@ -154,12 +182,27 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
         }
       ],
       snapshots: [],
+      ...(spec.declared ? { declared_invariants: spec.declared } : {}),
       iterations
     })
   );
   await proveRun(run, sim, { asWritten: true });
   const surfaced = await drive(cwd, (io) => runSimSurface(".riptide/sim/artifacts/sweep", { sim: ".riptide/sim", json: true }, io));
   assert.equal(surfaced.exitCode, 0, surfaced.stdout);
+}
+
+/** Give the crate the example's adapter as the one it was generated from, so the invariants it checks are known. */
+async function nameAdapter(cwd: string, sim: string): Promise<void> {
+  const example = path.resolve(process.cwd(), "../programs/lending_pool");
+  const adapterPath = path.join(cwd, ".riptide", "adapters", "lending-pool.toml");
+  await mkdir(path.join(cwd, "target", "idl"), { recursive: true });
+  await mkdir(path.dirname(adapterPath), { recursive: true });
+  await cp(path.join(example, "idl", "lending_pool.json"), path.join(cwd, "target", "idl", "lending_pool.json"));
+  await cp(path.join(example, ".riptide", "adapters", "lending-pool.toml"), adapterPath);
+  const loaded = await loadAdapter(adapterPath, { cwd });
+  assert.ok(loaded.ok);
+  const { adapter } = loaded.value;
+  await writeGeneratedFrom(sim, adapterPath, adapter, await generationFingerprint(adapter, adapterPath));
 }
 
 /** The Engine Output of a run with no sweep; `iterations` and `totals` fill in what they leave out. */
@@ -175,6 +218,7 @@ export async function singleRunModel(
       status: "passed",
       base_seed: "1337",
       flows_per_iteration: 1,
+      iterations_requested: run.iterations.length,
       ...run,
       totals: {
         iterations: run.iterations.length,
@@ -192,14 +236,19 @@ export async function singleRunModel(
   return ingestAssessmentWorkspace({ campaignRoot: root });
 }
 
+/** Change `assessment.json` and give it, and `assessment.md`, the digest that matches: only what it says can give it away. */
+export async function rewriteEngineOutput(dir: string, change: (facts: any) => object): Promise<void> {
+  const [file, report] = [path.join(dir, "assessment.json"), path.join(dir, "assessment.md")];
+  const { assessment_digest: before, ...facts } = JSON.parse(await readFile(file, "utf8"));
+  const changed = change(facts) as Record<string, JsonValue>;
+  const after = assessmentDigestOf(changed);
+  await writeFile(file, canonicalJson({ ...changed, assessment_digest: after }));
+  await writeFile(report, (await readFile(report, "utf8")).replaceAll(before, after));
+}
+
 /** Render and compose one Assessment into `.riptide/assessments/<name>`; returns its directory. */
 export async function deliver(cwd: string, name: string, spec: AssessmentSpec = {}): Promise<string> {
   await surface(cwd, spec);
-  if (spec.unnamed) {
-    const file = path.join(cwd, ".riptide", "campaign-summary.json");
-    const { guided_sim_value_outcomes: _named, ...older } = JSON.parse(await readFile(file, "utf8"));
-    await writeFile(file, JSON.stringify(older));
-  }
   const dir = `.riptide/assessments/${name}`;
   const engine = cliPackageVersion();
   const input = path.join(cwd, "input.json");
@@ -212,6 +261,7 @@ export async function deliver(cwd: string, name: string, spec: AssessmentSpec = 
   );
   const rendered = await drive(cwd, (io) => runAssess(".riptide", { json: true, out: dir, input }, io));
   assert.equal(rendered.exitCode, 0, rendered.stdout);
+  if (spec.unnamed) await rewriteEngineOutput(path.join(cwd, dir), ({ value_outcomes: _named, tested: _tested, ...older }) => older);
 
   const breaks = Object.entries(spec.breaks ?? {});
   const firstSeed = (value: number) => seedOf((spec.values ?? VALUES).indexOf(value) * 2);

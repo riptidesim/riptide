@@ -1,73 +1,84 @@
-// The rule every output reads its verdict from, over every combination of what
-// a run can record: whether the invariant broke, its Firing Check, runs that
-// did not finish, runs that could not read it, and runs that are missing.
+// The rule every output reads its verdict from. What a run has to record for
+// the rule to see it is tested from files, in evidence.test.ts.
 
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { judge, judgeAll, judgeChange, judgeComparison, CHANGE_KINDS, type ChangeKind, type Evidence, type Verdict } from "../src/assess/verdict.js";
+import { judge, judgeAll, judgeChange, judgeComparison, CHANGE_KINDS, type ChangeKind, type Evidence, type Judgement } from "../src/assess/verdict.js";
 
-function* everyEvidence(): Generator<Evidence> {
-  for (const broke of ["yes", "no", "unnamed", "unrecorded"] as const)
-    for (const fired of [true, false, null])
-      for (const runs of [0, 1, 4])
-        for (const unfinished of [0, 1, 4, null])
-          for (const unread of [0, 1])
-            for (const missing of [0, 3]) yield { broke, fired, runs, unfinished, unread, missing };
-}
+const HELD: Evidence = { broke: false, blocked: null, open: null, fired: true, gap: null };
 
-test("verdict: held only when it could have fired, every planned run is there, finished and read it", () => {
-  let held = 0;
-  let seen = 0;
-  for (const evidence of everyEvidence()) {
-    seen += 1;
-    const { state } = judge(evidence);
-    const complete =
-      evidence.fired === true && evidence.runs > 0 && evidence.unfinished === 0 && evidence.unread === 0 && evidence.missing === 0;
-    const expected: Verdict = evidence.broke === "yes" ? "broke" : evidence.broke === "no" && complete ? "held" : "not-judged";
-    assert.equal(state, expected, JSON.stringify(evidence));
-    if (state === "held") held += 1;
-  }
-  assert.equal(seen, 576);
-  assert.equal(held, 2, "one and four clean runs are the only evidence that holds");
+test("verdict: an invariant is held only when nothing at all stands against it", () => {
+  assert.deepEqual(judge(HELD), { state: "held" });
+  const against: Array<Partial<Evidence>> = [
+    { blocked: "2 of 4 runs did not finish" },
+    { open: "could not be judged in 1 of 4 runs" },
+    { fired: false },
+    { fired: null },
+    { gap: { reason: "its account never exists" } },
+    { gap: { reason: null } }
+  ];
+  for (const one of against)
+    for (const other of [{}, ...against]) {
+      const judged = judge({ ...HELD, ...other, ...one });
+      assert.ok(judged.state === "not-judged" && judged.why.length > 0, JSON.stringify({ ...other, ...one }));
+      assert.equal(judge({ ...HELD, ...other, ...one, broke: true }).state, "broke", "a recorded break stays a break");
+    }
 });
 
-test("verdict: whatever is not judged says why", () => {
-  for (const evidence of everyEvidence()) {
-    const judged = judge(evidence);
-    if (judged.state === "not-judged") assert.ok(judged.why.length > 0, JSON.stringify(evidence));
-  }
+test("verdict: a Gap is the reason only when nothing else blocks the result, and only when it is documented", () => {
+  const gap = { reason: "its account never exists" };
+  const reasonOf = (evidence: Partial<Evidence>) => {
+    const judged = judge({ ...HELD, ...evidence });
+    return judged.state === "not-judged" ? judged.gap : assert.fail(judged.state);
+  };
+  assert.equal(reasonOf({ gap, fired: false, open: "could not be judged in 4 of 4 runs" }), gap.reason);
+  assert.equal(reasonOf({ gap, blocked: "1 planned run is missing" }), null);
+  assert.equal(reasonOf({ gap: { reason: null } }), null);
+  assert.equal(reasonOf({ fired: false }), null);
 });
 
-const STATES: Verdict[] = ["broke", "held", "not-judged"];
+const open = (gap: string | null): Judgement => ({ state: "not-judged", why: "a reason", gap });
+const RESULTS: Record<string, Judgement> = {
+  broke: { state: "broke" },
+  held: { state: "held" },
+  open: open(null),
+  gap: open("its account never exists"),
+  other: open("its field is not decoded")
+};
 
 test("verdict: several results are held only when every one is, and none at all is not judged", () => {
   assert.equal(judgeAll([]), "not-judged");
-  for (const a of STATES)
-    for (const b of STATES) {
-      const expected = [a, b].includes("broke") ? "broke" : a === "held" && b === "held" ? "held" : "not-judged";
-      assert.equal(judgeAll([{ state: a }, { state: b }]), expected, `${a}, ${b}`);
-    }
+  assert.equal(judgeAll([RESULTS.held!, RESULTS.held!]), "held");
+  assert.equal(judgeAll([RESULTS.held!, RESULTS.open!]), "not-judged");
+  assert.equal(judgeAll([RESULTS.held!, RESULTS.gap!]), "not-judged");
+  assert.equal(judgeAll([RESULTS.open!, RESULTS.broke!, RESULTS.held!]), "broke");
 });
 
-test("verdict: added and fixed need both sides judged, and only a current result that is judged can be clear", () => {
+test("verdict: added and fixed need both sides judged, and only the same documented Gap on both sides may stay open", () => {
   const none = Object.fromEntries(CHANGE_KINDS.map((kind) => [kind, 0])) as Record<ChangeKind, number>;
-  const table: Record<string, [ChangeKind | null, string]> = {
-    "held broke": ["added", "added"],
-    "held held": [null, "clear"],
-    "held not-judged": ["no_longer_judged", "not-judged"],
-    "broke broke": ["unchanged", "clear"],
-    "broke held": ["fixed", "clear"],
-    "broke not-judged": ["no_longer_judged", "not-judged"],
-    "not-judged broke": ["broke_not_judged_before", "broke-now"],
-    "not-judged held": ["held_not_judged_before", "clear"],
-    "not-judged not-judged": ["never_judged", "not-judged"]
-  };
-  for (const was of STATES)
-    for (const now of STATES) {
-      const [kind, verdict] = table[`${was} ${now}`]!;
-      const change = judgeChange({ state: was }, { state: now });
-      assert.equal(change, kind, `${was} then ${now}`);
-      assert.equal(judgeComparison(change ? { ...none, [change]: 1 } : none), verdict, `${was} then ${now}`);
-    }
+  const expected: Array<[string, string, ChangeKind | null, string]> = [
+    ["held", "broke", "added", "added"],
+    ["held", "held", null, "clear"],
+    ["held", "open", "no_longer_judged", "not-judged"],
+    ["held", "gap", "no_longer_judged", "not-judged"],
+    ["broke", "broke", "unchanged", "clear"],
+    ["broke", "held", "fixed", "clear"],
+    ["broke", "open", "no_longer_judged", "not-judged"],
+    ["broke", "gap", "no_longer_judged", "not-judged"],
+    ["open", "broke", "broke_not_judged_before", "broke-now"],
+    ["gap", "broke", "broke_not_judged_before", "broke-now"],
+    ["open", "held", "held_not_judged_before", "clear"],
+    ["gap", "held", "held_not_judged_before", "clear"],
+    ["open", "open", "never_judged", "not-judged"],
+    ["open", "gap", "never_judged", "not-judged"],
+    ["gap", "open", "never_judged", "not-judged"],
+    ["gap", "other", "never_judged", "not-judged"],
+    ["gap", "gap", "same_gap", "clear"]
+  ];
+  for (const [was, now, kind, verdict] of expected) {
+    const change = judgeChange(RESULTS[was]!, RESULTS[now]!);
+    assert.equal(change, kind, `${was} then ${now}`);
+    assert.equal(judgeComparison(change ? { ...none, [change]: 1 } : none), verdict, `${was} then ${now}`);
+  }
 });

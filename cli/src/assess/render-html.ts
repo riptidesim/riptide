@@ -5,7 +5,7 @@ import type {
 } from "../campaign/surface.js";
 
 import { cliPackageVersion } from "../version.js";
-import { breachTable, outcomesOf, type BreachRow, type BreachTable, type Cell } from "./breach-table.js";
+import { breachTable, type BreachRow, type BreachTable, type Cell } from "./breach-table.js";
 import { breachReplayCommand, type AssessmentContext } from "./context.js";
 import {
   allOf,
@@ -140,13 +140,12 @@ function headline(model: AssessmentModel, context: AssessmentContext | null, tab
     );
   }
 
-  const failed = model.totals?.invariant_failed_runs ?? 0;
-  if (failed > 0) {
+  if (table.broken.runs > 0) {
     return opening(
       "bad",
       "An invariant fired",
-      `An invariant fired in ${failed} of ${model.totals!.completed_runs} runs`,
-      "This Assessment does not record which one. The table below shows where."
+      `An invariant fired in ${table.broken.runs} of ${table.broken.of} runs`,
+      `This Assessment does not record which one.${table.axes.length > 0 ? " The table below shows where." : ""}`
     );
   }
 
@@ -269,8 +268,8 @@ function replayAt(
 
 function runsFact(model: AssessmentModel, table: BreachTable): string {
   const total = table.values.reduce((sum, value) => sum + value.runs, 0);
-  const missing = outcomesOf(model)?.missing_runs ?? 0;
-  const absent = missing > 0 ? `; ${missing} more planned and missing` : "";
+  const missing = table.missing_runs;
+  const absent = missing !== null && missing > 0 ? `; ${missing} more planned and missing` : "";
   if (table.values.some((value) => value.unfinished_runs === null)) {
     return `${total} of ${model.totals?.requested_runs ?? "an unknown number"} finished`;
   }
@@ -288,8 +287,8 @@ function ratio(exercise: { exercised: string[]; not_exercised: string[] }): stri
 
 function resultsSection(model: AssessmentModel, table: BreachTable, context: AssessmentContext | null): Markup[] {
   if (table.rows.length === 0 && model.surface === null) return [];
-  const named = table.rows.length > 0 && !(context === null && outcomesOf(model) === undefined);
-  const heatmap = model.surface && (!named || table.axes.length > 1 || !outcomesOf(model)) ? renderHeatmapHtml(model.surface) : null;
+  const named = table.rows.length > 0 && !(context === null && !table.named);
+  const heatmap = model.surface && (!named || table.axes.length > 1 || !table.named) ? renderHeatmapHtml(model.surface) : null;
   return [
     html`<h2>Result at each tested value</h2>`,
     ...(named

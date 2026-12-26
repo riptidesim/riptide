@@ -39,7 +39,7 @@ import {
   type SimManifestLintReport
 } from "../sim/manifest.js";
 import type { SetupGapsReport } from "../sim/setup-gaps.js";
-import { generatedActingPersonas, generatedAdapter, staleGeneration } from "../sim/generated-from.js";
+import { crateInvariants, generatedActingPersonas, generatedAdapter, staleGeneration } from "../sim/generated-from.js";
 import { checkSweptValues } from "../sim/swept-values.js";
 import { draftRecipe } from "../sim/draft-recipe.js";
 import { refusedActionWarnings, renderRunSummary } from "../sim/run-summary.js";
@@ -662,6 +662,7 @@ export async function runSimSurface(
       positiveControl,
       lifecycle,
       actingPersonas: await generatedActingPersonas(simDir),
+      checkedInvariants: await crateInvariants(simDir),
       simCrate: path.relative(outDir, simDir).split(path.sep).join("/") || ".",
       provenance: {
         schema_version: RUN_PROVENANCE_SCHEMA,

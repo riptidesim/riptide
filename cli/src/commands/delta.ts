@@ -72,7 +72,7 @@ export function createDeltaCommand(deps: CommandIO = {}): Command {
     .option("--html <file>", "Also write the comparison as one self-contained HTML page", fileArgument)
     .option(
       "--fail-on-added-breach",
-      `Exit ${BREACH_ADDED_EXIT_CODE} when the current Assessment breaks where the previous did not, or leaves a result not judged; for CI that reruns an existing Assessment`,
+      `Exit ${BREACH_ADDED_EXIT_CODE} when the current Assessment breaks where the previous did not, or leaves a result not judged that both do not declare as the same Gap; for CI that reruns an existing Assessment`,
       false
     )
     .option("--json", "Emit the result as a command envelope", false)
