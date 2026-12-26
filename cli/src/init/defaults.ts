@@ -84,6 +84,8 @@ interface Candidate {
 }
 
 const DECODER_SPACE = { spl_token_account: 165, spl_mint: 82 } as const;
+/** What a run watches of an SPL account: the balance, or the supply. */
+const DECODER_OBSERVES = { spl_token_account: "amount", spl_mint: "supply" } as const;
 
 /**
  * The adapter init can write from the IDL and the program's source, and why it
@@ -282,10 +284,13 @@ function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: stri
       holds,
       evidence: vote.mapping.evidence,
       basis: vote.mapping.basis,
-      observations: (type?.fields ?? []).flatMap((field) => {
-        const observed = observationTypeFor(field.type);
-        return observed ? [{ field: field.name, type: observed }] : [];
-      })
+      observations:
+        "decoder" in holds
+          ? [{ field: DECODER_OBSERVES[holds.decoder], type: "uint" }]
+          : (type?.fields ?? []).flatMap((field) => {
+              const observed = observationTypeFor(field.type);
+              return observed ? [{ field: field.name, type: observed }] : [];
+            })
     });
   }
 
@@ -476,14 +481,26 @@ takes = [${instruction.takes.map(tomlString).join(", ")}]`
     .join("\n\n");
 
   const observedAccounts = plan.accounts.filter((account) => account.observations.length > 0);
-  const observationsSection =
-    observedAccounts.length === 0
-      ? `[observations]`
-      : `# Every observation below is an IDL-declared field on an account the
-# mapped instructions touch. Remove any you do not want the dashboard and
-# invariants to read.
-[observations.auto]
-accounts = [${observedAccounts.map((account) => tomlString(account.name)).join(", ")}]`;
+  const declared = observedAccounts.filter((account) => "idlType" in account.holds);
+  const splReads = observedAccounts
+    .filter((account) => "decoder" in account.holds)
+    .flatMap((account) =>
+      account.observations.map(({ field, type }) => {
+        const read = tomlString(`${account.name}.${field}`);
+        return `${read} = { type = "${type}", from = ${read} }`;
+      })
+    );
+  const observationsSection = [
+    ...(observedAccounts.length === 0
+      ? []
+      : [
+          `# Every observation below is a field of an account the mapped instructions
+# touch. Remove any you do not want the dashboard and invariants to read.`
+        ]),
+    ...(splReads.length > 0 || declared.length === 0 ? ["[observations]", ...splReads] : []),
+    ...(splReads.length > 0 && declared.length > 0 ? [""] : []),
+    ...(declared.length > 0 ? ["[observations.auto]", `accounts = [${declared.map((account) => tomlString(account.name)).join(", ")}]`] : [])
+  ].join("\n");
 
   const personaBlocks = plan.personas
     .map(

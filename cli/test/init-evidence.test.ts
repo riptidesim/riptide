@@ -717,3 +717,43 @@ test("an account field without `pub` is read like one with it", async () => {
     assert.match(slotOf(json, "cancel", "loan")!.basis, /`Account<Loan>` in the source/, visibility);
   }
 });
+
+test("an adapter whose only accounts are a mint and token accounts watches their supply and balance", async () => {
+  const { json, adapterPath } = await init(
+    {
+      instructions: [
+        {
+          name: "redeem",
+          discriminator: [1],
+          accounts: [
+            { name: "owner", signer: true },
+            { name: "share_mint", writable: true },
+            { name: "owner_shares", writable: true },
+            { name: "token_program", address: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" }
+          ],
+          args: [{ name: "amount", type: "u64" }]
+        }
+      ]
+    },
+    `
+#[program]
+pub mod bank { pub fn redeem(ctx: Context<Redeem>, amount: u64) -> Result<()> { Ok(()) } }
+#[derive(Accounts)]
+pub struct Redeem<'info> {
+    pub owner: Signer<'info>,
+    #[account(mut)]
+    pub share_mint: Account<'info, Mint>,
+    #[account(mut, token::mint = share_mint, token::authority = owner)]
+    pub owner_shares: Account<'info, TokenAccount>,
+    pub token_program: Program<'info, Token>,
+}`
+  );
+  assert.deepEqual(json.mapped_instructions, ["redeem"]);
+  const loaded = await loadAdapter(adapterPath);
+  assert.ok(loaded.ok, JSON.stringify(loaded));
+  assert.deepEqual(loaded.value.adapter.observations, {
+    "owner_shares.amount": { type: "uint", from: "owner_shares.amount" },
+    "share_mint.supply": { type: "uint", from: "share_mint.supply" }
+  });
+  assert.equal(json.readiness.status, "needs_setup", json.readiness.findings.join("\n"));
+});
