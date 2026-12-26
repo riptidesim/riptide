@@ -367,8 +367,10 @@ rerun the gate. Never declare completion on a failing gate.
 
 `data.invariants.not_judged` lists each invariant reported as `held` that the
 Engine Output cannot confirm at every tested value: a run there did not
-finish or is missing, the check could not read a value, or the surface predates
-the per-value record. The gate passes, but say so beside that invariant under
+finish or is missing, the check could not read a value, it is also a Gap, the
+run has no invariant with that ID, or the surface predates the per-value
+record. `data.invariants.held` counts the others.
+The gate passes, but say so beside that invariant under
 `## Invariants`. For an old surface, `riptide sim surface` on the same run
 records what is missing.
 

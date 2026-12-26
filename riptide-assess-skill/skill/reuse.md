@@ -80,8 +80,9 @@ from `riptide delta` into the new Assessment Context as `"delta"`, verbatim:
 
 Beside the Delta, `data.breaches` compares the two Assessments invariant by
 invariant at each tested value. An invariant is judged at a value only when
-its Firing Check fired, every run there finished and could read it, and no
-planned run is missing. Each entry of `changes` has one of these kinds:
+its Firing Check fired, it is not a Gap, every run there judged it, and no
+planned run is missing. A run that stopped before its end-of-run check judged
+nothing it did not break. Each entry of `changes` has one of these kinds:
 
 | `change` | Previous | Current |
 | --- | --- | --- |
@@ -92,6 +93,7 @@ planned run is missing. Each entry of `changes` has one of these kinds:
 | `held_not_judged_before` | not judged | held |
 | `no_longer_judged` | held or broke | not judged |
 | `never_judged` | not judged | not judged |
+| `same_gap` | a Gap | the same Gap, with the same reason |
 
 A pair that held in both is left out. Never report a result that is not judged
 as a fix or as a pass: its `previous` and `current` say why. `data.breaches.verdict`
@@ -109,17 +111,21 @@ of its own: copy the saved `assessment-context.json` beside the rerun's Engine
 Output, outside `.riptide/assessments/`, and pass the saved Assessment first.
 `--fail-on-added-breach` gives the comparison an exit status:
 
-- 0: `clear`. Every result is judged and no Breach is new.
+- 0: `clear`. No Breach is new, and every result is judged or is a `same_gap`,
+  which is printed.
 - 1: the two cannot be compared, or one is not a complete Assessment.
 - 2: the arguments are wrong (`delta_arguments_invalid`) or the command failed.
 - 3: `delta_breach_added`, `delta_breach_not_judged_before`, or
-  `delta_breach_not_judged` when a result is left open. An invariant that is a
-  Gap in both is left open too.
+  `delta_breach_not_judged` when any other result is left open.
 
 An Assessment from Engine 0.13.0 or earlier does not record which invariant
 broke at each value, so where something broke its results are not judged. Rerun
 its own commands once with this Engine, into a new directory, and compare with
-that.
+that. Such an Assessment names an invariant the check could not read only in
+`scope.step_checks`, so if its file has lost that field, nothing shows that the
+invariant was not judged. Nor does a run from that runtime list the
+simulation's own invariants, so an ID in the Assessment Context that matches
+none of them still reads as held.
 
 `riptide delta` fails with `delta_program_mismatch` when the two ran different
 programs, with `delta_not_an_assessment` when a directory holds a Blocker

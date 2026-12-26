@@ -366,16 +366,24 @@ text output without it is a debugging aid for contributors.
   `data.breaches` (`breach-comparison.v1`) lists every invariant at each
   tested value that did not hold on both sides, by kind: `added`, `fixed`,
   `unchanged`, `broke_not_judged_before`, `held_not_judged_before`,
-  `no_longer_judged` or `never_judged`. Its `verdict` is `added`, `broke-now`,
+  `no_longer_judged`, `never_judged` or `same_gap`. Its `verdict` is `added`, `broke-now`,
   `not-judged` or `clear`. What counts as held is decided in one place,
-  `assess/verdict.ts`, for the HTML report, the comparison page, `data.breaches`
-  and the exit status: the Firing Check fired, every run at the value finished
-  and could read the invariant, and no planned run is missing. Anything less is
-  not judged. `program_changed` / `simulation_changed` say whether the
+  `assess/verdict.ts`, for the HTML report, the comparison page, `data.breaches`,
+  the exit status and the gate: the Firing Check fired, the invariant is not a
+  Gap, every run at the value judged it, and no planned run is missing. Anything
+  less is not judged. `assess/evidence.ts` reads the files for it, and is the
+  only code that does: a record that lost a field, does not add up, or
+  disagrees with the surface, the totals or the checks after flow steps is
+  handed on as not judged, with the reason. A result both sides leave open for
+  one Gap, documented with the same reason, is `same_gap` and does not stop the
+  verdict from being `clear`. `program_changed` / `simulation_changed` say whether the
   loaded binaries and the sim crate's inputs differ (`null` when not
   recorded). It reads the Engine Output's `value_outcomes`, which `sim
-  surface` records in the campaign summary as `guided_sim_value_outcomes`; an
-  Assessment without it falls back to the Breaches its Assessment Context
+  surface` records in the campaign summary as `guided_sim_value_outcomes`: per
+  value and invariant, the runs it broke, held and was not judged in. A run the
+  end-of-run check stopped still counts for the invariants of the generated
+  check that its error does not name as unjudged. An
+  Assessment without `value_outcomes` falls back to the Breaches its Assessment Context
   names, and leaves what that cannot settle not judged.
   `--html <file>` also writes the comparison as a page.
   `--fail-on-added-breach` exits 3 unless the verdict is `clear`. Wrong

@@ -46,12 +46,15 @@ its repair in `next`.
 - `riptide delta` compares two Assessments invariant by invariant at each tested
   value (`data.breaches`). `--html <file>` writes the comparison as a page, and
   `--fail-on-added-breach` gives an exit status to CI that reruns an existing
-  Assessment.
-- `riptide sim surface` records which invariant broke at which tested value.
+  Assessment. A result left open for the same documented Gap on both sides is
+  printed and passes; any other result left open fails.
+- `riptide sim surface` records in how many runs each invariant broke, held and
+  was not judged at each tested value.
   Older Engine Output still validates and renders; what it does not record is
   shown as not judged.
 - `riptide validate` lists the invariants reported as `held` that the run
-  cannot confirm, as `data.invariants.not_judged`. It does not refuse them.
+  cannot confirm, as `data.invariants.not_judged`, and no longer counts them in
+  `data.invariants.held`. It does not refuse them.
 
 ### Fixed
 
