@@ -235,3 +235,27 @@ test("an observation of an entry reads what the bindings of its own slots give t
   assert.match(executor, /sim\.bindings\.one_of\(actor, &\[\("deposit", "owner_tokens"\)\]\)/);
   assert.match(executor, /sim\.bindings\.one_of\(actor, &\[\("stake", "owner_tokens"\)\]\)/);
 });
+
+test("a drafted recipe names the steps to choose from when two create an account of one name", async () => {
+  const opens = (name: string, tag: number) => ({
+    name,
+    discriminator: Array(8).fill(tag),
+    accounts: [
+      { name: "owner", signer: true },
+      { name: "owner_tokens", writable: true, pda: { seeds: [{ kind: "const", value: [tag] }] } },
+      { name: `${name}_state`, writable: true, pda: { seeds: [{ kind: "const", value: [tag, tag] }] } }
+    ],
+    args: []
+  });
+  const { adapter } = await load({ account_entries: { owner_tokens: "owner_usdc" } }, { accounts: { bank: { kind: "shared", space: 16 }, owner_usdc: shared, open_gem_state: { kind: "shared", space: 8 } } });
+  delete adapter.instructions.stake;
+  const moves = RAW_IDL.instructions.filter(({ name }) => name === "deposit");
+  // `open_gem` is drafted for its state, which must not make its `owner_tokens` the one meant.
+  for (const creators of [[opens("open_usdc", 4), opens("open_gem", 5)], [opens("open_gem", 5), opens("open_usdc", 4)]]) {
+    const draft = draftRecipe(adapter, GenericIdlSchema.parse({ ...RAW_IDL, instructions: [...moves, ...creators] }));
+    assert.match(draft.toml, /role = "open_gem_state"\nfrom = "@open_gem\.open_gem_state"/);
+    assert.doesNotMatch(draft.toml, /role = "owner_usdc"|instruction = "open_usdc"/);
+    const decision = draft.decisions.find((entry) => entry.startsWith("[accounts].owner_usdc: "));
+    for (const choice of ["`@open_usdc.owner_tokens`", "`@open_gem.owner_tokens`"]) assert.ok(decision?.includes(choice), draft.decisions.join("\n"));
+  }
+});

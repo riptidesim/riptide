@@ -54,19 +54,25 @@ export function draftRecipe(adapter: Adapter, idl: GenericIdl): RecipeDraft {
     if (entry) needed.push(...supplied(entry));
   }
 
-  // Choose, for each needed account no step creates yet, the first unmapped
+  // Choose, for each needed account no step creates yet, the one unmapped
   // instruction that creates it; what that step is handed is needed in turn.
+  // Two that create an account of one name may create two accounts, so neither is chosen.
   const chosen: Planned[] = [];
   const producedBy = new Map<string, string>();
+  const creators = (account: string) => [...planned.values()].filter((entry) => !mapped.has(entry.instruction.name) && entry.creates.includes(account));
+  const choices = (account: string) => {
+    const names = creators(account).map((entry) => entry.instruction.name);
+    return names.length > 1 ? names : [];
+  };
   for (let index = 0; index < needed.length; index += 1) {
     const account = needed[index]!;
     if (producedBy.has(account) || isMint(account)) continue;
-    const creator = [...planned.values()].find(
-      (entry) => !mapped.has(entry.instruction.name) && !chosen.includes(entry) && entry.creates.includes(account)
-    );
-    if (!creator) continue;
+    const [creator, other] = creators(account);
+    if (!creator || other || chosen.includes(creator)) continue;
     chosen.push(creator);
-    for (const derived of creator.derives) if (!producedBy.has(derived)) producedBy.set(derived, creator.instruction.name);
+    for (const derived of creator.derives) {
+      if (!producedBy.has(derived) && choices(derived).length === 0) producedBy.set(derived, creator.instruction.name);
+    }
     needed.push(...supplied(creator));
   }
   const steps = order(chosen, producedBy);
@@ -91,7 +97,12 @@ export function draftRecipe(adapter: Adapter, idl: GenericIdl): RecipeDraft {
       } else if (IDENTITY_NAMES.has(account.name)) accounts[account.name] = "admin";
       else {
         accounts[account.name] = placeholder("an account reference");
-        decisions.push(`\`${name}\` takes \`${account.name}\`, which no drafted step creates: bind it to a fixture, a step's account or an identity`);
+        const from = choices(account.name);
+        decisions.push(
+          from.length > 0
+            ? `\`${name}\` takes \`${account.name}\`, which ${from.map((step) => `\`${step}\``).join(" and ")} each create: add the step that creates the one it needs, and bind it to that`
+            : `\`${name}\` takes \`${account.name}\`, which no drafted step creates: bind it to a fixture, a step's account or an identity`
+        );
       }
     }
     for (const seat of Object.keys(signers)) {
@@ -143,10 +154,16 @@ export function draftRecipe(adapter: Adapter, idl: GenericIdl): RecipeDraft {
       return from ? [{ slot, from }] : [];
     });
     // A step's account is this role's only when no other role shares its slot.
-    const from = sources.length === 1 && !isShared(sources[0]!.slot) ? sources[0]!.from : undefined;
+    const open = slotsOf(role).flatMap((slot) => choices(slot).map((step) => `\`@${step}.${slot}\``));
+    const from = open.length === 0 && sources.length === 1 && !isShared(sources[0]!.slot) ? sources[0]!.from : undefined;
     if (definition.kind === "agent") {
       decisions.push(`[accounts].${role} is per actor: export it with per_actor = true from a for_each fixture or step, or bind it`);
     } else if (from) exports.push({ role, from });
+    else if (open.length > 0) {
+      decisions.push(
+        `[accounts].${role}: it may be ${[...open, ...sources.map((source) => `\`${source.from}\``)].join(" or ")}, and the IDL does not say which: add the step that creates it, and export it from that step`
+      );
+    }
     else if (sources.length > 0) {
       decisions.push(
         `[accounts].${role}: it may be ${sources.map((source) => `\`${source.from}\``).join(" or ")}, but ` +
