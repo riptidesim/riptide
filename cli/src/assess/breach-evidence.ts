@@ -153,14 +153,18 @@ function brokenInvariants(engine: EngineEvidence): Map<string, Break[]> {
   return broken;
 }
 
-/** The tested values where some invariant broke and the Engine Output does not say which. */
+/** Where some invariant broke and the Engine Output does not say which, runs it places at no tested value included. */
 function unnamedBreaks(engine: EngineEvidence): Break[] {
-  return engine.values
+  const placed = engine.values.reduce((sum, value) => sum + (value.broken ?? 0), 0);
+  const elsewhere = engine.broken.runs - placed;
+  const breaks = engine.values
     .filter((value) => (value.broken ?? 0) > 0)
     .map((value) => {
       const at = engine.axes.length === 1 ? `at ${engine.axes[0]} ${value.label} ` : engine.axes.length > 1 ? `at ${value.label} ` : "";
       return { where: `${at}in ${value.broken} of ${value.runs} runs` };
     });
+  if (elsewhere > 0) breaks.push({ where: `in ${elsewhere} of ${engine.broken.of} runs that no tested value accounts for` });
+  return breaks;
 }
 
 function place(coordinate: Record<string, number>, axes: string[]): string {

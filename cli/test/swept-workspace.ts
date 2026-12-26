@@ -39,6 +39,10 @@ export interface SweepSpec {
   short?: number;
   /** Break at severity `error`, so the end-of-run check of every run that breaks returns an error too; the crate then names its adapter. */
   endErrors?: boolean;
+  /** Break with an error, as `endErrors` does, that the run file records in no `invariant_fires`. */
+  unrecorded?: boolean;
+  /** Runs, by position, that recorded a value the sweep does not declare. */
+  offGrid?: number[];
   /** An invariant the end-of-run check could not judge at any value but the first, which is the positive control. */
   unread?: string;
   /** Every invariant the runtime recorded the simulation declares; left out, it recorded none, as before runtimes did. */
@@ -151,10 +155,10 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
         error: stopped ? "custom program error" : endError || null,
         first_failure: stopped ? { stage: "flow" } : endError ? { stage: "end" } : null,
         panic: false,
-        parameters: { [AXIS]: value },
+        parameters: { [AXIS]: (spec.offGrid ?? []).includes(index) ? value + 1 : value },
         metrics: { bad_debt: 0 },
         tx_outcomes: [{ label: "borrow", ok: true }],
-        ...(fires.length > 0 ? { invariant_fires: fires } : {}),
+        ...(fires.length > 0 && !spec.unrecorded ? { invariant_fires: fires } : {}),
         ...(spec.stepChecked
           ? {
               step_checked_invariants: Object.keys(spec.breaks ?? {}),

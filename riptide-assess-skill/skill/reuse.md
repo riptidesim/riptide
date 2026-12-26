@@ -122,11 +122,12 @@ Output, outside `.riptide/assessments/`, and pass the saved Assessment first.
 An Assessment from Engine 0.13.0 or earlier does not record which invariant
 broke at each value, so where something broke its results are not judged. Rerun
 its own commands once with this Engine, into a new directory, and compare with
-that. Such an Assessment names an invariant the check could not read only in
-`scope.step_checks`, so if its file has lost that field, nothing shows that the
-invariant was not judged. Nor does a run from that runtime list the
-simulation's own invariants, so an ID in the Assessment Context that matches
-none of them still reads as held.
+that. Such an Assessment does not record how many runs were planned either, so a
+missing run shows only where other tested values have more. It names an
+invariant the check could not read only in `scope.step_checks`, so if its file
+has lost that field, nothing shows that the invariant was not judged. Nor does a
+run from that runtime list the simulation's own invariants, so an ID in the
+Assessment Context that matches none of them still reads as held.
 
 `riptide delta` fails with `delta_program_mismatch` when the two ran different
 programs, with `delta_not_an_assessment` when a directory holds a Blocker

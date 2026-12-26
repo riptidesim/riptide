@@ -186,6 +186,48 @@ test("evidence: a value where the run broke nothing is fixed, though the saved A
   assert.equal(exitCode, 0, stdout);
 });
 
+test("evidence: a run the surface places at no value leaves an older Engine's Assessment not judged", async () => {
+  // The run that broke LTV, the first at 80, recorded a value the sweep does not declare.
+  const spec: AssessmentSpec = { breaks: { [LTV]: [80] }, breaksOnce: true };
+  const claim: AssessmentSpec["claim"] = (context) => {
+    context.breaches = [];
+    for (const entry of context.invariants) entry.outcome = "held";
+  };
+  for (const unnamed of [true, false]) {
+    const { exitCode, summary, gate, current } = await judged({ ...spec, unnamed }, { ...spec, unnamed, offGrid: [1, 3, 4], claim });
+    assert.equal(summary.fixed, 0);
+    assert.equal(exitCode, 3);
+    assert.ok(!results(current, LTV).includes("held"), results(current, LTV).join());
+    assert.equal(gate.error?.code, "validate_breach_unreported", JSON.stringify(gate));
+    assert.match(gate.error.message, /broke in 1 of 6 runs/);
+  }
+});
+
+test("evidence: an invariant the end-of-run error says was violated is not held when no fire records it", async () => {
+  const breaks = { [LTV]: [80] };
+  const { summary, current } = await judged({ breaks, extra: ["no_bad_debt"], endErrors: true }, { breaks, extra: ["no_bad_debt"], endErrors: true, unrecorded: true });
+  assert.equal(summary.fixed, 0);
+  assert.deepEqual(results(current, LTV).slice(0, 2), ["held", "held"]);
+  assert.match(results(current, LTV)[2]!, /could not be judged in 2 of 2 runs/);
+});
+
+test("evidence: a sweep of one value is judged like any other", async () => {
+  const cwd = await workspace();
+  for (const [name, unnamed] of [["001", true], ["002", false]] as const) {
+    const one = await read(path.join(cwd, await deliver(cwd, name, { values: [80], unnamed })));
+    for (const invariant of [LTV, COLLATERAL]) assert.deepEqual(results(one, invariant), ["held"]);
+  }
+  const short = await read(path.join(cwd, await deliver(cwd, "003", { values: [80], short: 1 })));
+  assert.deepEqual(results(short, LTV), ["1 planned run is missing"]);
+});
+
+test("evidence: a documented Gap for an invariant the run does not have is the same Gap in both", async () => {
+  const spec: AssessmentSpec = { extra: ["vault_solvent"], unfired: ["vault_solvent"], declared: [LTV, COLLATERAL] };
+  const { summary, exitCode } = await judged(spec, spec);
+  assert.equal(summary.same_gap, 3, JSON.stringify(summary));
+  assert.equal(exitCode, 0);
+});
+
 /** A run with no sweep, whose program broke `LTV` in one of its two seeds. */
 async function single(context: AssessmentContext, run: Partial<Parameters<typeof singleRunModel>[1]> = {}): Promise<Assessment> {
   const landed = { tx_outcomes: [{ label: "borrow", ok: true, instructions: ["borrow"] }] };

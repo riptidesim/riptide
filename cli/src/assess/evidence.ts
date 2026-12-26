@@ -68,6 +68,7 @@ const NO_VALUE_RECORD =
 
 const count = z.number().int().nonnegative();
 
+// A sweep of one value has no axis: its one cell holds every run.
 const SurfaceSchema = z.object({
   axes: z
     .array(
@@ -76,8 +77,7 @@ const SurfaceSchema = z.object({
         binning: z.object({ method: z.string() }),
         bins: z.array(z.object({ index: count, label: z.string(), value: z.unknown() })).min(1)
       })
-    )
-    .min(1),
+    ),
   cells: z.array(
     z.object({
       coords: z.array(z.object({ axis: z.string(), bin_index: count })),
@@ -131,7 +131,8 @@ export function evidenceFor(
   const documented = context?.gaps.find((gap) => gap.subject === invariant);
   return {
     broke: named || breach !== undefined || stepped,
-    blocked: engine.complete && !engine.invariants.includes(invariant) ? NO_SUCH_INVARIANT : value.blocked,
+    // A documented Gap may be for an invariant nobody could write, which no run has.
+    blocked: engine.complete && !engine.invariants.includes(invariant) && documented === undefined ? NO_SUCH_INVARIANT : value.blocked,
     open: held === value.runs ? null : `could not be judged in ${value.runs - held} of ${value.runs} runs`,
     fired: context === null ? null : entry?.firing_check === "fired",
     gap: documented !== undefined || entry?.outcome === "gap" ? { reason: documented?.reason ?? null } : null,
@@ -221,6 +222,8 @@ function sweep(model: AssessmentModel): EngineEvidence {
 
   // Before Engines recorded it, only the surface and the totals say anything.
   const allFinished = totals.success && totals.data.completed_runs === totals.data.requested_runs;
+  // A completed run that no cell holds may be the one that broke something.
+  const offGrid = totals.success ? totals.data.completed_runs - placed : 0;
   const fullest = Math.max(...surface.cells.map((cell) => cell.run_count));
   const unread = steps.success ? steps.data.filter((check) => check.unjudged_runs > 0) : [];
   return {
@@ -235,19 +238,21 @@ function sweep(model: AssessmentModel): EngineEvidence {
       return {
         ...quiet(label, coordinate, runs),
         unfinished: allFinished ? 0 : null,
-        broken: broken > 0 || agrees ? broken : null,
+        broken: broken > 0 || (agrees && offGrid === 0) ? broken : null,
         blocked:
           broken > 0
             ? UNNAMED
             : !agrees
               ? NOT_WHOLE
-              : runs === 0
-                ? "no run is recorded here"
-                : !allFinished
-                  ? "some runs of the sweep did not finish"
-                  : runs < fullest
-                    ? `only ${runs} runs are recorded here, and ${fullest} at other values`
-                    : null,
+              : offGrid > 0
+                ? `${offGrid} of ${totals.data.completed_runs} runs are recorded at no tested value`
+                : runs === 0
+                  ? "no run is recorded here"
+                  : !allFinished
+                    ? "some runs of the sweep did not finish"
+                    : runs < fullest
+                      ? `only ${runs} runs are recorded here, and ${fullest} at other values`
+                      : null,
         // Where in the sweep it could not be read is not recorded, so it was judged for certain in none of these.
         results: new Map(unread.map((check) => [check.invariant, { broke: 0, held: Math.max(runs - check.unjudged_runs, 0), seed: null }]))
       };
@@ -270,6 +275,7 @@ function gridOf(surface: Surface): number[][] | null {
 }
 
 function placeOf(surface: Surface, bins: number[]): Pick<RecordedValue, "label" | "coordinate"> {
+  if (surface.axes.length === 0) return { label: WHOLE_RUN, coordinate: null };
   const at = surface.axes.map((axis, index) => ({ axis: axis.name, bin: axis.bins[bins[index]!]! }));
   const exact = at.every(({ bin }) => typeof bin.value === "number");
   return {

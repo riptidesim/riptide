@@ -351,7 +351,8 @@ function stoppedAtEndCheck(iteration: GuidedSimIteration): boolean {
  * The invariants an end-of-run check judged before it returned its error. The
  * generated semantic check judges every one of its invariants and then lists
  * those that broke at severity `error` and those it could not judge, so an
- * error that is that list, and names nothing else, leaves the others judged.
+ * error that is that list, and names nothing else, leaves the others judged. A
+ * violation it names that the run did not also record as a fire contradicts it.
  * Any other error came from the simulation's own check, which may have
  * returned before or after the generated one.
  */
@@ -368,6 +369,7 @@ function judgedDespiteError(iteration: GuidedSimIteration, generated: string[]):
   if (rest !== "" && open[0]?.index !== 0) return [];
   const notJudged = open.map((match) => match[1]!);
   if (![...named, ...notJudged].every((invariant) => generated.includes(invariant)) || named.length + notJudged.length === 0) return [];
+  if (!named.every((invariant) => iteration.invariant_fires?.includes(invariant))) return [];
   return generated.filter((invariant) => !notJudged.includes(invariant));
 }
 

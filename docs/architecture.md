@@ -374,7 +374,8 @@ text output without it is a debugging aid for contributors.
   less is not judged. `assess/evidence.ts` reads the files for it, and is the
   only code that does: a record that lost a field, does not add up, or
   disagrees with the surface, the totals or the checks after flow steps is
-  handed on as not judged, with the reason. A result both sides leave open for
+  handed on as not judged, with the reason. What no check of one file against
+  itself can show is a record changed in two places that still add up. A result both sides leave open for
   one Gap, documented with the same reason, is `same_gap` and does not stop the
   verdict from being `clear`. `program_changed` / `simulation_changed` say whether the
   loaded binaries and the sim crate's inputs differ (`null` when not
