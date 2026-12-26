@@ -473,6 +473,18 @@ test("delta: refuses Assessments that are not comparable, and says why", async (
   assert.match(flows.envelope.error.message, /flows per run: 20, then 40/);
 });
 
+test("validate: a Delta recorded over another region says what differs and what to do", async () => {
+  const cwd = await workspace();
+  await deliver(cwd, "001");
+  const delta = { previous: "001", metric_moves: [], gaps_opened: [], gaps_closed: [], new_instructions: [] };
+  const dir = await deliver(cwd, "002", { flows: 40, claim: (context) => Object.assign(context, { delta }) });
+  const { exitCode, stdout } = await drive(cwd, (io) => runValidate(dir, { json: true }, io));
+  assert.equal(exitCode, 1);
+  const problem = JSON.parse(stdout).data.problems.find((entry: any) => entry.code === "validate_delta_previous_mismatch");
+  assert.match(problem.message, /against 001, but the two are not comparable: flows per run: 20, then 40/);
+  assert.match(problem.next, /rerun what 001 ran .* or deliver \S+002 as the first Assessment of its region/);
+});
+
 test("delta: a Blocker Report has no result to compare", async () => {
   const cwd = await workspace();
   const dir = await deliver(cwd, "001");

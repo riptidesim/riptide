@@ -244,7 +244,11 @@ export async function checkRerunDelta(dir: string, label: string, problems: Comm
     if (previous !== null) {
       problems.push({
         code: "validate_delta_missing",
-        message: `${label} reruns the region of Assessment ${previous.name} but its Assessment Context has no Delta`,
+        message:
+          `${label} reruns the region of Assessment ${previous.name} but its Assessment Context has no Delta` +
+          (refusedByEngine013(previous) || refusedByEngine013(current)
+            ? "; `riptide delta` in Engine 0.13.0 refused an Assessment with a Breach replayed with --flows, and this Engine compares it"
+            : ""),
         next:
           `run \`riptide delta ${previous.label} ${label} --json\`, copy data.delta into the Assessment Context ` +
           `as "delta" and add a \`## Delta\` section, ${rerun}`
@@ -254,15 +258,21 @@ export async function checkRerunDelta(dir: string, label: string, problems: Comm
   }
 
   if (previous === null || recorded.previous !== previous.name) {
+    const named = previous === null ? await earlierAssessment(dir, label, recorded.previous) : null;
     problems.push({
       code: "validate_delta_previous_mismatch",
       message:
         previous === null
-          ? `${label} records a Delta against ${recorded.previous}, but no earlier Assessment beside it ran the same region`
+          ? `${label} records a Delta against ${recorded.previous}, but ${
+              named === null
+                ? "no earlier Assessment beside it ran the same region"
+                : `the two are not comparable: ${programDifference(named, current) ?? regionDifferences(named, current).join("; ")}`
+            }`
           : `${label} records a Delta against ${recorded.previous}, but the latest earlier Assessment over the same region is ${previous.name}`,
       next:
         previous === null
-          ? `remove "delta" from the Assessment Context and the \`## Delta\` section, ${rerun}`
+          ? `rerun what ${recorded.previous} ran to compare with it, or deliver ${label} as the first Assessment of its region: ` +
+            `remove "delta" from the Assessment Context and the \`## Delta\` section, ${rerun}`
           : `run \`riptide delta ${previous.label} ${label} --json\` and copy data.delta into the Assessment Context, ${rerun}`
     });
   } else if (canonicalJson(recorded as unknown as JsonValue) !== canonicalJson(computeDelta(previous, current) as unknown as JsonValue)) {
@@ -290,11 +300,24 @@ async function previousOverSameRegion(
     .sort(compareCodePoints)
     .reverse();
   for (const name of earlier) {
-    if ((await readOptional(path.join(parent, name, ASSESSMENT_CONTEXT_FILE))) === null) continue;
-    const loaded = await loadAssessment(path.join(parent, name), path.join(path.dirname(label), name), "");
-    if (loaded.ok && sameRegion(loaded.assessment, current)) return loaded.assessment;
+    const assessment = await earlierAssessment(dir, label, name);
+    if (assessment !== null && sameRegion(assessment, current)) return assessment;
   }
   return null;
+}
+
+/** The Assessment called `name` beside `dir`, or null when there is none that is complete. */
+async function earlierAssessment(dir: string, label: string, name: string): Promise<LoadedAssessment | null> {
+  if (name !== path.basename(name)) return null;
+  const beside = path.join(path.dirname(dir), name);
+  if ((await readOptional(path.join(beside, ASSESSMENT_CONTEXT_FILE))) === null) return null;
+  const loaded = await loadAssessment(beside, path.join(path.dirname(label), name), "");
+  return loaded.ok ? loaded.assessment : null;
+}
+
+/** Engine 0.13.0 could not load an Assessment whose Breach replays with its recorded flows, so it left the Delta out. */
+function refusedByEngine013({ model, context }: LoadedAssessment): boolean {
+  return context.breaches.length > 0 && model.reproduction.flows_per_iteration !== undefined;
 }
 
 /** With a Delta, `## Delta` sits after `## Invariants` (and `## Breaches`), before `## Engine Output`, naming the previous Assessment. */

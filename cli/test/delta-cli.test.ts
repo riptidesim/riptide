@@ -448,6 +448,7 @@ test("validate and delta --json: a rerun with a Breach replayed at its recorded 
   const missing = await validate(cwd, CURRENT);
   assert.equal(missing.exitCode, 1);
   assert.equal(missing.envelope.error!.code, "validate_delta_missing");
+  assert.match(missing.envelope.error!.message, /Engine 0\.13\.0 refused an Assessment with a Breach/);
 
   await recordDelta(cwd);
   const recorded = await validate(cwd, CURRENT);
