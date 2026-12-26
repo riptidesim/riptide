@@ -95,10 +95,16 @@ const exercise = z
     }
   });
 
+/**
+ * The Version Pin an output records. It goes into the commands an output offers
+ * to run, where npm would read anything but a plain version as another package.
+ */
+export const engineVersion = z.string().regex(/^\d+\.\d+\.\d+$/, "must be an exact Engine version, such as 0.13.0");
+
 export const AssessmentContextSchema = z.object({
   schema_version: z.literal(ASSESSMENT_CONTEXT_SCHEMA_VERSION),
   skill_version: text,
-  engine_version: text,
+  engine_version: engineVersion,
   depth: z.enum(DEPTHS),
   scope_declaration: z.array(
     z.object({ assumption: text, reason: text, override: text }).strict()

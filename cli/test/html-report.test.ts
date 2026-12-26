@@ -389,6 +389,25 @@ test("page, comparison and exit status agree, over every pairing of a break, a s
     }
 });
 
+test("delta: an engine_version that is not an exact version is refused, so no command can name another package", async () => {
+  for (const version of ["npm:some-other-package@1.0.0", "latest", "^0.13.0", "0.13.0 && true", "0.13.0\n"]) {
+    const cwd = await workspace();
+    const previous = await deliver(cwd, "001");
+    const current = await deliver(cwd, "002", {
+      breaks: { debt_below_max_borrow: [80] },
+      claim: (context) => {
+        const breach = context.breaches[0]!;
+        breach.replay_command = breach.replay_command.replace(/cli@\S+/, `cli@${version}`);
+        context.engine_version = version;
+      }
+    });
+    const { exitCode, stdout } = await drive(cwd, (io) => runDelta(previous, current, { json: true, html: "compare.html" }, io));
+    assert.equal(exitCode, 1, version);
+    assert.match(stdout, /engine_version.*must be an exact Engine version/);
+    await assert.rejects(readFile(path.join(cwd, "compare.html")));
+  }
+});
+
 test("delta: an Assessment that does not name invariants per value is compared, and never read as a fix it cannot show", async () => {
   const breaks = { debt_below_max_borrow: [90, 80] };
   const { exitCode, envelope } = await compare({ breaks, unnamed: true }, { breaks });
