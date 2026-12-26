@@ -21,6 +21,7 @@ interface Mapping {
   instruction: string;
   evidence: string;
   amount: string | null;
+  args: Record<string, number>;
   source_read: boolean;
   accounts: Array<{ slot: string; how: string; evidence: string; basis: string }>;
 }
@@ -32,7 +33,7 @@ interface AdapterJson {
 }
 interface AdapterToml {
   accounts: Record<string, { kind: string; space: number; idl_type?: string; decoder?: string; address?: string }>;
-  instructions: Record<string, { action: string; amount?: string }>;
+  instructions: Record<string, { action: string; amount?: string; args?: Record<string, number> }>;
   lineage: { inferred_assumptions: string[]; unsupported_fields: string[] };
 }
 
@@ -133,7 +134,13 @@ const BANK_IDL = {
       accounts: [{ name: "vault_state", writable: true }, { name: "user", signer: true }],
       args: []
     },
-    { name: "preview", discriminator: [8], accounts: [{ name: "vault_state" }], args: [], returns: "u64" }
+    { name: "preview", discriminator: [8], accounts: [{ name: "vault_state" }], args: [], returns: "u64" },
+    {
+      name: "swap",
+      discriminator: [9],
+      accounts: [{ name: "vault_state", writable: true }, { name: "user", signer: true }, ...TOKENS, { name: "token_program" }],
+      args: [u64("amount_in"), { name: "side", type: "u8" }, u64("min_amount_out")]
+    }
   ],
   accounts: [
     { name: "VaultState", discriminator: DISCRIMINATOR },
@@ -165,6 +172,7 @@ pub mod bank {
         Ok(())
     }
     pub fn preview(ctx: Context<Preview>) -> Result<u64> { Ok(0) }
+    pub fn swap(ctx: Context<MoveFunds>, amount_in: u64, side: u8, min_amount_out: u64) -> Result<()> { Ok(()) }
 }
 #[derive(Accounts)]
 pub struct Initialize<'info> {
@@ -278,16 +286,48 @@ test("a number that is not an amount is never bound as one", async () => {
   assert.match(entry.reason, /`epoch`, which is not named like an amount/);
 });
 
+test("a slippage floor is sent as 0, marked as a guess", async () => {
+  const { json, toml } = await init(BANK_IDL, BANK_RS);
+  assert.deepEqual(toml.instructions.redeem, { action: "redeem", amount: "shares", args: { min_assets_out: 0 } });
+  const redeem = json.mappings.find((entry) => entry.instruction === "redeem")!;
+  assert.deepEqual([redeem.evidence, redeem.args], ["guessed", { min_assets_out: 0 }]);
+  assert.match(toml.lineage.inferred_assumptions.join("\n"), /GUESSED `redeem`: .*`min_assets_out` is a slippage floor \(its name\), sent as 0/);
+  assert.notEqual(json.readiness.status, "rejected", json.readiness.findings.join("\n"));
+});
+
+test("a floor the program refuses at zero is left to the developer; one it only skips at zero is not", async () => {
+  const withBody = (body: string) =>
+    BANK_RS.replace("min_assets_out: u64) -> Result<()> { Ok(()) }", `min_assets_out: u64) -> Result<()> { ${body} Ok(()) }`);
+  for (const refusal of [
+    "require!(min_assets_out > 0, BankError::NoFloor);",
+    "require_gt!(min_assets_out, 0, BankError::NoFloor);",
+    "if min_assets_out == 0 { return err!(BankError::NoFloor); }"
+  ]) {
+    const { json } = await init(BANK_IDL, withBody(refusal));
+    assert.match(unmapped(json, "redeem").next, /min_assets_out = <u64>/, refusal);
+  }
+  const { json } = await init(BANK_IDL, withBody("if min_assets_out > 0 { check_floor()?; }"));
+  assert.ok(json.mapped_instructions.includes("redeem"));
+});
+
+test("a minimum that is a rate or a deposit size is never sent as 0", async () => {
+  const [initialize, deposit, redeem, ...rest] = BANK_IDL.instructions;
+  for (const name of ["min_rate_out", "min_deposit", "min_out_bps"]) {
+    const { json } = await init({ ...BANK_IDL, instructions: [initialize, deposit, { ...redeem, args: [u64("shares"), u64(name)] }, ...rest] }, BANK_RS);
+    assert.match(unmapped(json, "redeem").next, new RegExp(`${name} = <u64>`));
+  }
+});
+
 test("the line offered for an instruction that needs values maps it once they are filled in", async () => {
   const { cwd, adapterPath, body, json } = await init(BANK_IDL, BANK_RS);
-  const line = /`(redeem = \{.*\})`/.exec(unmapped(json, "redeem").next)?.[1];
-  assert.equal(line, 'redeem = { action = "redeem", amount = "shares", args = { min_assets_out = <u64> } }');
+  const line = /`(swap = \{.*\})`/.exec(unmapped(json, "swap").next)?.[1];
+  assert.equal(line, 'swap = { action = "swap", amount = "amount_in", args = { side = <u8>, min_amount_out = 0 } }');
   await writeFile(
     adapterPath,
     body
-      .replace("[instructions]\n", `[instructions]\n${line!.replace("<u64>", "0")}\n`)
-      .replace("[actions.deposit]", '[actions.redeem]\nlabel = "Redeem"\n\n[actions.deposit]')
-      .replace("action_weights = { ", "action_weights = { redeem = 1, ")
+      .replace("[instructions]\n", `[instructions]\n${line!.replace("<u8>", "1")}\n`)
+      .replace("[actions.deposit]", '[actions.swap]\nlabel = "Swap"\n\n[actions.deposit]')
+      .replace("action_weights = { ", "action_weights = { swap = 1, ")
   );
   const report = await buildHealthReport({ cwd, probeTool: async () => ({ found: true, version: "0" }) as never });
   assert.deepEqual(report.adapters.map((adapter) => [adapter.load, adapter.lint === "fail" ? adapter.findings : "ok"]), [["pass", "ok"]]);

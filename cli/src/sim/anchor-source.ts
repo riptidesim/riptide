@@ -69,13 +69,16 @@ export interface AnchorProgramFacts {
   unread: ReadonlyMap<string, readonly UnreadConstraint[]>;
   /** Instructions whose handler reads accounts neither the struct nor the IDL lists. */
   readsRemaining: ReadonlySet<string>;
+  /** Names of values some handler refuses when they are zero. */
+  nonZero: ReadonlySet<string>;
 }
 
 export const NO_ANCHOR_FACTS: AnchorProgramFacts = {
   instructions: new Map(),
   ties: new Map(),
   unread: new Map(),
-  readsRemaining: new Set()
+  readsRemaining: new Set(),
+  nonZero: new Set()
 };
 
 /** A field as its struct declares it, before nested structs are flattened. */
@@ -131,7 +134,17 @@ export function readAnchorFacts(sources: readonly string[], instructions: readon
       if (readers.has(struct)) readsRemaining.add(name);
     }
   }
-  return { instructions: read, ties, unread, readsRemaining };
+  return { instructions: read, ties, unread, readsRemaining, nonZero: new Set(code.flatMap(refusedZeros)) };
+}
+
+/** `require!(x > 0)`, `require_gt!(x, 0)` and `if x == 0 { return Err(..) }`; `if x > 0 { .. }` refuses nothing. */
+function refusedZeros(source: string): string[] {
+  const checks = [
+    ...[...source.matchAll(/\brequire!\s*\(([^;]*);/g)].flatMap((check) => [...check[1]!.matchAll(/(\w+)\s*(?:>|!=)\s*0\b/g)]),
+    ...source.matchAll(/\brequire_(?:gt|neq)!\s*\(\s*(?:\w+\s*\.\s*)*(\w+)\s*,\s*0\b/g),
+    ...source.matchAll(/\bif\s+(?:\w+\s*\.\s*)*(\w+)\s*==\s*0\s*\{\s*(?:return\s+)?(?:Err\b|err!)/g)
+  ];
+  return checks.map((check) => check[1]!);
 }
 
 function structNodes(struct: string, structs: ReadonlyMap<string, StructField[]>, depth: number): AccountNode<StructField>[] {

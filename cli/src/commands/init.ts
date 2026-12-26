@@ -182,6 +182,8 @@ export interface InitResultJson {
       instruction: string;
       evidence: string;
       amount: string | null;
+      /** Args sent as a fixed value. */
+      args: Record<string, number>;
       source_read: boolean;
       accounts: { slot: string; how: string; evidence: string; basis: string }[];
     }[];
@@ -206,6 +208,7 @@ function initResultJson(result: ScaffoldResult): InitResultJson {
         instruction: entry.name,
         evidence: entry.evidence,
         amount: entry.amount ?? null,
+        args: Object.fromEntries(entry.floors.map((name) => [name, 0])),
         source_read: entry.sourceRead,
         accounts: entry.accounts.map(({ slot, how, evidence, basis }) => ({ slot, how, evidence, basis }))
       })),

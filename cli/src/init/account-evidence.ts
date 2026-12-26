@@ -111,6 +111,11 @@ export class AccountEvidence {
     return [...this.source.readsRemaining].some((name) => sameName(name, instruction.name));
   }
 
+  /** Some handler refuses a value of this name when it is zero. */
+  refusesZero(name: string): boolean {
+    return this.source.nonZero.has(name);
+  }
+
   /** The program's source was found and its accounts struct for this instruction read. */
   sourceRead(instruction: IdlInstructionFacts): boolean {
     return this.fields(instruction) !== undefined;

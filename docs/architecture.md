@@ -314,7 +314,8 @@ text output without it is a debugging aid for contributors.
 - **`init`**: `data` lists the programs, the files created, each
   adapter and the scaffold warnings. An adapter's `mappings` says, per
   mapped instruction, what fills each account slot (`how`), the `amount`
-  arg, and whether each is `proven` (the IDL or the program's source
+  arg, the `args` sent as a fixed value (a slippage floor such as
+  `min_shares_out`, sent as 0), and whether each is `proven` (the IDL or the program's source
   declares it) or `guessed` (read into a name), with its `basis`. An
   instruction whose source was not found has `source_read: false` and is
   never `proven` as a whole. Its

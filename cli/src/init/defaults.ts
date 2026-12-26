@@ -44,8 +44,9 @@ export interface DefaultedInstruction {
   label: string;
   /** The value bound to the runtime's per-decision amount, when there is one: an arg, or a field's path. */
   amount?: string;
-  takes: string[];
-  /** `guessed` when any slot, or the amount, is. */
+  /** Slippage floors, sent as 0: the persona accepts any result. */
+  floors: string[];
+  /** `guessed` when any slot, the amount or a floor is. */
   evidence: Evidence;
   /** False when only the IDL was read: it does not list every signer rule or account a handler needs. */
   sourceRead: boolean;
@@ -123,7 +124,7 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
       continue;
     }
     resolved.push(candidate);
-    const args = planArgs(instruction, undecidedAccounts(instruction, accounts.mappings, evidence));
+    const args = planArgs(instruction, undecidedAccounts(instruction, accounts.mappings, evidence), evidence);
     const sourceRead = evidence.sourceRead(instruction);
     if ("reason" in args) {
       unmapped.push({ instruction: instruction.name, accountsResolved: true, ...args });
@@ -134,9 +135,9 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
       action: instruction.name,
       label: titleize(instruction.name),
       amount: args.amount,
-      takes: args.amount === undefined ? [] : [args.amount],
+      floors: args.floors,
       sourceRead,
-      evidence: !sourceRead || args.amount !== undefined || accounts.mappings.some((mapping) => mapping.evidence === "guessed") ? "guessed" : "proven",
+      evidence: !sourceRead || args.amount !== undefined || args.floors.length > 0 || accounts.mappings.some((mapping) => mapping.evidence === "guessed") ? "guessed" : "proven",
       accounts: accounts.mappings
     });
   }
@@ -207,6 +208,9 @@ function assumptions(accounts: DefaultedAccount[], instructions: DefaultedInstru
     const guesses = instruction.accounts.filter((mapping) => mapping.evidence === "guessed" && mapping.how !== "account");
     const said = guesses.map((mapping) => `\`${mapping.slot}\` ${GUESS_WORDING[mapping.how]} (${mapping.basis})`);
     if (instruction.amount !== undefined) said.push(`\`${instruction.amount}\` is the amount a persona sizes (its name)`);
+    if (instruction.floors.length > 0) {
+      said.push(`${instruction.floors.map((name) => `\`${name}\``).join(", ")} is a slippage floor (its name), sent as 0: a persona takes any price, so a run says nothing about slippage protection`);
+    }
     if (!instruction.sourceRead) said.push("only the IDL was read, and its handler may need a signer or an account the IDL does not declare");
     if (said.length > 0) lines.push(`GUESSED \`${instruction.name}\`: ${said.join("; ")}.`);
   }
@@ -369,6 +373,10 @@ const NOT_AMOUNT_WORDS = new Set([
   "min", "max", "minimum", "maximum", "bps", "fee", "fees", "rate", "ratio", "id", "index", "epoch", "slot", "time", "price", "limit", "cap", "expected", "threshold", "multiplier", "factor"
 ]);
 
+/** What a call hands back, which a `min_` arg sets a floor under. */
+const RECEIVED_WORDS = new Set(["out", "output", "received", "credit"]);
+const UNSIGNED = new Set(["u8", "u16", "u32", "u64", "u128"]);
+
 /** What about the accounts of a resolved instruction still takes a look at its handler. */
 function undecidedAccounts(instruction: IdlInstructionFacts, mappings: SlotMapping[], evidence: AccountEvidence): { reason: string; check: string } | undefined {
   if (evidence.readsRemaining(instruction)) {
@@ -388,18 +396,21 @@ function undecidedAccounts(instruction: IdlInstructionFacts, mappings: SlotMappi
 /** The arg a persona's per-decision size goes into, or what init would have to invent to send the instruction. */
 function planArgs(
   instruction: IdlInstructionFacts,
-  undecided: { reason: string; check: string } | undefined
-): { amount?: string } | { reason: string; next: string } {
-  const { args } = instruction;
+  undecided: { reason: string; check: string } | undefined,
+  evidence: AccountEvidence
+): { amount?: string; floors: string[] } | { reason: string; next: string } {
+  const floors = instruction.args.filter((arg) => isFloor(arg) && !evidence.refusesZero(argName(arg)));
+  const args = instruction.args.filter((arg) => !floors.includes(arg));
   const amounts = args.filter(isAmount);
   if (undecided) {
     return {
       reason: undecided.reason,
-      next: `${undecided.check}, add ${mappingLine(instruction, amounts)} to [instructions] with an action and a persona weight for it`
+      next: `${undecided.check}, add ${mappingLine(instruction, amounts, floors)} to [instructions] with an action and a persona weight for it`
     };
   }
-  if (args.length === 0) return {};
-  if (args.length === 1 && amounts.length === 1) return { amount: amounts[0]!.path };
+  const zeroed = floors.map((arg) => arg.path);
+  if (args.length === 0) return { floors: zeroed };
+  if (args.length === 1 && amounts.length === 1) return { amount: amounts[0]!.path, floors: zeroed };
 
   const unwritable = args.filter((arg) => typeof arg.type !== "string" && !("option" in arg.type) && !("defined" in arg.type));
   const names = args.map((arg) => `\`${arg.path}\``).join(", ");
@@ -411,24 +422,43 @@ function planArgs(
   }
   return {
     reason: args.length === 1 ? `takes ${names}, which is not named like an amount and has no value init can derive` : `takes ${args.length} args (${names})`,
-    next: `choose the values and add ${mappingLine(instruction, amounts)} to [instructions] with an action and a persona weight for it; a value may be \`"@persona.<name>"\``
+    next: `choose the values and add ${mappingLine(instruction, amounts, floors)} to [instructions] with an action and a persona weight for it; a value may be \`"@persona.<name>"\``
   };
 }
 
 function isAmount(arg: ArgLeaf): boolean {
   if (!isRuntimeAmountType(arg.type)) return false;
-  const words = arg.path.split(".").at(-1)!.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split("_");
+  const words = wordsOf(arg);
   return words.some((word) => AMOUNT_WORDS.has(word)) && !words.some((word) => NOT_AMOUNT_WORDS.has(word));
 }
 
+/** `min_shares_out`: the least a call may hand back. A minimum rate or price is not one, and neither is a minimum deposit. */
+function isFloor(arg: ArgLeaf): boolean {
+  if (typeof arg.type !== "string" || !UNSIGNED.has(arg.type)) return false;
+  const [first, ...rest] = wordsOf(arg);
+  return (first === "min" || first === "minimum") && rest.some((word) => RECEIVED_WORDS.has(word)) && !rest.some((word) => NOT_AMOUNT_WORDS.has(word));
+}
+
+function argName(arg: ArgLeaf): string {
+  return arg.path.split(".").at(-1)!;
+}
+
+function wordsOf(arg: ArgLeaf): string[] {
+  return argName(arg).replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split("_");
+}
+
 /** The `[instructions]` line that maps it, each value to choose as `<type>`. */
-function mappingLine(instruction: IdlInstructionFacts, amounts: ArgLeaf[]): string {
+function mappingLine(instruction: IdlInstructionFacts, amounts: ArgLeaf[], floors: ArgLeaf[]): string {
   const amount = amounts.length === 1 ? amounts[0] : undefined;
   const rest = instruction.args.filter((arg) => arg !== amount);
   const parts = [`action = ${tomlString(instruction.name)}`];
   if (amount) parts.push(`amount = ${tomlString(amount.path)}`);
-  if (rest.length > 0) parts.push(`args = { ${rest.map((arg) => `${arg.path.includes(".") ? tomlString(arg.path) : tomlKey(arg.path)} = ${placeholder(arg)}`).join(", ")} }`);
+  if (rest.length > 0) parts.push(`args = { ${rest.map((arg) => `${argKey(arg.path)} = ${floors.includes(arg) ? "0" : placeholder(arg)}`).join(", ")} }`);
   return `\`${tomlKey(instruction.name)} = { ${parts.join(", ")} }\``;
+}
+
+function argKey(path: string): string {
+  return path.includes(".") ? tomlString(path) : tomlKey(path);
 }
 
 function placeholder(arg: ArgLeaf): string {
@@ -468,7 +498,8 @@ space = ${account.space}${holdsLine(account)}`
     .map((instruction) => {
       const amount =
         instruction.amount === undefined ? "" : `, amount = ${tomlString(instruction.amount)}`;
-      return `# ${instruction.evidence}\n${tomlKey(instruction.name)} = { action = ${tomlString(instruction.action)}${amount} }`;
+      const floors = instruction.floors.length === 0 ? "" : `, args = { ${instruction.floors.map((name) => `${argKey(name)} = 0`).join(", ")} }`;
+      return `# ${instruction.evidence}\n${tomlKey(instruction.name)} = { action = ${tomlString(instruction.action)}${amount}${floors} }`;
     })
     .join("\n");
 
@@ -476,7 +507,7 @@ space = ${account.space}${holdsLine(account)}`
     .map(
       (instruction) => `[actions.${tomlKey(instruction.action)}]
 label = ${tomlString(instruction.label)}
-takes = [${instruction.takes.map(tomlString).join(", ")}]`
+takes = [${[...(instruction.amount === undefined ? [] : [instruction.amount]), ...instruction.floors].map(tomlString).join(", ")}]`
     )
     .join("\n\n");
 

@@ -162,7 +162,7 @@ const WIDGET_FACTORY_IDL = {
       ],
       args: [
         { name: "amount_in", type: "u64" },
-        { name: "min_out", type: "u64" }
+        { name: "tier", type: "u8" }
       ]
     },
     {
@@ -726,7 +726,7 @@ test("init: a signer the program never writes stays a wallet, even when a type s
 
 test("init: a created account whose other instructions need more args names those args, not the account", async () => {
   const cwd = await mkTempRepo();
-  await writeArtifacts(cwd, [{ soName: "keypair_pool", idl: keypairPoolIdl({}, ["amount_in", "min_out"]) }]);
+  await writeArtifacts(cwd, [{ soName: "keypair_pool", idl: keypairPoolIdl({}, ["amount_in", "deadline"]) }]);
   assert.equal(await runInit({ force: false, dir: cwd }), 0);
   const adapter = TOML.parse(await readAdapter(cwd, "keypair-pool")) as {
     accounts: { pool: { space: number } };
@@ -735,7 +735,7 @@ test("init: a created account whose other instructions need more args names thos
   // Mapping `swap` by hand still needs the size init worked out.
   assert.equal(adapter.accounts.pool.space, 24);
   const unsupported = adapter.lineage.unsupported_fields.join("\n");
-  assert.match(unsupported, /instruction `swap` — takes 2 args \(`amount_in`, `min_out`\)/);
+  assert.match(unsupported, /instruction `swap` — takes 2 args \(`amount_in`, `deadline`\)/);
   assert.doesNotMatch(unsupported, /`pool` could not be resolved/);
 });
 
