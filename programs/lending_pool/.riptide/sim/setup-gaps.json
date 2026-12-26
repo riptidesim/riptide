@@ -1,0 +1,8 @@
+{
+  "schema_version": "setup-gaps.v1",
+  "adapter": "../adapters/lending-pool.toml",
+  "genesis": "recipe",
+  "flows_rs": "generated",
+  "agent_skill": "/riptide-assess",
+  "gaps": []
+}

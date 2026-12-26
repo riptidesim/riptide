@@ -1,0 +1,40 @@
+{
+  "protocol": { "name": "lending_pool" },
+  "riskPlan": {
+    "protocol_class": "over-collateralized lending",
+    "target_claim": "Of the prices tested, Ben's 70% loan stays within the pool's limits at 100 and 95. It is over the borrowing limit at 90, is liquidated without loss at 85 and 75, and leaves the pool with bad debt at 65 and 50.",
+    "p0_flows": ["deposit", "borrow", "liquidate"],
+    "p1_flows": ["repay", "withdraw"],
+    "expected_failure_modes": [
+      "the price falls far enough that Ben's collateral cannot cover his debt plus the 5% liquidation bonus, so the pool records bad debt"
+    ],
+    "guided_sim_boundaries": [
+      "oracle_price is set once, after the borrowers have borrowed at 100, and stays there",
+      "nobody acts in the first step after the price moves; from the next one the liquidator offers to repay Ben's whole debt each step",
+      "one loan size and one pool configuration are tested: a 70% loan, a 75% loan-to-value cap, an 80% liquidation threshold and a 5% liquidation bonus"
+    ],
+    "known_coverage_limits": [
+      "donate, partial liquidation and liquidation of Carla's position are not exercised",
+      "the program moves no tokens: deposits and debts are numbers on its accounts"
+    ]
+  },
+  "coverage": [
+    {
+      "priority": "P0",
+      "flow": "Price crash against a 70% loan",
+      "status": "covered by guided sim",
+      "evidence_tier": "guided sim",
+      "commands": [
+        "npx --yes @riptidesim/cli@0.13.0 sim run .riptide/sim --flows 20 --out .riptide/sim/artifacts/price-crash --json",
+        "npx --yes @riptidesim/cli@0.13.0 sim surface .riptide/sim/artifacts/price-crash --sim .riptide/sim --json"
+      ],
+      "artifacts": [".riptide/sim/artifacts/price-crash/guided-sim-run.json"],
+      "notes": "Seven prices with four seeds each. The positive control is price 100."
+    }
+  ],
+  "reproductionCommands": [
+    "npx --yes @riptidesim/cli@0.13.0 sim run .riptide/sim --flows 20 --out .riptide/sim/artifacts/price-crash --json",
+    "npx --yes @riptidesim/cli@0.13.0 sim surface .riptide/sim/artifacts/price-crash --sim .riptide/sim --json",
+    "npx --yes @riptidesim/cli@0.13.0 assess .riptide --json --input .riptide/assessment-input.json --out .riptide/rerun"
+  ]
+}

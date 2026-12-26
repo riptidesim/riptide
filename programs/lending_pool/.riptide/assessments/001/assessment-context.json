@@ -1,0 +1,134 @@
+{
+  "schema_version": "assessment-context.v1",
+  "skill_version": "0.13.0",
+  "engine_version": "0.13.0",
+  "depth": "default",
+  "family": "lending",
+  "scope_declaration": [
+    {
+      "assumption": "the target is this program, lending_pool, in the lending family",
+      "reason": "it holds deposits, debts, an oracle price and a liquidation rule",
+      "override": "/riptide-assess programs/<other program>"
+    },
+    {
+      "assumption": "the risk to test is a fall in the collateral price after the loans are open, swept as oracle_price from 100 to 50",
+      "reason": "a price fall that outruns liquidation is the usual worst case for a lending pool",
+      "override": "/riptide-assess focus on interest or withdrawals"
+    },
+    {
+      "assumption": "the pool runs with a 75% loan-to-value cap, an 80% liquidation threshold and a 5% bonus, and Ben and Carla borrow 70%",
+      "reason": "the repo's own lending-pool recipe uses these values; the program has no defaults",
+      "override": "/riptide-assess use a 60% loan-to-value cap"
+    },
+    {
+      "assumption": "the lending checks follow Ben, and the liquidator can only reach Ben",
+      "reason": "the checks read one position, and one liquidation per run keeps cause and effect clear",
+      "override": "/riptide-assess liquidate Carla too"
+    },
+    {
+      "assumption": "nobody acts in the first step after the price moves, and then the liquidator offers to repay the whole debt each step",
+      "reason": "it shows what the price fall does before anyone reacts, then what a full liquidation recovers",
+      "override": "/riptide-assess let the liquidator react first"
+    },
+    {
+      "assumption": "debt is in the same units as collateral times price",
+      "reason": "health_factor_bps in src/state.rs compares them directly",
+      "override": "/riptide-assess debt uses other units"
+    }
+  ],
+  "coverage": {
+    "instructions": {
+      "exercised": [
+        "borrow",
+        "deposit",
+        "initialize_oracle",
+        "initialize_pool",
+        "liquidate",
+        "repay",
+        "set_oracle_price",
+        "withdraw"
+      ],
+      "not_exercised": [
+        "donate"
+      ]
+    },
+    "actors": {
+      "exercised": [
+        "borrower",
+        "liquidator"
+      ],
+      "not_exercised": []
+    }
+  },
+  "gaps": [
+    {
+      "subject": "donate",
+      "reason": "it removes a position's collateral with no health check, so it can break the lending checks at any price; it was left out so the price is the only cause",
+      "unblock": "/riptide-assess focus on donate"
+    },
+    {
+      "subject": "partial liquidation",
+      "reason": "the liquidator always offers more than the debt. In src/processor.rs a repayment that leaves the position below the threshold still marks it liquidated, which blocks every later liquidation of it while the rest is owed and bad_debt stays at 0",
+      "unblock": "/riptide-assess focus on partial liquidation"
+    },
+    {
+      "subject": "liquidation of Carla's position",
+      "reason": "the liquidator is bound to Ben's position, so the bad debt recorded here is Ben's alone",
+      "unblock": "/riptide-assess liquidate Carla too"
+    },
+    {
+      "subject": "token transfers",
+      "reason": "the program moves no tokens: deposits and debts are numbers on its accounts, so nothing here tests token handling",
+      "unblock": "add token vaults to the program, then rerun /riptide-assess"
+    }
+  ],
+  "invariants": [
+    {
+      "id": "debt_below_collateral",
+      "provenance": "floor",
+      "firing_check": "fired",
+      "outcome": "breached"
+    },
+    {
+      "id": "debt_below_max_borrow",
+      "provenance": "floor",
+      "firing_check": "fired",
+      "outcome": "breached"
+    },
+    {
+      "id": "no_bad_debt",
+      "provenance": "agent",
+      "firing_check": "fired",
+      "outcome": "breached"
+    }
+  ],
+  "breaches": [
+    {
+      "invariant_id": "debt_below_max_borrow",
+      "seed": "5252525252525252525252525252525252525252525252525a52525252525252",
+      "coordinate": {
+        "oracle_price": 90
+      },
+      "replay_command": "npx --yes @riptidesim/cli@0.13.0 sim debug .riptide/sim --seed 5252525252525252525252525252525252525252525252525a52525252525252 --at oracle_price=90 --flows 20",
+      "causal_trace": "`debt_below_max_borrow` fired at price 90 on **T0**, because the price fall lowered Ben's borrowing limit below the debt he already had.\n\n**The limit moves with the price.** Ben deposited 1,000,000 units and borrowed 70,000,000 at price 100, when his limit was 75,000,000. At 90 the same collateral allows 1,000,000 × 90 × 75% = 67,500,000. Nobody had acted yet on **T0**. Dan's `liquidate` was refused with `PositionHealthy` on every step from **T1** to **T19**, because liquidation starts only when the debt passes 80% of the collateral's value, 72,000,000 here. Ben's own `deposit` calls raised his collateral to 1,007,000 by **T19**, a limit of 67,972,500 against a debt of 69,999,000, so the check was still broken at the end.\n\n- **T0**: price 90, limit 67,500,000, debt 70,000,000; the check fires.\n- **T1**: first `liquidate`, refused with `PositionHealthy`.\n- **T1–T19**: 19 `liquidate` refused; Ben's collateral rises by 7,000 and his debt falls by 1,000.\n- **T19**: `bad_debt` is 0, since no liquidation happened.\n\nAt this seed and price Ben is over his borrowing limit and too healthy to liquidate. Next: prices between 95 and 90, where the limit is crossed."
+    },
+    {
+      "invariant_id": "debt_below_collateral",
+      "seed": "5252525252525252525252525252525252525252525252524652525252525252",
+      "coordinate": {
+        "oracle_price": 65
+      },
+      "replay_command": "npx --yes @riptidesim/cli@0.13.0 sim debug .riptide/sim --seed 5252525252525252525252525252525252525252525252524652525252525252 --at oracle_price=65 --flows 20",
+      "causal_trace": "`debt_below_collateral` fired at price 65 on **T0**, because the price fell below what Ben had borrowed per unit of collateral.\n\n**The debt outgrows the collateral.** Ben owed 70,000,000 against 1,000,000 units, or 70 per unit. At 65 the collateral is worth 65,000,000, which is 5,000,000 short, before anyone acted. On **T1** Dan's `liquidate` succeeded and closed the position: `ben_debt` and `ben_collateral` both went to 0, so the check holds from **T1** on. The shortfall did not disappear; it moved to the pool, as the `no_bad_debt` Breach shows.\n\n- **T0**: price 65, collateral worth 65,000,000, debt 70,000,000; the check fires.\n- **T1**: one `repay` of 1,000 by Ben, then `liquidate` takes all his collateral; the check holds again.\n- **T2–T19**: 18 `liquidate` refused with `PositionLiquidated`.\n\nAt this seed and price the collateral no longer covers the debt before the liquidator can act. Next: prices between 75 and 65, where the line at 70 lies."
+    },
+    {
+      "invariant_id": "no_bad_debt",
+      "seed": "5252525252525252525252525252525252525252525252524652525252525252",
+      "coordinate": {
+        "oracle_price": 65
+      },
+      "replay_command": "npx --yes @riptidesim/cli@0.13.0 sim debug .riptide/sim --seed 5252525252525252525252525252525252525252525252524652525252525252 --at oracle_price=65 --flows 20",
+      "causal_trace": "`no_bad_debt` fired at price 65 on **T1**, because Ben's collateral could not cover his debt and the liquidator's bonus.\n\n**The liquidation comes up short.** On **T1** Ben's `repay` cut his debt to 69,999,000. Dan's `liquidate` then repaid all of it, which entitles him to 5% more in collateral: 73,498,950. Ben's 1,000,000 units were worth 65,000,000, so Dan took all of them and the program recorded the missing 8,498,950 as `bad_debt`. Of that, 4,999,000 is debt above the collateral's value and 3,499,950 is the bonus.\n\n- **T0**: debt 70,000,000 against 65,000,000 of collateral; nobody acts.\n- **T1**: `repay` succeeds, then `liquidate` succeeds; `bad_debt` goes from 0 to 8,498,950 and the check fires.\n- **T2–T19**: 18 `liquidate` refused with `PositionLiquidated`; `bad_debt` stays at 8,498,950.\n\nAt this seed and price a full liquidation leaves the pool short. Next: prices between 75 and 65, where the bonus is no longer covered (73.50 when Ben has repaid nothing)."
+    }
+  ]
+}

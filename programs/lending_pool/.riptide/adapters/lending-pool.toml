@@ -1,0 +1,217 @@
+# The lending pool example. Ana, Ben, Carla and Dan deposit, Ben and Carla
+# borrow 70% of their collateral's value at price 100, then the price moves to
+# the swept `oracle_price`. Setup from fixtures/recipes/lending-pool.
+format = 2
+protocol = "generic"
+program_so = "target/deploy/lending_pool.so"
+idl_path = "target/idl/lending_pool.json"
+
+[accounts.oracle]
+kind = "shared"
+space = 50
+
+[accounts.pool]
+kind = "shared"
+space = 113
+
+[accounts.position]
+kind = "agent"
+space = 49
+
+# The two positions `liquidate` takes; [[genesis.bindings]] names whose.
+[accounts.borrower_position]
+kind = "agent"
+space = 49
+
+[accounts.liquidator_position]
+kind = "agent"
+space = 49
+
+[instructions]
+deposit = { action = "deposit", amount = "amount" }
+withdraw = { action = "withdraw", amount = "amount" }
+borrow = { action = "borrow", amount = "amount" }
+repay = { action = "repay", amount = "amount" }
+liquidate = { action = "liquidate", amount = "repay_amount" }
+
+[actions.deposit]
+label = "Deposit"
+takes = ["amount"]
+
+[actions.withdraw]
+label = "Withdraw"
+takes = ["amount"]
+
+[actions.borrow]
+label = "Borrow"
+takes = ["amount"]
+
+[actions.repay]
+label = "Repay"
+takes = ["amount"]
+
+[actions.liquidate]
+label = "Liquidate"
+takes = ["repay_amount"]
+
+[personas.borrower]
+label = "Borrower"
+action_rate_multiplier = 1
+amount = 1_000
+action_weights = { deposit = 2, borrow = 3, repay = 1, withdraw = 1 }
+triggers = []
+
+# Dan offers more than Ben can owe; the program caps the repayment at the debt.
+[personas.liquidator]
+label = "Liquidator"
+action_rate_multiplier = 1
+amount = 100_000_000
+action_weights = { liquidate = 1 }
+triggers = []
+
+[state]
+
+# Amounts are whole units and the oracle price has 6 decimals (100 = 100_000_000).
+# `position` is the first actor's, so Ben is first in [[genesis.actors]].
+[semantics]
+class = "lending.v1"
+floors = "every_step"
+
+[semantics.roles.position]
+source = "account.position"
+fields.collateral = "u64"
+fields.debt = "u64"
+
+[semantics.roles.reserve]
+source = "account.pool"
+fields.ltv_bps = "u16"
+fields.bad_debt = "u64"
+
+[semantics.roles.oracle]
+source = "account.oracle"
+fields.price = "u64"
+
+[semantics.roles.liquidation_config]
+source = "account.pool"
+fields.liquidation_threshold_bps = "u16"
+
+[semantics.derived]
+collateral_value = "position.collateral * oracle.price / 1000000"
+debt_value = "position.debt"
+max_borrow_value = "collateral_value * reserve.ltv_bps / 10000"
+liquidation_threshold_value = "collateral_value * liquidation_config.liquidation_threshold_bps / 10000"
+health_factor = "liquidation_threshold_value / max(debt_value, 1)"
+
+[[semantics.invariants]]
+name = "no_bad_debt"
+expr = "reserve.bad_debt == 0"
+severity = "warn"
+check = "every_step"
+description = "Liquidations never leave the pool with a shortfall"
+
+[lineage]
+idl_source = "idl/lending_pool.json"
+generator = "agent"
+inferred_assumptions = [
+  "position.debt is in the oracle's quote units, so it compares directly with collateral times price (programs/lending_pool/src/state.rs, health_factor_bps)",
+  "one price move after setup stands for the crash; the price stays there for the rest of the run",
+  "nobody acts in the first step after the price moves, so each price is judged once before anyone reacts",
+  "the liquidator repays the whole debt; a partial repayment marks the position liquidated with the rest still owed",
+]
+unsupported_fields = [
+  "instruction `donate`: removes collateral with no health check, so it can break the lending checks at any price; left out to keep the price as the only cause",
+  "instruction `initialize_oracle`, `initialize_pool`, `set_oracle_price`: admin setup, sent by [[genesis.steps]]",
+]
+
+[observations.auto]
+accounts = ["oracle", "pool", "position"]
+
+[[genesis.actors]]
+id = "ben"
+persona = "borrower"
+
+[[genesis.actors]]
+id = "ana"
+persona = "borrower"
+
+[[genesis.actors]]
+id = "carla"
+persona = "borrower"
+
+[[genesis.actors]]
+id = "dan"
+persona = "liquidator"
+
+[[genesis.fixtures]]
+id = "oracle"
+kind = "program_account"
+account = "Oracle"
+
+[[genesis.fixtures]]
+id = "pool"
+kind = "program_account"
+account = "Pool"
+
+[[genesis.fixtures]]
+id = "position"
+kind = "program_account"
+account = "Position"
+for_each = ["ana", "ben", "carla", "dan"]
+
+[[genesis.steps]]
+id = "price"
+instruction = "initialize_oracle"
+signers = { admin = "ana" }
+accounts = { oracle = "@oracle" }
+args = { price = 100_000_000, exponent = -6 }
+
+[[genesis.steps]]
+id = "open"
+instruction = "initialize_pool"
+signers = { admin = "ana" }
+accounts = { pool = "@pool", oracle = "@oracle" }
+args = { config = { ltv_bps = 7500, liquidation_threshold_bps = 8000, liquidation_bonus_bps = 500, interest_bps = 0, deposit_limit = 1_000_000_000_000, borrow_limit = 1_000_000_000_000 } }
+
+[[genesis.steps]]
+id = "seed"
+instruction = "deposit"
+for_each = ["ana", "ben", "carla", "dan"]
+signers = { owner = "$actor" }
+accounts = { pool = "@pool", position = "@position[$actor]" }
+args = { amount = 1_000_000 }
+
+# Ben and Carla borrow 70% of their collateral's value at price 100.
+[[genesis.steps]]
+id = "lever"
+instruction = "borrow"
+for_each = ["ben", "carla"]
+signers = { owner = "$actor" }
+accounts = { pool = "@pool", position = "@position[$actor]", oracle = "@oracle" }
+args = { amount = 70_000_000 }
+
+# Then the price moves to the swept value: below 87.5 their positions are liquidatable.
+[[genesis.steps]]
+id = "shock"
+instruction = "set_oracle_price"
+signers = { admin = "ana" }
+accounts = { oracle = "@oracle" }
+args = { price = { sweep = "oracle_price", scale = 1_000_000, default = 100 }, exponent = -6 }
+
+[[genesis.exports]]
+role = "oracle"
+from = "@oracle"
+
+[[genesis.exports]]
+role = "pool"
+from = "@pool"
+
+[[genesis.exports]]
+role = "position"
+from = "@position[$actor]"
+per_actor = true
+
+# Dan liquidates Ben's position into his own.
+[[genesis.bindings]]
+actor = "dan"
+instruction = "liquidate"
+accounts = { borrower_position = "@position[ben]", liquidator_position = "@position[dan]" }

@@ -7,7 +7,7 @@
 format = 2
 protocol = "generic"
 program_so = "lending_pool.so"
-idl_path = "../../idls/lending_pool.json"
+idl_path = "../../../programs/lending_pool/idl/lending_pool.json"
 
 [accounts.oracle]
 kind = "shared"
