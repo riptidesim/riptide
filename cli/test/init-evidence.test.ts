@@ -710,3 +710,10 @@ test("an account that must store the actor's own PDA is the actor's, not one all
   assert.match(slotOf(json, "cancel", "loan")!.basis, /`loan\.terms\.player` must be `profile`, the actor's own/);
   assert.match(unmapped(json, "expire").reason, /`loan` is a `Loan` that stores its `player`, and nothing ties it to a signer/);
 });
+
+test("an account field without `pub` is read like one with it", async () => {
+  for (const visibility of ["", "pub(crate) "]) {
+    const { json } = await init(LOAN_IDL, loanSource(visibility));
+    assert.match(slotOf(json, "cancel", "loan")!.basis, /`Account<Loan>` in the source/, visibility);
+  }
+});

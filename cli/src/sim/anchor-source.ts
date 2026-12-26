@@ -317,7 +317,8 @@ function accountsStructs(source: string): Map<string, StructField[]> {
 }
 
 function structField(item: string): StructField[] {
-  const declaration = /\bpub\s+(\w+)\s*:\s*([\s\S]+)$/.exec(item);
+  // Anchor takes a private field like a public one.
+  const declaration = /^\s*(?:pub\s*(?:\([^)]*\)\s*)?)?(\w+)\s*:\s*([\s\S]+)$/.exec(withoutAttributes(item));
   if (!declaration) return [];
   const constraints: string[] = [];
   const attribute = /#\[account\(/g;
@@ -345,6 +346,16 @@ function structField(item: string): StructField[] {
     ...constraintTies(name, constraints, token),
     group: type.replace(/<[\s\S]*$/, "").trim()
   }];
+}
+
+function withoutAttributes(item: string): string {
+  let rest = item;
+  for (let start = rest.indexOf("#["); start >= 0; start = rest.indexOf("#[")) {
+    const close = matching(rest, start + 1, "[", "]");
+    if (close < 0) return rest;
+    rest = `${rest.slice(0, start)} ${rest.slice(close + 1)}`;
+  }
+  return rest;
 }
 
 function holdsOf(type: string): AnchorHolds {
