@@ -130,6 +130,26 @@ test("html report: an Assessment from before the Engine named invariants per val
   const cells = row(html, "debt_below_max_borrow");
   assert.equal(cells[1], "90 Broke");
   assert.doesNotMatch(cells[2]!, /Held/, "a value where something broke is not shown as held");
+  assert.match(visible(html), /Something also broke at 80; this Assessment does not record which invariant\. Nothing broke at 100\./);
+});
+
+test("html report: an unnamed break before the first Breach is not hidden behind it", async () => {
+  const html = await page({
+    breaks: { debt_below_max_borrow: [90, 80] },
+    unnamed: true,
+    claim: (context) => {
+      const breach = context.breaches[0]!;
+      breach.replay_command = breach.replay_command.replace("oracle_price=90", "oracle_price=80");
+      breach.coordinate = { oracle_price: 80 };
+    }
+  });
+  assert.match(html, /<h1>1 invariant broke<\/h1>/);
+  assert.match(visible(html), /Something also broke at 90;/);
+});
+
+test("html report: a value where a run stopped early is not listed as one where nothing broke", async () => {
+  const text = visible(await page({ breaks: { debt_below_max_borrow: [80] }, stops: [90] }));
+  assert.match(text, /Nothing broke at 100\./);
 });
 
 // ---------------------------------------------------------------------------

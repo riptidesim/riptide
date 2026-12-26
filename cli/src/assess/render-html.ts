@@ -8,6 +8,7 @@ import { cliPackageVersion } from "../version.js";
 import { breachTable, describeCell, outcomesOf, type BreachRow, type BreachTable, type Cell } from "./breach-table.js";
 import { breachReplayCommand, type AssessmentContext } from "./context.js";
 import {
+  allOf,
   anyOf,
   code,
   commandBlock,
@@ -113,7 +114,8 @@ function headline(model: AssessmentModel, context: AssessmentContext | null, tab
   const swept = table.axes.length > 0;
   if (broke.length > 0) {
     const first = Math.min(...broke.map((row) => row.cells.findIndex((cell) => cell.state === "broke")));
-    const where = oneAxis ? `, first at ${table.axes[0]} ${table.values[first]!.label}` : "";
+    const unnamedEarlier = table.values.slice(0, first).some((value) => value.broke);
+    const where = oneAxis && !unnamedEarlier ? `, first at ${table.axes[0]} ${table.values[first]!.label}` : "";
     const title = context
       ? `${plural(broke.length, "invariant")} broke${where}`
       : `${plural(broke.length, "invariant")} fired${where}`;
@@ -157,7 +159,11 @@ function headline(model: AssessmentModel, context: AssessmentContext | null, tab
     return [
       '<p class="state warn">Inconclusive</p>',
       "<h1>No invariant could be judged at every tested value</h1>",
-      '<p class="lede">Nothing broke, but this does not show that any invariant held throughout. The table below says where and why.</p>'
+      `<p class="lede">${
+        table.values.every((value) => value.broke === false)
+          ? "Nothing broke, but this does not show that any invariant held throughout."
+          : "This Assessment does not record whether any invariant broke."
+      } The table below says where and why.</p>`
     ];
   }
   return [
@@ -185,9 +191,17 @@ function breakRange(row: BreachRow, table: BreachTable): string {
 
 function quietValues(table: BreachTable): string[] {
   if (table.axes.length !== 1) return [];
-  const quiet = table.values.filter((_, index) => table.rows.every((row) => row.cells[index]!.state !== "broke"));
-  if (quiet.length === 0) return ['<p class="lede">Something broke at every tested value.</p>'];
-  return [`<p class="lede">Nothing broke at ${escapeHtml(anyOf(quiet.map((value) => value.label)))}.</p>`];
+  const labels = (values: BreachTable["values"]) => values.map((value) => value.label);
+  const unnamed = table.values.filter((value, index) => value.broke && table.rows.every((row) => row.cells[index]!.state !== "broke"));
+  const quiet = table.values.filter((value) => value.broke === false && value.unfinished_runs === 0);
+  const sentences = [
+    ...(unnamed.length > 0
+      ? [`Something also broke at ${allOf(labels(unnamed))}; this Assessment does not record which invariant.`]
+      : []),
+    ...(quiet.length > 0 ? [`Nothing broke at ${anyOf(labels(quiet))}.`] : []),
+    ...(table.values.every((value) => value.broke) ? ["Something broke at every tested value."] : [])
+  ];
+  return sentences.length > 0 ? [`<p class="lede">${escapeHtml(sentences.join(" "))}</p>`] : [];
 }
 
 function firstReplay(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable, row: BreachRow): string[] {

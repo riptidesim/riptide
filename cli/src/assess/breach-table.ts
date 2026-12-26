@@ -15,6 +15,8 @@ export interface TestedValue {
   coordinate: Record<string, number> | null;
   runs: number;
   unfinished_runs: number;
+  /** Whether any invariant broke here, named or not; null when the Engine Output does not say. */
+  broke: boolean | null;
 }
 
 export type Cell =
@@ -84,7 +86,8 @@ function testedValues(model: AssessmentModel, axes: string[]): TestedValue[] {
       label: labelOf(axes.map((axis) => [axis, String(value.coordinate[axis])])),
       coordinate: axes.length > 0 ? value.coordinate : null,
       runs: value.runs,
-      unfinished_runs: value.unfinished_runs
+      unfinished_runs: value.unfinished_runs,
+      broke: value.broke.length > 0
     }));
   }
   if (model.surface) {
@@ -99,11 +102,12 @@ function testedValues(model: AssessmentModel, axes: string[]): TestedValue[] {
         label: labelOf(bins.map(([axis, bin]) => [axis, bin.label])),
         coordinate: exact ? Object.fromEntries(bins.map(([axis, bin]) => [axis, bin.value as number])) : null,
         runs: cell.run_count,
-        unfinished_runs: 0
+        unfinished_runs: 0,
+        broke: cell.invariant_failure_rate > 0
       };
     });
   }
-  return [{ label: WHOLE_RUN, coordinate: null, runs: model.correctness?.guided_sim?.iterations ?? 0, unfinished_runs: 0 }];
+  return [{ label: WHOLE_RUN, coordinate: null, runs: model.correctness?.guided_sim?.iterations ?? 0, unfinished_runs: 0, broke: null }];
 }
 
 function labelOf(parts: Array<[string, string]>): string {

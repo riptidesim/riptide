@@ -32,7 +32,16 @@ export function code(text: string): string {
 
 /** `100 or 95`, `100, 95 or 90`. */
 export function anyOf(values: string[]): string {
-  return values.length < 2 ? values.join("") : `${values.slice(0, -1).join(", ")} or ${values[values.length - 1]}`;
+  return listed(values, "or");
+}
+
+/** `100 and 95`, `100, 95 and 90`. */
+export function allOf(values: string[]): string {
+  return listed(values, "and");
+}
+
+function listed(values: string[], last: string): string {
+  return values.length < 2 ? values.join("") : `${values.slice(0, -1).join(", ")} ${last} ${values[values.length - 1]}`;
 }
 
 export function plural(count: number, one: string, many = `${one}s`): string {
