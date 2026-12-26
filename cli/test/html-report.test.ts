@@ -474,6 +474,21 @@ test("delta: an Assessment that does not name invariants per value is compared, 
   assert.ok(changesOf(envelope).includes("unchanged debt_below_max_borrow 90"));
 });
 
+test("delta: an Assessment without the per-value record says to rerun it once with this Engine", async () => {
+  const breaks = { debt_below_max_borrow: [90, 80] };
+  const { cwd, exitCode, envelope } = await compare({ breaks, unnamed: true }, { breaks }, { failOnAddedBreach: true, html: "compare.html" });
+  assert.equal(exitCode, 3);
+  const repair = /\.riptide\/assessments\/001 does not record which invariant broke at each value: rerun its own commands once with this Engine, into a new directory, and compare with that/;
+  assert.match(envelope.error.next, repair);
+  const html = await readFile(path.join(cwd, "compare.html"), "utf8");
+  assert.match(html, /<li>Assessment 001 does not record which invariant broke at each value\. Rerun its own commands once with this Engine/);
+
+  const both = await compare({ breaks, unnamed: true }, { breaks, unnamed: true }, { failOnAddedBreach: true });
+  assert.match(both.envelope.error.next, /001 and \S+002 do not record which .*: rerun their own commands/);
+  const recorded = await compare({ breaks: { debt_below_max_borrow: [90] }, stops: [80] }, { breaks: { debt_below_max_borrow: [80] } }, { failOnAddedBreach: true });
+  assert.doesNotMatch(recorded.envelope.error.next, /does not record/);
+});
+
 test("delta: refuses Assessments that are not comparable, and says why", async () => {
   const program = await compare({}, { programId: "Other1111111111111111111111111111111111111" }, { html: "compare.html" });
   assert.equal(program.exitCode, 1);

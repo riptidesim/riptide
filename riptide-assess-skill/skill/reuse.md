@@ -116,6 +116,11 @@ Output, outside `.riptide/assessments/`, and pass the saved Assessment first.
   `delta_breach_not_judged` when a result is left open. An invariant that is a
   Gap in both is left open too.
 
+An Assessment from Engine 0.13.0 or earlier does not record which invariant
+broke at each value, so where something broke its results are not judged. Rerun
+its own commands once with this Engine, into a new directory, and compare with
+that.
+
 `riptide delta` fails with `delta_program_mismatch` when the two ran different
 programs, with `delta_not_an_assessment` when a directory holds a Blocker
 Report or an Out-of-Scope Note, and with `delta_region_mismatch` when the two

@@ -160,6 +160,11 @@ export function testedChanges(
   };
 }
 
+/** Whether a sweep of listed values left out which invariant broke at each, as Engines did before they recorded it. */
+export function lacksValueRecord({ model }: LoadedAssessment): boolean {
+  return model.surface !== null && model.value_outcomes === undefined && model.surface.axes.every((axis) => axis.binning.method === "value");
+}
+
 /** Compare two Assessments of the same region. Every list is sorted, so equal inputs give equal bytes. */
 export function computeDelta(previous: LoadedAssessment, current: LoadedAssessment): Delta {
   const before = metricsOf(previous);

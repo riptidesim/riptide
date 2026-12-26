@@ -3,7 +3,7 @@
 
 import type { BreachComparison, BreachTable } from "./breach-table.js";
 import { breachReplayCommand } from "./context.js";
-import type { Delta, LoadedAssessment } from "./delta.js";
+import { lacksValueRecord, type Delta, type LoadedAssessment } from "./delta.js";
 import { code, commandBlock, html, joined, plural, renderPage, type Markup } from "./html-page.js";
 import { valueMapTable } from "./render-html.js";
 import type { ChangeKind } from "./verdict.js";
@@ -78,7 +78,13 @@ export function renderDeltaHtml(input: DeltaPageInput): string {
           "The simulation changed too, so a difference below may come from it and not from the program.",
           "The simulation is the same.",
           "Whether the simulation changed is not recorded."
-        )
+        ),
+        ...[previous, current]
+          .filter(lacksValueRecord)
+          .map(
+            ({ name }) =>
+              `Assessment ${name} does not record which invariant broke at each value. Rerun its own commands once with this Engine, into a new directory, and compare with that.`
+          )
       ].map((line) => html`<li>${line}</li>`)}</ul>`,
       ...(comparison.changes.length > 0 && oneAxis
         ? [

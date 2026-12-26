@@ -13,6 +13,7 @@ import { Command } from "commander";
 import { breachTable, compareBreaches, type BreachComparison } from "../assess/breach-table.js";
 import {
   computeDelta,
+  lacksValueRecord,
   loadAssessment,
   programDifference,
   regionDifferences,
@@ -50,7 +51,7 @@ const FAILURE_NEXT: Record<Exclude<ComparisonVerdict, "clear">, string> = {
   added:
     "replay each Breach at its seed with `riptide sim debug`, then fix the program or, if the change is intended, deliver a new Assessment",
   "broke-now":
-    "replay each Breach at its seed with `riptide sim debug`; the previous Assessment cannot say whether it is new, so deliver a new Assessment to compare with from now on",
+    "replay each Breach at its seed with `riptide sim debug`; the previous Assessment did not judge that result, so it cannot say whether the Breach is new",
   "not-judged": "each result says why it was not judged: make its Firing Check fire, or fix what stopped the runs, and rerun the Assessment"
 };
 
@@ -199,7 +200,10 @@ export async function runDelta(
           message: oneLineMessage(
             `${countWords(comparison.summary, NOT_CLEAR) || "no invariant to compare"} since ${previousLabel}${named.length > 0 ? `: ${named.join("; ")}` : ""}`
           ),
-          next: FAILURE_NEXT[comparison.verdict]
+          next: [
+            FAILURE_NEXT[comparison.verdict],
+            ...valueRecordRepair([previousLabel, currentLabel].filter((_, index) => lacksValueRecord([before, after][index]!)))
+          ].join(". ")
         },
         data,
         BREACH_ADDED_EXIT_CODE
@@ -224,6 +228,16 @@ function shortCircuitOutput(dir: string): string | null {
   if (existsSync(path.join(dir, BLOCKER_REPORT_FILE))) return "a Blocker Report";
   if (existsSync(path.join(dir, OUT_OF_SCOPE_NOTE_FILE))) return "an Out-of-Scope Note";
   return null;
+}
+
+/** What to do about the Assessments that do not name the broken invariant at each value. */
+function valueRecordRepair(labels: string[]): string[] {
+  if (labels.length === 0) return [];
+  const one = labels.length === 1;
+  return [
+    `${labels.join(" and ")} ${one ? "does" : "do"} not record which invariant broke at each value: ` +
+      `rerun ${one ? "its" : "their"} own commands once with this Engine, into a new directory, and compare with that`
+  ];
 }
 
 /** `2 added, 1 no longer judged`, leaving out what did not happen. */
