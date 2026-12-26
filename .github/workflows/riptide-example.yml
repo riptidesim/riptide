@@ -1,0 +1,105 @@
+name: riptide-example
+
+# Builds the lending pool example, reruns its saved Assessment and fails when a
+# result moves at any price.
+#
+# To use it for your own program, copy this file and change PROGRAM. The
+# directory needs a committed `.riptide/` Workspace from `/riptide-assess`,
+# whose own pinned commands are what runs here. No agent, API key or RPC.
+# For an Anchor program, replace the build step with `anchor build`.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: riptide-example-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROGRAM: programs/lending_pool
+  # Bump the version and the checksum together.
+  SOLANA_VERSION: v3.0.13
+  SOLANA_SHA256: 5dfd42a8f4a2c6319c4dcf4790582aa28573825fe1cb8475c70e497ffa0aabd6
+
+jobs:
+  rerun-assessment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # actions/checkout v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # dtolnay/rust-toolchain @stable branch as of 2026-04-22. The simulation
+      # pins this version in its rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: 1.97.1
+
+      # actions/setup-node v4.1.0
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af
+        with:
+          node-version: "24"
+
+      - name: Install Solana CLI (pinned + checksum-verified)
+        run: |
+          set -euo pipefail
+          tarball="${RUNNER_TEMP}/solana.tar.bz2"
+          curl -fsSL --retry 3 --retry-all-errors -o "${tarball}" \
+            "https://github.com/anza-xyz/agave/releases/download/${SOLANA_VERSION}/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "${SOLANA_SHA256}  ${tarball}" | sha256sum -c -
+          mkdir -p "${HOME}/solana"
+          tar -xjf "${tarball}" -C "${HOME}/solana" --strip-components=1
+          echo "${HOME}/solana/bin" >> "${GITHUB_PATH}"
+
+      - name: Build the program
+        working-directory: ${{ env.PROGRAM }}
+        run: |
+          set -euo pipefail
+          cargo build-sbf --tools-version v1.58 --arch v3 -- --locked
+          mkdir -p target/idl
+          cp idl/*.json target/idl/
+
+      - name: Rerun the Assessment's own commands
+        working-directory: ${{ env.PROGRAM }}
+        run: |
+          set -euo pipefail
+          node -p 'require("./.riptide/assessment-input.json").reproductionCommands.join("\n")' > "${RUNNER_TEMP}/rerun.sh"
+          cat "${RUNNER_TEMP}/rerun.sh"
+          bash -euo pipefail "${RUNNER_TEMP}/rerun.sh"
+
+      - name: Compare with the saved Assessment
+        working-directory: ${{ env.PROGRAM }}
+        run: |
+          set -euo pipefail
+          saved="$(ls -d .riptide/assessments/* | sort | tail -n 1)"
+          node -e '
+            const { readFileSync } = require("fs");
+            // Every figure of the Engine Output, by price or by flow.
+            const figures = (dir) => {
+              const model = JSON.parse(readFileSync(`${dir}/assessment.json`, "utf8"));
+              const out = { verdict: model.verdict.value };
+              const add = (key, value) => {
+                if (value !== null && typeof value === "object") {
+                  for (const [name, inner] of Object.entries(value)) add(`${key}.${name}`, inner);
+                } else out[key] = value;
+              };
+              add("totals", model.totals);
+              add("guided_sim", model.correctness?.guided_sim ?? {});
+              const bins = new Map((model.surface?.axes ?? []).map((axis) => [axis.name, axis.bins]));
+              for (const { coords, ...cell } of model.surface?.cells ?? []) {
+                add(coords.map((at) => `${at.axis}=${bins.get(at.axis)[at.bin_index].label}`).join(","), cell);
+              }
+              return out;
+            };
+            const [saved, rerun] = process.argv.slice(1).map(figures);
+            const moved = [...new Set([...Object.keys(saved), ...Object.keys(rerun)])].filter((key) => saved[key] !== rerun[key]);
+            for (const key of moved) console.log(`::error::${key} moved from ${saved[key]} to ${rerun[key]}`);
+            if (moved.length > 0) process.exit(1);
+            console.log(`${Object.keys(saved).length} figures match ${process.argv[1]}`);
+          ' "${saved}" .riptide/rerun
