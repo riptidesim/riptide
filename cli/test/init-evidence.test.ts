@@ -950,3 +950,88 @@ pub struct Redeem<'info> {
   });
   assert.equal(json.readiness.status, "needs_setup", json.readiness.findings.join("\n"));
 });
+
+// Instructions of a bank whose token slots carry one name for several accounts.
+const token = (constraint: string) => `#[account(mut${constraint && `, ${constraint}`})]\n    pub owner_tokens: Account<'info, TokenAccount>,`;
+async function initMoves(moves: Array<{ name: string; account: string; accounts?: object[]; fields?: string }>) {
+  const camel = (name: string) => name[0]!.toUpperCase() + name.slice(1);
+  return init(
+    {
+      instructions: moves.map(({ name, accounts = [] }, index) => ({
+        name,
+        discriminator: [index + 1],
+        accounts: [{ name: "owner", signer: true }, { name: "owner_tokens", writable: true }, ...accounts],
+        args: [u64("amount")]
+      })),
+      accounts: [{ name: "Pool", discriminator: DISCRIMINATOR }],
+      types: [{ name: "Pool", type: { kind: "struct", fields: [{ name: "mint", type: "pubkey" }, u64("total")] } }]
+    },
+    `
+#[program]
+pub mod bank {
+${moves.map(({ name }) => `    pub fn ${name}(ctx: Context<${camel(name)}>, amount: u64) -> Result<()> { Ok(()) }`).join("\n")}
+}
+${moves
+  .map(
+    ({ name, account, fields = "" }) => `#[derive(Accounts)]
+pub struct ${camel(name)}<'info> {
+    pub owner: Signer<'info>,
+    ${token(account)}
+    ${fields}
+}`
+  )
+  .join("\n")}`
+  );
+}
+const mintField = (name: string) => ({ accounts: [{ name }], fields: `pub ${name}: Account<'info, Mint>,` });
+const poolField = (name: string) => ({ accounts: [{ name, writable: true }], fields: `#[account(mut)]\n    pub ${name}: Account<'info, Pool>,` });
+
+test("a token account that fits two entries is left to the developer, with both named", async () => {
+  const moves = [
+    { name: "stake", account: "token::mint = gem_mint, token::authority = owner", ...mintField("gem_mint") },
+    { name: "unstake", account: "token::mint = gem_mint, token::authority = owner", ...mintField("gem_mint") },
+    { name: "deposit", account: "token::mint = usdc_mint, token::authority = owner", ...mintField("usdc_mint") },
+    // Nothing says of which mint: the program takes the owner's GEM or USDC account.
+    { name: "withdraw", account: "token::authority = owner" }
+  ];
+  // Whichever order the IDL lists them in.
+  for (const order of [moves, [...moves].reverse()]) {
+    const { json, toml } = await initMoves(order);
+    assert.deepEqual([...json.mapped_instructions].sort(), ["deposit", "stake", "unstake"]);
+    const { reason, next } = unmapped(json, "withdraw");
+    assert.match(reason, /`owner_tokens` fits more than one account/);
+    for (const [entry, mint] of [["owner_tokens", "gem_mint"], ["owner_tokens_usdc_mint", "usdc_mint"]] as const) {
+      assert.ok(entry in toml.accounts, entry);
+      assert.match(reason, new RegExp(`\\\`${entry}\\\` \\(mint \\\`${mint}\\\``));
+    }
+    assert.match(next, /withdraw = \{ action = "withdraw", amount = "amount", account_entries = \{ owner_tokens = "<owner_tokens or owner_tokens_usdc_mint>" \} \}/);
+  }
+});
+
+test("two pools' mints are two mints, though both are called `mint`", async () => {
+  const { json, toml } = await initMoves([
+    { name: "deposit", account: "token::mint = pool_a.mint, token::authority = owner", ...poolField("pool_a") },
+    { name: "stake", account: "token::mint = pool_b.mint, token::authority = owner", ...poolField("pool_b") }
+  ]);
+  assert.deepEqual(json.mapped_instructions, ["deposit", "stake"]);
+  assert.deepEqual(toml.instructions.stake!.account_entries, { owner_tokens: "owner_tokens_pool_b_mint" });
+});
+
+test("an optional account the sim would send anyway is not called left out", async () => {
+  const { json, toml } = await initMoves([
+    { name: "deposit", account: "token::authority = owner", ...mintField("reward_mint") },
+    { name: "stake", account: "token::authority = owner", accounts: [{ name: "reward_mint", optional: true }], fields: "pub reward_mint: Option<Account<'info, Mint>>," }
+  ]);
+  assert.ok("reward_mint" in toml.accounts);
+  assert.deepEqual(json.mapped_instructions, ["deposit"]);
+  const { reason, next } = unmapped(json, "stake");
+  assert.match(reason, /the generated sim sends `reward_mint`, which the IDL makes optional, because `\[accounts\.reward_mint\]` is declared for `deposit`/);
+  assert.match(next, /to leave it out, .*`account_entries`.* `deposit`.*stake = \{ action = "stake", amount = "amount" \}/);
+});
+
+test("an optional well-known program is the program the sim sends, not left out", async () => {
+  const { json } = await initMoves([
+    { name: "deposit", account: "token::authority = owner", accounts: [{ name: "token_program", optional: true }], fields: "pub token_program: Option<Program<'info, Token>>," }
+  ]);
+  assert.equal(slotOf(json, "deposit", "token_program")!.how, "program");
+});

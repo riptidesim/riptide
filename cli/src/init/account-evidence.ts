@@ -25,8 +25,28 @@ export interface AccountRole {
   kind: "agent" | "shared";
   /** The IDL account type held, or an SPL preset, or a fixed address. */
   holds: { idlType: string } | { decoder: "spl_token_account" | "spl_mint" } | { address: string };
-  /** For a token account, the mint the source names, and the authority of a shared one. */
-  token?: { mint?: string; authority?: string };
+  /** What the source says that sets it apart from another account under the same slot name. */
+  is?: AccountIdentity;
+}
+
+export interface AccountIdentity {
+  /** For a token account, the mint the source names: an account, or the field that stores it (`pool_a.mint`). */
+  mint?: string;
+  /** For a shared token account, its authority, named the same way. */
+  authority?: string;
+  /** The stored key it must be: the field, and the account and IDL type that store it. */
+  key?: { field: string; holder: string; type?: string };
+}
+
+/** Nothing says the two differ: what both name is the same. */
+export function sameWhereNamed(left: AccountIdentity = {}, right: AccountIdentity = {}): boolean {
+  // `usdc_mint`, passed as an account, is what `config.usdc_mint` stores; `pool_a.mint` is not `pool_b.mint`.
+  const samePath = (a: string | undefined, b: string | undefined) =>
+    a === undefined || b === undefined || a === b || (a.includes(".") !== b.includes(".") && lastName(a) === lastName(b));
+  // A position and an order both store their `market`; two accounts of one type store two.
+  const sameKey = ({ key: a }: AccountIdentity, { key: b }: AccountIdentity) =>
+    a === undefined || b === undefined || (a.field === b.field && (a.holder === b.holder || a.type === undefined || a.type !== b.type));
+  return samePath(left.mint, right.mint) && samePath(left.authority, right.authority) && sameKey(left, right);
 }
 
 export interface SlotMapping {
@@ -104,7 +124,7 @@ export class AccountEvidence {
     for (const slot of instruction.accounts) {
       const found = this.slot(slot, instruction);
       if ("reason" in found) problems.push(found);
-      else mappings.push(this.withUnlistedSeeds(found));
+      else mappings.push(this.withStoredKey(this.withUnlistedSeeds(found), instruction));
     }
     return { mappings, problems, ...(withheld ? { withheld } : {}) };
   }
@@ -112,6 +132,17 @@ export class AccountEvidence {
   private withUnlistedSeeds(mapping: SlotMapping): SlotMapping {
     const pda = mapping.how === "account" ? this.pdas.get(mapping.slot) : undefined;
     return pda ? { ...mapping, basis: `${mapping.basis}; at a PDA of \`${pda.seeds}\`, which the IDL leaves out` } : mapping;
+  }
+
+  private withStoredKey(mapping: SlotMapping, instruction: IdlInstructionFacts): SlotMapping {
+    if (!mapping.role) return mapping;
+    const stored = this.tiesOf(instruction, mapping.slot).find(
+      ({ other }) => other.includes(".") && base(other) !== mapping.slot && !this.field(instruction, base(other))?.token
+    )?.other;
+    if (stored === undefined) return mapping;
+    const holder = instruction.accounts.find((slot) => slot.name === base(stored));
+    const type = holder && this.dataType(instruction, holder)?.type.name;
+    return { ...mapping, role: { ...mapping.role, is: { ...mapping.role.is, key: { field: lastName(stored), holder: base(stored), ...(type ? { type } : {}) } } } };
   }
 
   /** Reads accounts the IDL does not list, so the mapped list may be short. */
@@ -141,7 +172,8 @@ export class AccountEvidence {
 
     if (slot.address !== undefined) return at("address", "proven", "the IDL fixes its address");
     if (slot.signer && !(slot.optional && slot.name !== actorSlot(instruction))) return this.signer(slot, instruction);
-    if (slot.optional) return at("left_out", "guessed", "the IDL makes it optional; the handler may still need it");
+    // The generated sim sends a program it knows by name, optional or not.
+    if (slot.optional && wellKnownPubkey(slot.name) === undefined) return at("left_out", "guessed", "the IDL makes it optional; the handler may still need it");
     if (this.facts.derivedAccounts.get(instruction.name)?.has(slot.name)) {
       return at("derived", "proven", slot.seeds ? "PDA seeds in the IDL" : slot.relations.length > 0 ? `\`has_one\` on \`${slot.relations[0]}\`` : "the program's own id");
     }
@@ -226,7 +258,7 @@ export class AccountEvidence {
         {
           kind,
           holds: { decoder: "spl_token_account" },
-          token: { ...(mint ? { mint: lastName(mint) } : {}), ...(owner && kind === "shared" ? { authority: lastName(owner) } : {}) }
+          is: { ...(mint ? { mint } : {}), ...(owner && kind === "shared" ? { authority: owner } : {}) }
         },
         evidence,
         basis
