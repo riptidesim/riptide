@@ -254,6 +254,52 @@ test("token accounts and mints the program never creates get the runtime helper 
   assert.match(ata, /sim\.world\.spl_associated_token_account\(/);
 });
 
+test("a token account's setup note describes the mapped instruction's account, not a namesake's", async () => {
+  // Both call the slot `owner_tokens`, for different mints; only `stake` is mapped.
+  const source = `
+    pub fn deposit(ctx: Context<Deposit>) -> Result<()> { Ok(()) }
+    pub fn stake(ctx: Context<Stake>) -> Result<()> { Ok(()) }
+    ${["Deposit", "Stake"]
+      .map(
+        (name) => `#[derive(Accounts)]
+    pub struct ${name}<'info> {
+        pub owner: Signer<'info>,
+        #[account(mut, token::mint = ${name === "Stake" ? "gem_mint" : "usdc_mint"}, token::authority = owner)]
+        pub owner_tokens: Account<'info, TokenAccount>,
+    }`
+      )
+      .join("\n")}`;
+  const instruction = (name: string) => ({
+    name,
+    discriminator: [name.length],
+    accounts: [{ name: "owner", signer: true }, { name: "owner_tokens", writable: true }],
+    args: []
+  });
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-setup-note-"));
+  const rawIdl = { instructions: [instruction("deposit"), instruction("stake")], accounts: [], types: [] };
+  await writeFile(path.join(root, "bank.json"), JSON.stringify(rawIdl));
+  const idl = GenericIdlSchema.parse(rawIdl);
+  const note = (mapped: string) => {
+    const adapter = validateAdapter(
+      {
+        protocol: "generic",
+        program_so: "bank.so",
+        idl_path: path.join(root, "bank.json"),
+        accounts: { owner_tokens: { kind: "agent", space: 165, decoder: "spl_token_account" } },
+        instructions: { [mapped]: { action: mapped } },
+        state_mapping: { "owner_tokens.amount": "balance" },
+        actions: { [mapped]: { takes: [] } },
+        observations: { balance: "uint" },
+        personas: { user: { action_rate_multiplier: 1, action_weights: { [mapped]: 1 }, triggers: [] } }
+      },
+      path.join(root, "bank.toml")
+    );
+    return planGenesis(adapter, idl, readAnchorFacts([source], ["deposit", "stake"])).gaps.find((gap) => gap.account === "owner_tokens")!.reason;
+  };
+  assert.match(note("deposit"), /SPL token account for `usdc_mint`/);
+  assert.match(note("stake"), /SPL token account for `gem_mint`/);
+});
+
 test("a token account a mapped instruction creates empty still needs a funded one: the gap stays", async () => {
   // As in an AMM swap: the trader's input token account is `init_if_needed`,
   // so the program creates it empty, and a swap from it needs a balance.

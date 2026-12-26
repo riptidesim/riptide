@@ -136,7 +136,10 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
 
   const gaps = new Map<string, GenesisGap>();
   const tokens = new Map<string, AnchorTokenFacts>();
-  for (const fields of anchor.instructions.values()) {
+  // Another instruction may give this name to a different token account: a mapped one speaks first.
+  const isMapped = ([name]: readonly [string, unknown]) => mappedNames.has(normalizeName(name));
+  const read = [...anchor.instructions];
+  for (const [, fields] of [...read.filter(isMapped), ...read.filter((entry) => !isMapped(entry))]) {
     for (const field of fields) if (field.token && !tokens.has(field.name)) tokens.set(field.name, field.token);
   }
   const pdas = unlistedPdas(anchor, (instruction, account) =>
