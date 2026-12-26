@@ -170,8 +170,9 @@ every one of them: each writes one envelope to stdout, and on failure its
 - `riptide delta <previous-assessment-dir> <assessment-dir> --json` — the
   deterministic Delta between two Assessments of the same region, as
   `data.delta`, and the Breaches added, fixed and unchanged at each tested
-  value, as `data.breaches`. `--html <file>` writes the comparison as a page;
-  `--fail-on-added-breach` gives CI an exit status.
+  value, with every result not judged, as `data.breaches`. `--html <file>` writes the comparison as a page;
+  `--fail-on-added-breach` gives an exit status to CI that reruns an existing
+  Assessment.
 
 ## The flow
 

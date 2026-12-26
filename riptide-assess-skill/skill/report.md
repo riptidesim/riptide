@@ -366,16 +366,17 @@ section naming it. A failure lists every problem under
 rerun the gate. Never declare completion on a failing gate.
 
 `data.invariants.not_judged` lists each invariant reported as `held` that the
-Engine Output cannot confirm at every tested value: a run there stopped early,
-the check could not read a value, or the surface predates the per-value
-record. The gate passes, but say so beside that invariant under
+Engine Output cannot confirm at every tested value: a run there did not
+finish or is missing, the check could not read a value, or the surface predates
+the per-value record. The gate passes, but say so beside that invariant under
 `## Invariants`. For an old surface, `riptide sim surface` on the same run
 records what is missing.
 
 Once the gate passes, run it again with `--html`: it also writes the output as
 one self-contained page beside the report, `assessment.html` or
 `blocker-report.html`, and names it in `data.html`. The page opens with what
-broke, the first tested value it broke at and its replay command. An
+broke, the first tested value it broke at and its replay command, and says when
+a result was not judged. An
 Out-of-Scope Note has no page (`data.html` is `null`). Never edit the page:
 fix the source and run the gate again.
 
@@ -394,7 +395,8 @@ complete:
    and the structural reason each held.
 4. Gaps, each with its unblock.
 5. On a rerun, the Delta: the previous Assessment, the Breaches added, fixed
-   and unchanged at each tested value (`data.breaches` from `riptide delta`),
+   and unchanged at each tested value and any result not judged
+   (`data.breaches` from `riptide delta`),
    the metrics that moved, the Gaps opened and closed, and the Coverage of new instructions.
 6. Paths: `assessment.html` first, then `assessment.md`, `assessment.json`,
    `assessment-context.json`, the brief, and the evidence pack (`campaign-summary.md`,

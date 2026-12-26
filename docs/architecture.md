@@ -363,21 +363,29 @@ text output without it is a debugging aid for contributors.
   name), `metric_moves` (every Engine Output figure and invariant outcome
   that changed, sorted by metric), `gaps_opened`, `gaps_closed` and
   `new_instructions` (each with whether it was exercised). Beside it,
-  `data.breaches` (`breach-comparison.v1`) lists every invariant that broke on
-  either side at each tested value as `added`, `fixed`, `unchanged` or
-  `not_judged`, and `program_changed` / `simulation_changed` say whether the
+  `data.breaches` (`breach-comparison.v1`) lists every invariant at each
+  tested value that did not hold on both sides, by kind: `added`, `fixed`,
+  `unchanged`, `broke_not_judged_before`, `held_not_judged_before`,
+  `no_longer_judged` or `never_judged`. Its `verdict` is `added`, `broke-now`,
+  `not-judged` or `clear`. What counts as held is decided in one place,
+  `assess/verdict.ts`, for the HTML report, the comparison page, `data.breaches`
+  and the exit status: the Firing Check fired, every run at the value finished
+  and could read the invariant, and no planned run is missing. Anything less is
+  not judged. `program_changed` / `simulation_changed` say whether the
   loaded binaries and the sim crate's inputs differ (`null` when not
   recorded). It reads the Engine Output's `value_outcomes`, which `sim
   surface` records in the campaign summary as `guided_sim_value_outcomes`; an
   Assessment without it falls back to the Breaches its Assessment Context
-  names, and marks what that cannot settle `not_judged`.
+  names, and leaves what that cannot settle not judged.
   `--html <file>` also writes the comparison as a page.
-  `--fail-on-added-breach` exits 3 when a Breach was added or a result can no
-  longer be judged. Two Assessments are of the same program when the program
+  `--fail-on-added-breach` exits 3 unless the verdict is `clear`. Wrong
+  arguments exit 2 with `delta_arguments_invalid`, in the envelope under
+  `--json`. Two Assessments are of the same program when the program
   ids one run loaded include all of the other's; without ids, when family and
   protocol name match. Failures: `delta_same_assessment`,
   `delta_not_an_assessment`, `delta_program_mismatch`, `delta_breach_added`,
-  `delta_breach_not_judged`, `delta_assessment_invalid` (with every problem
+  `delta_breach_not_judged_before`, `delta_breach_not_judged`,
+  `delta_arguments_invalid`, `delta_assessment_invalid` (with every problem
   as `data.problems`, including `delta_engine_output_unsupported`), `delta_region_mismatch` (with both regions),
   `delta_failed`.
 - **`validate`**: the gate the Skill runs on whatever it delivers. It
@@ -388,7 +396,7 @@ text output without it is a debugging aid for contributors.
   Output with no sidecar): `assessment.json` still matches its own
   `assessment_digest` (Engine Output is never edited),
   `assessment-context.json` is a valid `assessment-context.v1` Assessment
-  Context (versions, Depth, Scope Declaration, Coverage, Gaps, family,
+  Context (versions, of which `engine_version` is an exact `x.y.z`, Depth, Scope Declaration, Coverage, Gaps, family,
   invariants, Breaches and the Delta) with at least one exercised instruction and a Gap for every
   unexercised instruction and actor. Every Floor Invariant of the family is
   reported with `floor` provenance and no other invariant is; an invariant
