@@ -162,7 +162,7 @@ every one of them: each writes one envelope to stdout, and on failure its
 - `riptide validate <assessment-dir> --json` — the gate on whatever the run
   delivers. It recognises an Assessment (intact Engine Output, a schema-valid
   Assessment Context reporting every Floor Invariant, no unfired invariant
-  as held and every Breach with its pinned replay command and Causal Trace,
+  as held, no invariant as held that broke in the run, and every Breach with its pinned replay command and Causal Trace,
   the required `assessment.md` sections), an Out-of-Scope
   Note or a Blocker Report, and names it as `data.kind`. Failures list every
   problem under `data.problems`. On a rerun it also requires the Delta.

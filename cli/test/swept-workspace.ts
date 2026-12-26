@@ -22,10 +22,14 @@ export const PROGRAM = "DxrDVm7riW5X6qfzTjf7fbTPiRZDobbFoFit7SYSsp7";
 export interface SweepSpec {
   /** Invariant to the values it breaks at, in every run there. */
   breaks?: Record<string, number[]>;
+  /** Break in the first run at each value only. */
+  breaksOnce?: boolean;
   /** Values whose second run stops with an error. */
   stops?: number[];
   values?: number[];
   flows?: number;
+  /** Judge every invariant that breaks after each flow step too. */
+  stepChecked?: boolean;
   programId?: string;
   binary?: string;
 }
@@ -40,6 +44,15 @@ export interface AssessmentSpec extends SweepSpec {
   trace?: string;
   /** The surface came from an Engine that did not record which invariant broke at which value. */
   unnamed?: boolean;
+  /** Change the Assessment Context before it is written, as an agent that got it wrong would. */
+  claim?: (context: Context) => void;
+}
+
+/** The parts of an Assessment Context a test changes. */
+export interface Context {
+  gaps: Array<{ subject: string; reason: string; unblock: string }>;
+  invariants: Array<{ id: string; provenance: string; firing_check: string; outcome: string }>;
+  breaches: Array<{ invariant_id: string; seed: string; coordinate?: Record<string, number>; replay_command: string; causal_trace: string }>;
 }
 
 export interface Driven {
@@ -99,7 +112,7 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
   const iterations = values.flatMap((value, at) =>
     [0, 1].map((replica) => {
       const index = at * 2 + replica;
-      const fires = Object.entries(spec.breaks ?? {}).flatMap(([invariant, where]) => (where.includes(value) ? [invariant] : []));
+      const fires = Object.entries(spec.breaks ?? {}).flatMap(([invariant, where]) => (where.includes(value) && !(spec.breaksOnce && replica > 0) ? [invariant] : []));
       const stopped = replica === 1 && (spec.stops ?? []).includes(value);
       return {
         iteration: index,
@@ -110,7 +123,13 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
         parameters: { [AXIS]: value },
         metrics: { bad_debt: 0 },
         tx_outcomes: [{ label: "borrow", ok: true }],
-        ...(fires.length > 0 ? { invariant_fires: fires } : {})
+        ...(fires.length > 0 ? { invariant_fires: fires } : {}),
+        ...(spec.stepChecked
+          ? {
+              step_checked_invariants: Object.keys(spec.breaks ?? {}),
+              invariant_steps: fires.map((invariant) => ({ invariant, step: 0, outcome: "breached" }))
+            }
+          : {})
       };
     })
   );
@@ -188,6 +207,7 @@ export async function deliver(cwd: string, name: string, spec: AssessmentSpec = 
       causal_trace: spec.trace ?? "At **T0** the price fell; `borrow` had landed before it."
     }))
   };
+  spec.claim?.(context);
   await writeFile(path.join(cwd, dir, "assessment-context.json"), JSON.stringify(context, null, 2));
 
   const engineMarkdown = await readFile(path.join(cwd, dir, "assessment.md"), "utf8");

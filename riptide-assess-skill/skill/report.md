@@ -352,7 +352,11 @@ transactions were sent as, that it reports every Floor Invariant of its family
 with `floor` provenance and no other invariant as `floor`, that no invariant
 is `held` or `breached` without a `fired` Firing Check, that every
 `breached` invariant has a Breach carrying its exact pinned replay command and
-a Causal Trace that cites ticks, and that `assessment.md` opens with the five
+a Causal Trace that cites ticks, that no invariant the run shows broke is
+`held`, left out, or a Gap though its Firing Check fired
+(`validate_breach_unreported`), that every Breach is at a tested value and
+seed where the run shows that invariant broke (`validate_breach_unevidenced`),
+and that `assessment.md` opens with the five
 required sections, names every invariant under `## Invariants`, gives every
 Breach's replay command under `## Breaches` and cites the digest. On a rerun
 of the previous Assessment's region it also requires the Delta against that
@@ -360,6 +364,13 @@ Assessment, identical to what `riptide delta` computes, and a `## Delta`
 section naming it. A failure lists every problem under
 `data.problems`, each with a `code` and a `next` repair; fix them all and
 rerun the gate. Never declare completion on a failing gate.
+
+`data.invariants.not_judged` lists each invariant reported as `held` that the
+Engine Output cannot confirm at every tested value: a run there stopped early,
+the check could not read a value, or the surface predates the per-value
+record. The gate passes, but say so beside that invariant under
+`## Invariants`. For an old surface, `riptide sim surface` on the same run
+records what is missing.
 
 Once the gate passes, run it again with `--html`: it also writes the output as
 one self-contained page beside the report, `assessment.html` or

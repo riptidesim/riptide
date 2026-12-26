@@ -8,6 +8,7 @@ import path from "node:path";
 
 import { z } from "zod";
 
+import { checkBreachEvidence, heldNotJudged } from "./breach-evidence.js";
 import { assessmentDigestOf, type AssessmentModel } from "./model.js";
 import { generateAssessmentNarrative } from "./narrative.js";
 import { renderAssessmentMarkdown } from "./render-markdown.js";
@@ -176,7 +177,10 @@ export interface ValidatedAssessment {
   };
   gaps: number;
   family: Family;
-  invariants: Record<(typeof PROVENANCES)[number] | (typeof INVARIANT_OUTCOMES)[number], number>;
+  invariants: Record<(typeof PROVENANCES)[number] | (typeof INVARIANT_OUTCOMES)[number], number> & {
+    /** Reported as held, but the Engine Output cannot confirm it at every tested value. */
+    not_judged: string[];
+  };
   breaches: number;
   /** The Assessment the Delta compares against, or null on the first Assessment of a region. */
   delta_previous: string | null;
@@ -204,12 +208,13 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
     if (model !== null) {
       checkRerunCommands(model, context.engine_version, at, problems);
       checkBreachCoordinates(model, context, at.rerun, problems);
+      checkBreachEvidence(model, context, at.rerun, problems);
       checkCoverageEvidence(model, context, at.rerun, problems);
     }
   }
   await checkReport(at, model, context, problems);
 
-  if (problems.length > 0 || digest === null || context === null) return { ok: false, problems };
+  if (problems.length > 0 || model === null || digest === null || context === null) return { ok: false, problems };
   return {
     ok: true,
     result: {
@@ -228,7 +233,8 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
         agent: context.invariants.filter((inv) => inv.provenance === "agent").length,
         held: context.invariants.filter((inv) => inv.outcome === "held").length,
         breached: context.invariants.filter((inv) => inv.outcome === "breached").length,
-        gap: context.invariants.filter((inv) => inv.outcome === "gap").length
+        gap: context.invariants.filter((inv) => inv.outcome === "gap").length,
+        not_judged: heldNotJudged(model, context)
       },
       breaches: context.breaches.length,
       delta_previous: context.delta?.previous ?? null

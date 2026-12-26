@@ -139,10 +139,8 @@ function cellOf(
   if (breach) return { state: "broke", runs: null, seed: breach.seed };
   if (unchecked) return { state: "not-judged", why: unchecked };
   if (value.runs === 0) return { state: "not-judged", why: "no run finished here" };
-  const recorded = context!.invariants.find((entry) => entry.id === invariant)!.outcome;
-  if (recorded === "held") return { state: "held" };
-  const failed = model.surface?.cells[index]?.invariant_failure_rate ?? 0;
-  if (failed > 0 || model.surface === null) return { state: "unknown" };
+  if (model.surface === null) return { state: "not-judged", why: "which invariants broke is not recorded here" };
+  if (model.surface.cells[index]!.invariant_failure_rate > 0) return { state: "unknown" };
   const totals = model.totals;
   return totals && totals.completed_runs < totals.requested_runs
     ? { state: "not-judged", why: "some runs of the sweep stopped early" }
