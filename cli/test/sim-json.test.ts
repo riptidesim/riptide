@@ -443,6 +443,33 @@ test("sim surface --json: writes the same Engine Output bytes as the human path"
   }
 });
 
+test("a sim whose adapter sends a slippage limit of 0 says so in its record and in its surface's summary", async () => {
+  const generated = async (args: string) => {
+    const cwd = await tempRepo("any-price");
+    await cp(FIXTURES, path.join(cwd, "fixtures"), { recursive: true });
+    const adapter = path.join(cwd, "fixtures", "recipes", "token-swap", "adapter.toml");
+    const source = await readFile(adapter, "utf8");
+    assert.match(source, /args = \{ swap_a = "@persona\.swap_a", min_output_amount = 0 \}/);
+    await writeFile(adapter, source.replace(", min_output_amount = 0", args).replaceAll("persona_args = { ", "persona_args = { least = 0, "));
+    assertSuccess(await drive(cwd, (io) => runSimGenerate({ adapter, json: true }, io)), "sim generate");
+    return (JSON.parse(await readFile(path.join(cwd, ".riptide", "sim", "generated-from.json"), "utf8")) as { any_price: unknown[] }).any_price;
+  };
+  const swap = [{ instruction: "swap_exact_tokens_for_tokens", action: "swap", args: ["min_output_amount"] }];
+  assert.deepEqual(await generated(", min_output_amount = 0"), swap);
+  assert.deepEqual(await generated(', min_output_amount = "@persona.least"'), swap, "and a persona may set it to 0");
+  assert.deepEqual(await generated(", min_output_amount = 95"), []);
+
+  const summary = async (record: object) => {
+    const cwd = await tempRepo("any-price-surface");
+    await writeGuidedSimWorkspace(cwd, record);
+    assertSuccess(await drive(cwd, (io) => runSimSurface(".riptide/sim/artifacts/smoke", { json: true }, io)), "sim surface");
+    return JSON.parse(await readFile(path.join(cwd, ".riptide", "campaign-summary.json"), "utf8")) as Record<string, unknown>;
+  };
+  assert.deepEqual((await summary({ any_price: swap })).guided_sim_any_price, swap);
+  assert.deepEqual((await summary({ any_price: [] })).guided_sim_any_price, [], "none is recorded as none");
+  assert.equal("guided_sim_any_price" in (await summary({})), false, "a crate generated before the record says nothing");
+});
+
 test("sim surface --json: a missing run or a missing sweep is a setup failure with the next step", async () => {
   const noRun = await tempRepo("surface-no-run");
   const missingRun = assertFailure(
@@ -710,10 +737,11 @@ async function writeCrate(dir: string, main: string): Promise<void> {
 }
 
 /** A minimal Workspace holding one guided-sim sweep run and its manifest. */
-async function writeGuidedSimWorkspace(cwd: string): Promise<void> {
+async function writeGuidedSimWorkspace(cwd: string, generatedFrom?: object): Promise<void> {
   const simDir = path.join(cwd, ".riptide", "sim");
   const runDir = path.join(simDir, "artifacts", "smoke");
   await mkdir(runDir, { recursive: true });
+  if (generatedFrom) await writeFile(path.join(simDir, "generated-from.json"), JSON.stringify(generatedFrom));
   await writeFile(
     path.join(simDir, "Riptide.toml"),
     [

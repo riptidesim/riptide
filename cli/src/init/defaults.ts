@@ -23,6 +23,7 @@ import {
 import { AccountEvidence, sameWhereNamed, signsForItself, type AccountIdentity, type AccountRole, type Evidence, type InstructionAccounts, type SlotMapping } from "./account-evidence.js";
 import { ADAPTER_LINEAGE_TEXT_MAX_LEN } from "../schemas/adapter.js";
 import type { ArgLeaf } from "../sim/arg-leaves.js";
+import { argWords, isSlippageLimit, NOT_AMOUNT_WORDS } from "../sim/slippage-limits.js";
 import { NO_ANCHOR_FACTS, type AnchorProgramFacts, type UnlistedPda } from "../sim/anchor-source.js";
 import { DEFAULT_ACTOR_PERSONA } from "./personas-catalog.js";
 
@@ -493,14 +494,6 @@ function accountSpace(account: IdlAccountFacts, facts: IdlFacts): number | undef
 const AMOUNT_WORDS = new Set([
   "amount", "amounts", "shares", "qty", "quantity", "size", "lamports", "units", "tokens", "liquidity", "margin", "collateral", "assets", "stake"
 ]);
-/** A limit, rate, key or time that carries an amount's word is still not one a persona sizes. */
-const NOT_AMOUNT_WORDS = new Set([
-  "min", "max", "minimum", "maximum", "bps", "fee", "fees", "rate", "ratio", "id", "index", "epoch", "slot", "time", "price", "limit", "cap", "expected", "threshold", "multiplier", "factor"
-]);
-
-/** What a call hands back, which a `min_` arg sets a floor under. */
-const RECEIVED_WORDS = new Set(["out", "output", "received", "credit"]);
-const UNSIGNED = new Set(["u8", "u16", "u32", "u64", "u128"]);
 
 /** What about the accounts of a resolved instruction still takes a look at its handler. */
 function undecidedAccounts(
@@ -547,7 +540,7 @@ function needsFlow(args: ArgLeaf[], evidence: AccountEvidence): string | undefin
 }
 
 function sortArgs(instruction: IdlInstructionFacts, evidence: AccountEvidence): { floors: ArgLeaf[]; args: ArgLeaf[]; amounts: ArgLeaf[] } {
-  const floors = instruction.args.filter((arg) => isFloor(arg) && !evidence.refusesZero(argName(arg)));
+  const floors = instruction.args.filter((arg) => isSlippageLimit(arg) && !evidence.refusesZero(argName(arg)) && evidence.mustEqual(argName(arg)) === undefined);
   const args = instruction.args.filter((arg) => !floors.includes(arg));
   return { floors, args, amounts: args.filter(isAmount) };
 }
@@ -581,23 +574,12 @@ function planArgs(
 
 function isAmount(arg: ArgLeaf): boolean {
   if (!isRuntimeAmountType(arg.type)) return false;
-  const words = wordsOf(arg);
+  const words = argWords(arg);
   return words.some((word) => AMOUNT_WORDS.has(word)) && !words.some((word) => NOT_AMOUNT_WORDS.has(word));
-}
-
-/** `min_shares_out`: the least a call may hand back. A minimum rate or price is not one, and neither is a minimum deposit. */
-function isFloor(arg: ArgLeaf): boolean {
-  if (typeof arg.type !== "string" || !UNSIGNED.has(arg.type)) return false;
-  const [first, ...rest] = wordsOf(arg);
-  return (first === "min" || first === "minimum") && rest.some((word) => RECEIVED_WORDS.has(word)) && !rest.some((word) => NOT_AMOUNT_WORDS.has(word));
 }
 
 function argName(arg: ArgLeaf): string {
   return arg.path.split(".").at(-1)!;
-}
-
-function wordsOf(arg: ArgLeaf): string[] {
-  return argName(arg).replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split("_");
 }
 
 /** The `[instructions]` line that maps it, each value to choose as `<type>`. */

@@ -1,4 +1,5 @@
 import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
+import type { AnyPriceCall } from "../sim/slippage-limits.js";
 import type { JsonValue } from "../state-pack/json.js";
 
 import type { JsonScalar, RetentionLabel } from "./schema.js";
@@ -160,6 +161,14 @@ export interface CampaignSummaryJson {
   };
   /** Additive, optional: the actors a successful guided-sim transaction was sent as. */
   guided_sim_actors?: string[];
+  /**
+   * Additive, optional: the mapped instructions the sim sends with a slippage
+   * limit of 0, by the args that would set one. They accept any price, so a
+   * loss that depends on one may be a loss a real caller's limit refuses.
+   * What the adapter's actions send, not a transaction flows.rs builds by hand.
+   * Empty when there are none; absent when the crate's record does not say.
+   */
+  guided_sim_any_price?: AnyPriceCall[];
   /**
    * Additive, optional: the transactions the program refused that the sim did
    * not declare as expected, grouped by instruction and error. Absent when
