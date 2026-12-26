@@ -9,6 +9,8 @@
 
 import path from "node:path";
 
+import { CommanderError, InvalidArgumentError, type Command } from "commander";
+
 export interface CommandIO {
   stdoutWrite?: (chunk: string) => void;
   stderrWrite?: (chunk: string) => void;
@@ -100,4 +102,36 @@ export function oneLineMessage(text: string): string {
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith("next:"))
     .join("; ");
+}
+
+/** Read an option's file name, refusing the next flag: `--html --json` leaves the name out. */
+export function fileArgument(value: string): string {
+  if (value === "" || value.startsWith("-")) throw new InvalidArgumentError("Expected a file name.");
+  return value;
+}
+
+/**
+ * Report a wrong argument the way the command reports any failure: exit 2 with
+ * an `error.code` and `next`, on stdout as the envelope under `--json`. The
+ * CommanderError is thrown on to stop parsing; it has already been reported.
+ */
+export function reportArgumentErrors(command: Command, usage: string, deps: CommandIO = {}): Command {
+  const { stdout, stderr } = resolveCommandIO(deps);
+  return command.configureOutput({ outputError: () => {} }).exitOverride((error: CommanderError) => {
+    // Help that was asked for ends the same way, with nothing to report.
+    process.exitCode = error.exitCode === 0 ? 0 : 2;
+    if (error.exitCode !== 0) {
+      let root = command as Command & { rawArgs?: string[] };
+      while (root.parent) root = root.parent;
+      const failure: CommandError = {
+        code: `${command.name()}_arguments_invalid`,
+        message: oneLineMessage(error.message.replace(/^error: /, "")),
+        next: `run \`${usage}\``
+      };
+      // An error stops the options being read, so ask what was typed.
+      if (root.rawArgs?.includes("--json")) stdout(renderEnvelope(errorEnvelope(command.name(), failure)));
+      else stderr(`riptide ${command.name()}: ${failure.message}\n  next: ${failure.next}\n`);
+    }
+    throw error;
+  });
 }

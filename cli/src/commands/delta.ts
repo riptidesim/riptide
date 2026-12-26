@@ -26,8 +26,10 @@ import { renderDeltaHtml } from "../assess/render-delta-html.js";
 import { CHANGE_KINDS, type ChangeKind, type ComparisonVerdict } from "../assess/verdict.js";
 import {
   errorEnvelope,
+  fileArgument,
   oneLineMessage,
   renderEnvelope,
+  reportArgumentErrors,
   resolveCommandIO,
   successEnvelope,
   type CommandError,
@@ -54,11 +56,11 @@ export interface DeltaOptions {
 }
 
 export function createDeltaCommand(deps: CommandIO = {}): Command {
-  return new Command("delta")
+  const command = new Command("delta")
     .description("Compare an Assessment with the previous Assessment of the same region in the Workspace")
     .argument("<previous-dir>", "Directory of the previous Assessment")
     .argument("<current-dir>", "Directory of the Assessment that reruns its region")
-    .option("--html <file>", "Also write the comparison as one self-contained HTML page")
+    .option("--html <file>", "Also write the comparison as one self-contained HTML page", fileArgument)
     .option(
       "--fail-on-added-breach",
       `Exit ${BREACH_ADDED_EXIT_CODE} when the current Assessment breaks where the previous did not, or leaves a result not judged; for CI that reruns an existing Assessment`,
@@ -69,6 +71,7 @@ export function createDeltaCommand(deps: CommandIO = {}): Command {
       const exitCode = await runDelta(previous, current, options, deps);
       process.exitCode = exitCode;
     });
+  return reportArgumentErrors(command, "riptide delta <previous-dir> <current-dir> [--html <file>] [--fail-on-added-breach] --json", deps);
 }
 
 export async function runDelta(

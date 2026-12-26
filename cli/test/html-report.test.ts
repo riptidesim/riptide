@@ -7,12 +7,14 @@ import assert from "node:assert/strict";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { CommanderError } from "commander";
+
 import { escapeHtml } from "../src/assess/html-page.js";
 import { renderAssessmentHtml } from "../src/assess/render-html.js";
-import { runDelta } from "../src/commands/delta.js";
+import { createDeltaCommand, runDelta } from "../src/commands/delta.js";
 import { CHANGE_KINDS } from "../src/assess/verdict.js";
 import { runValidate } from "../src/commands/validate.js";
-import { AXIS, deliver, drive, singleRunModel, workspace, type AssessmentSpec } from "./swept-workspace.js";
+import { AXIS, deliver, drive, singleRunModel, workspace, type AssessmentSpec, type Driven } from "./swept-workspace.js";
 
 const EXAMPLES = path.resolve(process.cwd(), "..", "riptide-assess-skill", "skill", "examples");
 
@@ -387,6 +389,44 @@ test("page, comparison and exit status agree, over every pairing of a break, a s
       if (breaches.summary.fixed > 0) assert.ok(was && !now && after.spec.stops!.length === 0, what);
       if (breaches.summary.added > 0) assert.ok(now && !was && before.spec.stops!.length === 0, what);
     }
+});
+
+/** Run the command the way the CLI does, arguments and all. */
+async function command(...args: string[]): Promise<Driven> {
+  const before = process.exitCode;
+  try {
+    const driven = await drive(await workspace(), async (io) => {
+      await createDeltaCommand(io).parseAsync(args, { from: "user" }).catch((error: unknown) => {
+        if (!(error instanceof CommanderError)) throw error;
+      });
+      return Number(process.exitCode ?? 0);
+    });
+    return driven;
+  } finally {
+    process.exitCode = before;
+  }
+}
+
+test("delta: a wrong argument exits 2, with the envelope under --json", async () => {
+  for (const [args, message] of [
+    [["001", "--json"], /missing required argument 'current-dir'/],
+    [["001", "002", "--nope", "--json"], /unknown option '--nope'/],
+    [["001", "002", "003", "--json"], /too many arguments/],
+    [["001", "002", "--html", "--json"], /Expected a file name/]
+  ] as Array<[string[], RegExp]>) {
+    const { exitCode, stdout, stderr } = await command(...args);
+    assert.equal(exitCode, 2, args.join(" "));
+    const envelope = JSON.parse(stdout);
+    assert.equal(envelope.ok, false);
+    assert.equal(envelope.error.code, "delta_arguments_invalid");
+    assert.match(envelope.error.message, message);
+    assert.match(envelope.error.next, /riptide delta <previous-dir> <current-dir>/);
+    assert.equal(stderr, "");
+  }
+  const plain = await command("001");
+  assert.equal(plain.exitCode, 2);
+  assert.equal(plain.stdout, "");
+  assert.match(plain.stderr, /^riptide delta: missing required argument[^\n]*\n {2}next: /);
 });
 
 test("delta: an engine_version that is not an exact version is refused, so no command can name another package", async () => {
