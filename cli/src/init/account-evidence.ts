@@ -41,6 +41,10 @@ export interface SlotMapping {
 export interface SlotProblem {
   slot: string;
   reason: string;
+  /** What it holds, when only whose it is stays open. */
+  holds?: AccountRole["holds"];
+  /** No `[accounts]` entry can fill it: the generated sim does not sign for it. */
+  unfillable?: true;
 }
 
 export interface InstructionAccounts {
@@ -51,6 +55,8 @@ export interface InstructionAccounts {
 }
 
 const SETUP_NEXT = "call it in tick-0 setup or from a hand-authored flow, not as a persona action";
+
+const TOKEN_ACCOUNT = { decoder: "spl_token_account" } as const;
 
 /** Fields that make an account one user's. `authority` alone does not: shared state stores one too. */
 const OWNER_FIELDS = new Set(["owner", "user", "trader", "player", "wallet", "delegate", "borrower", "depositor", "staker"]);
@@ -116,6 +122,11 @@ export class AccountEvidence {
     return this.source.nonZero.has(name);
   }
 
+  /** The stored field the source requires a value of this name to equal. */
+  mustEqual(name: string): string | undefined {
+    return this.source.mustEqual.get(name);
+  }
+
   /** The program's source was found and its accounts struct for this instruction read. */
   sourceRead(instruction: IdlInstructionFacts): boolean {
     return this.fields(instruction) !== undefined;
@@ -164,7 +175,7 @@ export class AccountEvidence {
   private signer(slot: IdlAccountSlot, instruction: IdlInstructionFacts): SlotMapping | SlotProblem {
     // signer-seats.ts: the generated sim signs as the actor alone, and leaves such a seat to setup.
     if (slot.name !== actorSlot(instruction) && slot.relations.length > 0) {
-      return { slot: slot.name, reason: `is a second signer that must be the key \`${slot.relations[0]}\` stores, which the generated sim does not sign for` };
+      return { slot: slot.name, reason: `is a second signer that must be the key \`${slot.relations[0]}\` stores, which the generated sim does not sign for`, unfillable: true };
     }
     // Owning a token account is what anyone can do, so it shows no right to sign.
     const own = this.tiesOf(instruction, slot.name).find(
@@ -224,16 +235,20 @@ export class AccountEvidence {
     if (holder !== undefined) {
       const basis = owner ? `the source makes \`${owner}\` its authority` : `it must be \`${stored}\``;
       const whose = this.whose(holder.split(".")[0]!, instruction);
-      if (!whose) return { slot: slot.name, reason: `is a token account of \`${holder}\`, and whose that is is not declared` };
+      if (!whose) return { slot: slot.name, reason: `is a token account of \`${holder}\`, and whose that is is not declared`, holds: TOKEN_ACCOUNT };
       return token(whose.kind, whose.evidence, basis);
     }
     if (field.token?.kind === "token_account" && field.token.authority) {
-      return { slot: slot.name, reason: `is a token account whose authority the source computes (\`${field.token.authority.replace(/\s+/g, " ")}\`)` };
+      return {
+        slot: slot.name,
+        reason: `is a token account whose authority the source computes (\`${field.token.authority.replace(/\s+/g, " ")}\`)`,
+        holds: TOKEN_ACCOUNT
+      };
     }
     const actor = actorSlot(instruction);
     if (actor && slot.name.startsWith(`${actor}_`)) return token("agent", "guessed", `a \`TokenAccount\` in the source, \`${actor}\`'s by its name`);
     if (SHARED_TOKEN_NAME.test(slot.name)) return token("shared", "guessed", "a `TokenAccount` in the source, the program's by its name");
-    return { slot: slot.name, reason: "is a token account with no declared authority: whose is not known" };
+    return { slot: slot.name, reason: "is a token account with no declared authority: whose is not known", holds: TOKEN_ACCOUNT };
   }
 
   // ---------- program data accounts ----------
@@ -245,7 +260,7 @@ export class AccountEvidence {
   ): SlotMapping | SlotProblem {
     if (slot.foreignPda) return { slot: slot.name, reason: `holds a \`${data.type.name}\` that another program owns` };
     const whose = this.whoseData(slot, instruction, data.type);
-    if ("reason" in whose) return { slot: slot.name, reason: whose.reason };
+    if ("reason" in whose) return { slot: slot.name, reason: whose.reason, holds: { idlType: data.type.name } };
     return role(
       slot,
       { kind: whose.kind, holds: { idlType: data.type.name } },
@@ -267,7 +282,9 @@ export class AccountEvidence {
     const actor = actorSlot(instruction);
     const tie = instruction.accounts
       .filter((other) => other.signer)
-      .flatMap((signer) => this.storedKeyTies(instruction, slot.name, signer.name))[0];
+      .flatMap((signer) => this.storedKeyTies(instruction, slot.name, signer.name))
+      // An account its admin signs for is the program's, not one per signer.
+      .find((field) => !PRIVILEGED_NAME.test(lastName(field)));
     if (tie) return { kind: "agent", evidence: this.ownsByField(type, tie) ?? "guessed", basis: `\`${slot.name}.${tie}\` must be the signer` };
 
     const keys = storedKeyNames(type.fields, this.facts);

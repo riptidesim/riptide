@@ -71,6 +71,8 @@ export interface AnchorProgramFacts {
   readsRemaining: ReadonlySet<string>;
   /** Names of values some handler refuses when they are zero. */
   nonZero: ReadonlySet<string>;
+  /** Per value name, the stored field a handler requires it to equal. */
+  mustEqual: ReadonlyMap<string, string>;
 }
 
 export const NO_ANCHOR_FACTS: AnchorProgramFacts = {
@@ -78,7 +80,8 @@ export const NO_ANCHOR_FACTS: AnchorProgramFacts = {
   ties: new Map(),
   unread: new Map(),
   readsRemaining: new Set(),
-  nonZero: new Set()
+  nonZero: new Set(),
+  mustEqual: new Map()
 };
 
 /** A field as its struct declares it, before nested structs are flattened. */
@@ -134,7 +137,23 @@ export function readAnchorFacts(sources: readonly string[], instructions: readon
       if (readers.has(struct)) readsRemaining.add(name);
     }
   }
-  return { instructions: read, ties, unread, readsRemaining, nonZero: new Set(code.flatMap(refusedZeros)) };
+  return { instructions: read, ties, unread, readsRemaining, nonZero: new Set(code.flatMap(refusedZeros)), mustEqual: new Map(code.flatMap(requiredEquals)) };
+}
+
+/** `require!(ticket.round == current_round)` and `require_eq!`: `current_round` is `ticket.round`, whichever side it is on. */
+function requiredEquals(source: string): [string, string][] {
+  const stored = String.raw`((?:\w+\s*\.\s*)+\w+)`;
+  const value = String.raw`(?:args\s*\.\s*)?(\w+)(?!\s*[.(\w])`;
+  const pairs = (text: string, between: string) => [
+    ...[...text.matchAll(new RegExp(`${stored}\\s*${between}\\s*${value}`, "g"))].map(([, field, name]) => [name!, field!] as const),
+    ...[...text.matchAll(new RegExp(`(?<![.\\w]\\s*)${value}\\s*${between}\\s*${stored}`, "g"))].map(([, name, field]) => [name!, field!] as const)
+  ];
+  return [
+    ...[...source.matchAll(/\brequire!\s*\(([^;]*);/g)].flatMap((check) => pairs(check[1]!, "==")),
+    ...[...source.matchAll(/\brequire_eq!\s*\(([^;]*);/g)].flatMap((check) => pairs(check[1]!, ","))
+  ]
+    .map(([name, field]): [string, string] => [name, field.replace(/\s+/g, "").replace(/^(?:ctx\.accounts|self)\./, "")])
+    .filter(([name, field]) => field.includes(".") && !field.startsWith("args.") && !/^\d/.test(name));
 }
 
 /** `require!(x > 0)`, `require_gt!(x, 0)` and `if x == 0 { return Err(..) }`; `if x > 0 { .. }` refuses nothing. */

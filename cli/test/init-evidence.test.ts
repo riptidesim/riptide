@@ -333,6 +333,127 @@ test("the line offered for an instruction that needs values maps it once they ar
   assert.deepEqual(report.adapters.map((adapter) => [adapter.load, adapter.lint === "fail" ? adapter.findings : "ok"]), [["pass", "ok"]]);
 });
 
+test("the entries offered for an instruction with open accounts map it once somebody says whose they are", async () => {
+  // `pay_out` moves a stored position into a token account the source says nothing about.
+  const payOut = {
+    name: "pay_out",
+    discriminator: [10],
+    accounts: [
+      { name: "vault_state", writable: true },
+      { name: "keeper", signer: true },
+      { name: "position", writable: true },
+      { name: "destination", writable: true }
+    ],
+    args: [u64("epoch"), u64("min_assets_out")]
+  };
+  const source = `
+#[program]
+pub mod bank {
+    pub fn pay_out(ctx: Context<PayOut>, epoch: u64, min_assets_out: u64) -> Result<()> { Ok(()) }
+}
+#[derive(Accounts)]
+pub struct PayOut<'info> {
+    #[account(mut)]
+    pub vault_state: Account<'info, VaultState>,
+    pub keeper: Signer<'info>,
+    #[account(mut)]
+    pub position: Account<'info, Position>,
+    #[account(mut)]
+    pub destination: InterfaceAccount<'info, TokenAccount>,
+}`;
+  // Another instruction maps, so `vault_state` is not declared on its own.
+  const ping = { name: "ping", discriminator: [11], accounts: [{ name: "user", signer: true }, { name: "deposit_mint" }], args: [] };
+  const { cwd, adapterPath, body, json } = await init({ ...BANK_IDL, instructions: [payOut, ping] }, source);
+  const { next } = unmapped(json, "pay_out");
+  const entries = [...next.matchAll(/`(\[accounts\.\w+\])` with ((?:`[^`]+`(?:, )?)+)/g)].map(
+    ([, header, lines]) => `${header}\n${[...lines!.matchAll(/`([^`]+)`/g)].map((line) => line[1]).join("\n")}`
+  );
+  assert.deepEqual(entries, [
+    '[accounts.position]\nkind = "<agent or shared>"\nspace = 48',
+    '[accounts.destination]\nkind = "<agent or shared>"\nspace = 165\ndecoder = "spl_token_account"',
+    '[accounts.vault_state]\nkind = "shared"\nspace = 57'
+  ]);
+  const line = /`(pay_out = \{.*\})`/.exec(next)![1]!;
+  assert.equal(line, 'pay_out = { action = "pay_out", args = { epoch = <u64>, min_assets_out = 0 } }');
+
+  await writeFile(
+    adapterPath,
+    body
+      .replace("[instructions]\n", `${entries.join("\n\n").replaceAll("<agent or shared>", "shared")}\n\n[instructions]\n${line.replace("<u64>", "1")}\n`)
+      .replace("[actions.ping]", '[actions.pay_out]\nlabel = "Pay out"\n\n[actions.ping]')
+      .replace("action_weights = { ", "action_weights = { pay_out = 1, ")
+  );
+  const report = await buildHealthReport({ cwd, probeTool: async () => ({ found: true, version: "0" }) as never });
+  assert.deepEqual(report.adapters.map((adapter) => [adapter.load, adapter.lint === "fail" ? adapter.findings : "ok"]), [["pass", "ok"]]);
+});
+
+test("an arg that must be a stored value is left to a flow that reads it", async () => {
+  for (const check of [
+    "require!(ctx.accounts.vault_state.total == epoch, BankError::Stale);",
+    "let vault_state = &ctx.accounts.vault_state; require_eq!(epoch, vault_state.total, BankError::Stale);"
+  ]) {
+    const { json } = await init(BANK_IDL, BANK_RS.replace("epoch: u64) -> Result<()> { Ok(()) }", `epoch: u64) -> Result<()> { ${check} Ok(()) }`));
+    const { next } = unmapped(json, "claim_epoch");
+    assert.match(next, /flow that reads the account first: `epoch` must equal `vault_state\.total`/, check);
+    assert.doesNotMatch(next, /<u64>/);
+  }
+});
+
+test("no line is offered for an arg that is a list, whatever else is open", async () => {
+  const [, deposit, , claimEpoch] = BANK_IDL.instructions;
+  const list = [{ name: "epochs", type: { vec: "u64" } }];
+  for (const accounts of [claimEpoch!.accounts, [...claimEpoch!.accounts, { name: "extra", writable: true, optional: true }], [...claimEpoch!.accounts, { name: "destination", writable: true }]]) {
+    const { json } = await init({ ...BANK_IDL, instructions: [deposit, { ...claimEpoch, accounts, args: list }] });
+    assert.equal(unmapped(json, "claim_epoch").next, "send it from a hand-authored flow: an adapter cannot write the list `epochs`");
+  }
+});
+
+test("a slot already declared for another instruction is not offered a second entry", async () => {
+  const { json } = await init(BANK_IDL, BANK_RS);
+  // `position` is the holder's own for `close_position`; whose `liquidate` takes is open.
+  const { next } = unmapped(json, "liquidate");
+  assert.match(next, /`position` is declared as `agent`/);
+  assert.doesNotMatch(next, /\[accounts\.position\]/);
+});
+
+test("an adapter with nothing mapped shows the action and persona its first instruction needs", async () => {
+  const only = BANK_IDL.instructions.filter(({ name }) => name === "claim_epoch");
+  const { cwd, adapterPath, body, json } = await init({ ...BANK_IDL, instructions: only }, BANK_RS);
+  assert.deepEqual(json.mapped_instructions, []);
+  const line = /`(claim_epoch = \{.*\})`/.exec(unmapped(json, "claim_epoch").next)![1]!.replace("<u64>", "1");
+  const template = body.slice(body.indexOf("#   [actions.")).split("\n\n")[0]!.replace(/^#( {3})?/gm, "").replaceAll("<action>", "claim_epoch");
+  await writeFile(adapterPath, body.replace("[instructions]\n", `[instructions]\n${line}\n`).replace("\n[lineage]\n", `\n${template}\n\n[lineage]\n`));
+  const report = await buildHealthReport({ cwd, probeTool: async () => ({ found: true, version: "0" }) as never });
+  assert.deepEqual(report.adapters.map((adapter) => [adapter.load, adapter.lint === "fail" ? adapter.findings : "ok"]), [["pass", "ok"]]);
+});
+
+test("state its admin signs for is the program's, not one per persona", async () => {
+  const { toml } = await init({
+    instructions: [{ name: "pause", discriminator: [1], accounts: [{ name: "vault_state", writable: true, relations: [] }, { name: "admin", signer: true, relations: ["vault_state"] }], args: [] }],
+    accounts: [{ name: "VaultState", discriminator: DISCRIMINATOR }],
+    types: [{ name: "VaultState", type: { kind: "struct", fields: [{ name: "admin", type: "pubkey" }, u64("total")] } }]
+  });
+  assert.equal(toml.accounts.vault_state?.kind, "shared");
+});
+
+test("no `[accounts]` entry is offered for a second signer the generated sim cannot sign as", async () => {
+  const { json } = await init({
+    instructions: [
+      {
+        name: "settle",
+        discriminator: [1],
+        accounts: [{ name: "payer", signer: true }, { name: "position", writable: true }, { name: "owner", signer: true, relations: ["position"] }],
+        args: []
+      }
+    ],
+    accounts: BANK_IDL.accounts,
+    types: BANK_IDL.types
+  });
+  const { next } = unmapped(json, "settle");
+  assert.match(next, /hand-authored flow that also signs as `owner`/);
+  assert.doesNotMatch(next, /\[accounts/);
+});
+
 test("without source, a PDA seed's annotation still proves an account's type", async () => {
   const { json, toml } = await init({
     instructions: [
