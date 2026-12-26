@@ -85,6 +85,8 @@ export const BlockerReportSchema = z
   })
   .strict();
 
+export type BlockerReport = z.infer<typeof BlockerReportSchema>;
+
 export type OutputKind = "assessment" | "out-of-scope-note" | "blocker-report";
 
 export type ValidatedOutput =

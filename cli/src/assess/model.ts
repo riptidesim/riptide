@@ -30,6 +30,7 @@ import {
 } from "./protocol-settings.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 import { compareCodePoints } from "../compare.js";
+import { readValueOutcomes, type AssessmentValueOutcomes } from "./value-outcomes.js";
 import { changedGenerationInputs } from "../sim/generated-from.js";
 import { changedRunFile, crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
 
@@ -205,6 +206,14 @@ export interface AssessmentModel {
    * models. The surface-less analogue of {@link AssessmentModel.surface}.
    */
   correctness?: AssessmentCorrectnessEvidence;
+  /**
+   * Additive, optional: which invariant broke at which tested value, read from
+   * the guided-sim run the surface was built from. Absent when that run was
+   * not in the root, and on models rendered before it existed.
+   */
+  value_outcomes?: AssessmentValueOutcomes;
+  /** Additive, optional: what the guided-sim run executed, so two Assessments can be told to test the same program. */
+  tested?: AssessmentTested;
   /** Retained evidence, in the manifest's declared label order. */
   retained_evidence: AssessmentRetainedEvidence[];
   /** Optional attached run/pack evidence (ingest-only references). */
@@ -221,6 +230,13 @@ export interface AssessmentModel {
    * without this field)}`)`.
    */
   assessment_digest: string;
+}
+
+export interface AssessmentTested {
+  /** Every program the run loaded, by id. */
+  programs: Array<{ program_id: string; sha256: string }>;
+  /** Digest of the sim crate's inputs: equal means the simulation itself did not change. */
+  sim_inputs_sha256: string;
 }
 
 /**
@@ -839,6 +855,7 @@ export interface BuildAssessmentInput {
    */
   summaryRawBytes?: string;
   retentionManifest: CampaignRetentionManifest;
+  valueOutcomes?: AssessmentValueOutcomes | null;
   inputs?: AssessmentInputs;
 }
 
@@ -929,6 +946,7 @@ export async function ingestAssessment(options: IngestAssessmentOptions): Promis
     surfaceRawBytes,
     summaryRawBytes,
     retentionManifest,
+    valueOutcomes: await readValueOutcomes(root, summary, surface),
     inputs: options.inputs
   });
 }
@@ -1441,6 +1459,8 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
     ...(isGuidedSimDerived(summary) && summary.execution_honesty
       ? { execution_honesty: summary.execution_honesty }
       : {}),
+    ...(input.valueOutcomes ? { value_outcomes: input.valueOutcomes } : {}),
+    ...testedBlock(summary),
     reproduction,
     claim_boundary: ASSESSMENT_CLAIM_BOUNDARY
   };
@@ -1451,6 +1471,19 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
 
   const digest = assessmentDigestOf(document);
   return { ...document, assessment_digest: digest };
+}
+
+function testedBlock(summary: CampaignSummaryJson): { tested?: AssessmentTested } {
+  const provenance = summary.guided_sim_provenance;
+  if (!isGuidedSimDerived(summary) || !provenance?.programs) return {};
+  return {
+    tested: {
+      programs: provenance.programs
+        .map(({ program_id, sha256 }) => ({ program_id, sha256 }))
+        .sort((a, b) => compareCodePoints(a.program_id, b.program_id)),
+      sim_inputs_sha256: provenance.inputs_sha256
+    }
+  };
 }
 
 /** The self-digest of an assessment document: its canonical JSON without `assessment_digest`, domain-prefixed. */

@@ -1,45 +1,38 @@
-import { existsSync, readFileSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
 import type {
   RiskSurfaceAxis,
   RiskSurfaceCell,
   RiskSurfaceDocument
 } from "../campaign/surface.js";
 
+import { cliPackageVersion } from "../version.js";
+import { breachTable, describeCell, type BreachRow, type BreachTable, type Cell } from "./breach-table.js";
+import { breachReplayCommand, type AssessmentContext } from "./context.js";
+import {
+  anyOf,
+  code,
+  commandBlock,
+  escapeHtml,
+  plural,
+  readBrandAsset,
+  renderPage,
+  RIPTIDE_LOGO_SVG
+} from "./html-page.js";
 import type { AssessmentModel } from "./model.js";
 
 /**
- * render-html.ts — the design-system presentation export (R5).
+ * The HTML report. The first screen says what broke, at which tested value and
+ * how to replay it; below it come the results per tested value, each Breach,
+ * the Gaps, and the Engine's full `assessment.md` in a closed section.
  *
- * ## What this is
- *
- * A deterministic renderer that turns the canonical, hashed `assessment.md`
- * (R2) into a Riptide-design-system-styled HTML document, with the risk-surface
- * failure-rate heatmap rendered **visually** (a colored CSS/HTML grid built from
- * the model's surface) instead of the markdown glyph table.
- *
- * ## NOT under the byte-hash gate (R5.3 — load-bearing)
- *
- * `assessment.json` + `assessment.md` are the canonical, byte-stable artifacts.
- * This HTML (and any PDF rendered from it) is a *presentation rendering* of the
- * hashed markdown: it derives from those bytes but is explicitly out of the
- * determinism gate, so the look can evolve without moving a hash. The render is
- * nonetheless pure and stable for a fixed `(markdown, model)` pair — no
- * wall-clock, randomness, or insertion-order dependence — so it is testable.
- *
- * ## No new CDN dependency (R5.2)
- *
- * The heatmap is plain HTML + inline styles using the design-system color
- * tokens; there is no chart library and no remote asset. The document uses the
- * Riptide font *stacks* (Inter / IBM Plex Mono) with system fallbacks rather
- * than fetching webfonts, so the export renders identically offline (and a
- * headless-browser PDF pass needs no network).
+ * It is a rendering of `assessment.json` and, once written, the Assessment
+ * Context. It is outside the byte-hash gate, so it can change without moving a
+ * digest, but it is pure: equal inputs give equal bytes.
  */
 export interface RenderAssessmentHtmlOptions {
-  /** Document `<title>`; defaults to the protocol name. */
-  title?: string;
+  /** The Assessment Context; without it the page says its Firing Checks and Gaps are not in yet. */
+  context?: AssessmentContext | null;
+  /** Open with the full-page brand cover and print dark: the source of `assessment.pdf`. */
+  cover?: boolean;
 }
 
 export function renderAssessmentHtml(
@@ -47,199 +40,499 @@ export function renderAssessmentHtml(
   model: AssessmentModel,
   options: RenderAssessmentHtmlOptions = {}
 ): string {
-  const title = options.title ?? `Protocol assessment — ${model.protocol.name}`;
-  let body = markdownToHtml(markdown);
+  const context = options.context ?? null;
+  const table = breachTable(model, context);
+  return renderPage({
+    title: `${model.protocol.name} Assessment`,
+    styles: `${ENGINE_STYLES}${options.cover ? COVER_STYLES : ""}`,
+    ...(options.cover ? { theme: "dark" as const, before: coverPage(model) } : {}),
+    body: [
+      ...verdictSection(model, context, table),
+      ...resultsSection(model, table, context),
+      ...breachesSection(context),
+      ...gapsSection(model, context),
+      ...invariantsSection(context),
+      ...scopeSection(context),
+      ...rerunSection(model),
+      engineOutputSection(markdown, model, options.cover === true)
+    ]
+  });
+}
 
-  // Lift the report H1 out of the body and into a dedicated cover page (R2) so
-  // the document opens with the Riptide mark + wordmark, the report title over
-  // on-brand cover art, and the metadata strip — then breaks to the body on the
-  // next page. The H1 is shown once, on the cover.
-  const { cover, body: bodyWithoutH1 } = buildCoverPage(body, model);
-  body = bodyWithoutH1;
+// ---------------------------------------------------------------------------
+// First screen
+// ---------------------------------------------------------------------------
 
-  // Swap the markdown glyph heatmap for a visual one built from the model. The
-  // surface-less correctness shape has no heatmap to swap, so skip it.
-  const heatmap = model.surface ? renderHeatmapHtml(model.surface) : null;
-  const marker = '<h3 class="rt-h3">Failure-rate heatmap</h3>';
-  if (heatmap) {
-    body = replaceFailureHeatmapSection(body, marker, heatmap);
-  }
+const VERDICT_WORDS: Record<AssessmentModel["verdict"]["value"], string> = {
+  ready_to_send: "ready to send",
+  needs_guided_sim: "needs more simulation",
+  needs_campaign_tuning: "holds in part of the tested region",
+  needs_fix: "needs a program fix",
+  blocked: "blocked",
+  unsupported: "not supported"
+};
 
-  // The correctness (surface-less) shape explains *why* there is no heatmap in
-  // the Risk Surface section. Lift that explanation out of the body prose into a
-  // clean callout so a reader sees it as a deliberate note, not a buried
-  // paragraph (R3.3). Cartography reports keep the real heatmap figure untouched.
-  if (!model.surface) {
-    body = calloutRiskSurfaceNote(body);
-  }
-
+function verdictSection(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable): string[] {
+  const broke = table.rows.filter((row) => row.cells.some((cell) => cell.state === "broke"));
+  const swept = table.axes.length > 0;
+  // Each value is markup, already escaped.
+  const facts: Array<[string, string]> = [
+    ...(swept
+      ? ([["Tested", escapeHtml(`${plural(table.values.length, "value")} of ${table.axes.join(" and ")}`)]] as Array<[string, string]>)
+      : []),
+    ["Runs", runsFact(model, table)],
+    ...(context
+      ? ([
+          ["Instructions exercised", ratio(context.coverage.instructions)],
+          ["Not tested", `<a href="#gaps">${plural(context.gaps.length, "Gap")}</a>`]
+        ] as Array<[string, string]>)
+      : []),
+    ["Engine verdict", `${VERDICT_WORDS[model.verdict.value]} (${model.verdict.source})`]
+  ];
   return [
-    "<!DOCTYPE html>",
-    '<html lang="en">',
-    "<head>",
-    '<meta charset="utf-8">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    `<title>${escapeHtml(title)}</title>`,
-    `<style>${STYLES}</style>`,
-    "</head>",
-    '<body class="rt-bg">',
-    '<main class="rt-doc">',
-    cover,
+    `<p class="subject">Assessment of <strong>${escapeHtml(model.protocol.name)}</strong></p>`,
+    ...headline(model, context, table, broke),
+    ...claim(model),
+    ...(broke.length > 0 ? firstReplay(model, context, table, broke[0]!) : []),
+    `<dl class="facts">${facts
+      .map(([term, value]) => `<div><dt>${escapeHtml(term)}</dt><dd>${value}</dd></div>`)
+      .join("")}</dl>`,
+    `<p class="note">This is simulation evidence for the values and seeds listed here, not audit signoff. ` +
+      `A value that is not listed was not tested.</p>`
+  ];
+}
+
+/** The Assessment's own summary, when someone wrote one; the Engine's default restates the region. */
+function claim(model: AssessmentModel): string[] {
+  const text = model.risk_plan.target_claim;
+  return /^Bounded (simulation-evidence|correctness) claim/.test(text) ? [] : [`<p>In the Assessment's words: ${inline(text)}</p>`];
+}
+
+function headline(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable, broke: BreachRow[]): string[] {
+  const oneAxis = table.axes.length === 1;
+  const swept = table.axes.length > 0;
+  if (broke.length > 0) {
+    const first = Math.min(...broke.map((row) => row.cells.findIndex((cell) => cell.state === "broke")));
+    const where = oneAxis ? `, first at ${table.axes[0]} ${table.values[first]!.label}` : "";
+    const title = context
+      ? `${plural(broke.length, "invariant")} broke${where}`
+      : `${plural(broke.length, "invariant")} fired${where}`;
+    return [
+      `<p class="state bad">${context ? "Breach" : "An invariant fired"}</p>`,
+      `<h1>${escapeHtml(title)}</h1>`,
+      `<ul class="lede">${broke.map((row) => `<li>${code(row.invariant)} ${escapeHtml(breakRange(row, table))}</li>`).join("")}</ul>`,
+      ...quietValues(table)
+    ];
+  }
+
+  const failed = model.totals?.invariant_failed_runs ?? 0;
+  if (failed > 0) {
+    return [
+      '<p class="state bad">An invariant fired</p>',
+      `<h1>An invariant fired in ${failed} of ${model.totals!.completed_runs} runs</h1>`,
+      `<p class="lede">This Assessment does not record which one. The table below shows where.</p>`
+    ];
+  }
+
+  const unexpected = model.correctness?.guided_sim;
+  if (unexpected && unexpected.unexpected_errors + unexpected.panics > 0) {
+    return [
+      '<p class="state warn">Needs a look</p>',
+      `<h1>No invariant broke, but ${plural(unexpected.unexpected_errors + unexpected.panics, "transaction")} failed unexpectedly</h1>`,
+      '<p class="lede">The Engine Output at the end of this page names the flows.</p>'
+    ];
+  }
+
+  const everywhere = swept ? ` at all ${table.values.length} tested values` : "";
+  if (context === null) {
+    return [
+      '<p class="state quiet">No invariant fired</p>',
+      `<h1>No invariant fired${everywhere}</h1>`,
+      '<p class="lede">Whether each one could have fired is settled by its Firing Check, which this page does not have yet.</p>'
+    ];
+  }
+  const held = table.rows.filter((row) => row.cells.every((cell) => cell.state === "held"));
+  const rest = table.rows.length - held.length;
+  if (held.length === 0) {
+    return [
+      '<p class="state warn">Inconclusive</p>',
+      "<h1>No invariant could be judged at every tested value</h1>",
+      '<p class="lede">Nothing broke, but this does not show that any invariant held throughout. The table below says where and why.</p>'
+    ];
+  }
+  return [
+    `<p class="state ${rest > 0 ? "warn" : "quiet"}">No Breach</p>`,
+    `<h1>${escapeHtml(`${plural(held.length, "invariant")} held${everywhere}`)}</h1>`,
+    `<p class="lede">Each one was first shown to fire on an injected violation.${
+      rest > 0 ? ` ${plural(rest, "other invariant")} could not be judged; the table below says why.` : ""
+    }</p>`
+  ];
+}
+
+/** `breaks from 90 through 50`, or the values one by one when it held somewhere in between. */
+function breakRange(row: BreachRow, table: BreachTable): string {
+  const at = row.cells.flatMap((cell, index) => (cell.state === "broke" ? [index] : []));
+  if (table.axes.length === 0) return "broke";
+  if (table.axes.length > 1) return `broke at ${at.length} of ${table.values.length} tested values`;
+  const first = at[0]!;
+  const last = at[at.length - 1]!;
+  const label = (index: number) => table.values[index]!.label;
+  if (at.length === 1) return `broke at ${label(first)}`;
+  return last - first + 1 === at.length
+    ? `broke at every tested value from ${label(first)} to ${label(last)}`
+    : `broke at ${at.map(label).join(", ")}`;
+}
+
+function quietValues(table: BreachTable): string[] {
+  if (table.axes.length !== 1) return [];
+  const quiet = table.values.filter((_, index) => table.rows.every((row) => row.cells[index]!.state !== "broke"));
+  if (quiet.length === 0) return ['<p class="lede">Something broke at every tested value.</p>'];
+  return [`<p class="lede">Nothing broke at ${escapeHtml(anyOf(quiet.map((value) => value.label)))}.</p>`];
+}
+
+function firstReplay(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable, row: BreachRow): string[] {
+  const index = row.cells.findIndex((cell) => cell.state === "broke");
+  const command = replayAt(model, context, table, row, index);
+  if (command === null) return [];
+  const where = table.axes.length > 0 ? ` at ${table.axes.length === 1 ? `${table.axes[0]} ` : ""}${table.values[index]!.label}` : "";
+  return [
+    '<section class="first" aria-labelledby="replay">',
+    '<h2 id="replay">Replay the first one</h2>',
+    `<p>${code(row.invariant)}${escapeHtml(where)}. Run this in the folder that holds ${code(".riptide/")}:</p>`,
+    commandBlock(command, `replay ${row.invariant}${where}`),
+    "</section>"
+  ];
+}
+
+/** The replay command for one cell that broke, or null when no seed is recorded for it. */
+function replayAt(
+  model: AssessmentModel,
+  context: AssessmentContext | null,
+  table: BreachTable,
+  row: BreachRow,
+  index: number
+): string | null {
+  const cell = row.cells[index]!;
+  if (cell.state !== "broke" || cell.seed === null) return null;
+  const coordinate = table.values[index]!.coordinate ?? {};
+  // Prefer the Breach the Assessment explains, so its Causal Trace matches the replay.
+  const breach = context?.breaches.find(
+    (entry) =>
+      entry.invariant_id === row.invariant &&
+      table.axes.every((axis) => entry.coordinate?.[axis] === coordinate[axis])
+  );
+  return (
+    breach?.replay_command ??
+    breachReplayCommand(context?.engine_version ?? cliPackageVersion(), cell.seed, coordinate, model.reproduction.flows_per_iteration)
+  );
+}
+
+function runsFact(model: AssessmentModel, table: BreachTable): string {
+  const total = table.values.reduce((sum, value) => sum + value.runs, 0);
+  const stopped = table.values.reduce((sum, value) => sum + value.unfinished_runs, 0);
+  const requested = model.totals?.requested_runs ?? total;
+  if (stopped > 0) return `${total}, of which ${stopped} stopped early`;
+  return requested > total ? `${total} of ${requested} placed` : String(total);
+}
+
+function ratio(exercise: { exercised: string[]; not_exercised: string[] }): string {
+  return `${exercise.exercised.length} of ${exercise.exercised.length + exercise.not_exercised.length}`;
+}
+
+// ---------------------------------------------------------------------------
+// Results per tested value
+// ---------------------------------------------------------------------------
+
+function resultsSection(model: AssessmentModel, table: BreachTable, context: AssessmentContext | null): string[] {
+  if (table.rows.length === 0 && model.surface === null) return [];
+  const named = table.rows.length > 0 && !(context === null && model.value_outcomes === undefined);
+  const heatmap = model.surface && (!named || table.axes.length > 1 || !model.value_outcomes) ? renderHeatmapHtml(model.surface) : "";
+  return [
+    "<h2>Result at each tested value</h2>",
+    ...(named
+      ? table.axes.length > 1
+        ? [valueList(table)]
+        : [
+            ...(model.value_outcomes?.values[0] && table.axes.length === 1
+              ? [`<p class="note">Values of ${code(table.axes[0]!)}, in the order the sweep lists them.</p>`]
+              : []),
+            valueMap(table)
+          ]
+      : []),
+    ...(heatmap ? [heatmap] : []),
+    ...replayList(model, context, table)
+  ];
+}
+
+/** Invariants down, tested values across. The roles keep it a table where the phone layout stacks it. */
+export function valueMapTable(
+  table: Pick<BreachTable, "values" | "axes">,
+  rows: Array<{ invariant: string; cells: Array<{ cls: string; mark: string; detail: string }> }>,
+  caption: string
+): string {
+  const head = table.values
+    .map((value) => `<th scope="col" role="columnheader">${escapeHtml(value.label)}</th>`)
+    .join("");
+  const body = rows
+    .map(
+      (row) =>
+        `<tr role="row"><th scope="row" role="rowheader">${code(row.invariant)}</th>` +
+        row.cells
+          .map(
+            (cell, index) =>
+              `<td role="cell" class="${cell.cls}"><span class="v">${escapeHtml(table.values[index]!.label)}</span>` +
+              `<b>${escapeHtml(cell.mark)}</b>${escapeHtml(cell.detail)}</td>`
+          )
+          .join("") +
+        "</tr>"
+    )
+    .join("\n");
+  return (
+    `<div class="scroll" tabindex="0" role="region" aria-label="${escapeHtml(caption)}">` +
+    `<table class="map" role="table"><caption>${escapeHtml(caption)}</caption>` +
+    `<thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Invariant</th>${head}</tr></thead>` +
+    `<tbody role="rowgroup">\n${body}\n</tbody></table></div>`
+  );
+}
+
+function valueMap(table: BreachTable): string {
+  const rows = table.rows.map((row) => ({
+    invariant: row.invariant,
+    cells: row.cells.map((cell, index) => mapCell(cell, table.values[index]!.runs))
+  }));
+  const reasons = table.rows.flatMap((row) => {
+    const why = new Map<string, string[]>();
+    row.cells.forEach((cell, index) => {
+      if (cell.state === "not-judged") why.set(cell.why, [...(why.get(cell.why) ?? []), table.values[index]!.label]);
+    });
+    return [...why].map(
+      ([reason, labels]) =>
+        `<li>${code(row.invariant)} was not judged${
+          labels.length === table.values.length ? "" : ` at ${escapeHtml(labels.join(", "))}`
+        }: ${escapeHtml(reason)}.</li>`
+    );
+  });
+  return [
+    valueMapTable(table, rows, "Each invariant at each tested value, and in how many runs"),
+    ...(reasons.length > 0 ? [`<ul class="note">${reasons.join("")}</ul>`] : [])
+  ].join("\n");
+}
+
+function mapCell(cell: Cell, runs: number): { cls: string; mark: string; detail: string } {
+  switch (cell.state) {
+    case "broke":
+      return { cls: "c-broke", mark: "Broke", detail: cell.runs === null ? "" : `${cell.runs} of ${runs}` };
+    case "held":
+      return { cls: "c-held", mark: "Held", detail: `${runs} of ${runs}` };
+    case "not-judged":
+      return { cls: "c-none", mark: "Not judged", detail: "" };
+    case "unknown":
+      return { cls: "c-none", mark: "Not recorded", detail: "" };
+  }
+}
+
+/** With several axes a grid per invariant would not fit; list what broke at each combination instead. */
+function valueList(table: BreachTable): string {
+  const rows = table.values
+    .map((value, index) => {
+      const broke = table.rows.flatMap((row) => {
+        const cell = row.cells[index]!;
+        return cell.state === "broke" ? [`${code(row.invariant)} (${escapeHtml(describeCell(cell, value.runs))})`] : [];
+      });
+      const unjudged = table.rows.filter((row) => ["not-judged", "unknown"].includes(row.cells[index]!.state)).length;
+      const cell = broke.length > 0 ? broke.join("<br>") : unjudged > 0 ? `Nothing seen to break; ${unjudged} not judged` : "Nothing broke";
+      return `<tr><th scope="row">${escapeHtml(value.label)}</th><td>${value.runs}</td><td>${cell}</td></tr>`;
+    })
+    .join("\n");
+  return (
+    '<div class="scroll" tabindex="0" role="region" aria-label="What broke at each tested combination"><table>' +
+    "<caption>What broke at each tested combination</caption>" +
+    '<thead><tr><th scope="col">Tested values</th><th scope="col">Runs</th><th scope="col">What broke</th></tr></thead>' +
+    `<tbody>\n${rows}\n</tbody></table></div>`
+  );
+}
+
+function replayList(model: AssessmentModel, context: AssessmentContext | null, table: BreachTable): string[] {
+  if (table.axes.length === 0) return [];
+  const items = table.values.flatMap((value, index) => {
+    const commands = new Map<string, string[]>();
+    for (const row of table.rows) {
+      const command = replayAt(model, context, table, row, index);
+      if (command !== null) commands.set(command, [...(commands.get(command) ?? []), row.invariant]);
+    }
+    return [...commands].map(
+      ([command, invariants]) =>
+        `<h4>${escapeHtml(value.label)}: ${invariants.map(code).join(", ")}</h4>${commandBlock(command, `replay ${value.label}, ${invariants.join(", ")}`)}`
+    );
+  });
+  if (items.length < 2) return [];
+  return [
+    `<details><summary>Replay any value that broke (${plural(items.length, "command")})</summary><div class="in">${items.join("\n")}</div></details>`
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Assessment Context: Breaches, Gaps, invariants, Scope Declaration
+// ---------------------------------------------------------------------------
+
+function breachesSection(context: AssessmentContext | null): string[] {
+  if (context === null || context.breaches.length === 0) return [];
+  return [
+    `<h2>${context.breaches.length === 1 ? "The Breach" : "Breaches"}, step by step</h2>`,
+    ...context.breaches.map((breach) => {
+      const at = Object.entries(breach.coordinate ?? {})
+        .map(([axis, value]) => `${axis} ${value}`)
+        .join(", ");
+      return [
+        '<article class="item">',
+        `<h3>${code(breach.invariant_id)}${at ? ` at ${escapeHtml(at)}` : ""}</h3>`,
+        ...(breach.replay_command
+          ? [commandBlock(breach.replay_command, `replay ${breach.invariant_id}${at ? ` at ${at}` : ""}`)]
+          : []),
+        // Headings inside the trace sit below this Breach's own.
+        markdownToHtml(breach.causal_trace ?? "", 3),
+        "</article>"
+      ].join("\n");
+    })
+  ];
+}
+
+export function gapList(gaps: AssessmentContext["gaps"]): string {
+  return `<ul class="gaps">${gaps
+    .map(
+      (gap) =>
+        `<li><strong>${escapeHtml(gap.subject)}</strong><p>${inline(gap.reason)}</p>` +
+        `<p class="note">To test it: ${inline(gap.unblock)}</p></li>`
+    )
+    .join("\n")}</ul>`;
+}
+
+function gapsSection(model: AssessmentModel, context: AssessmentContext | null): string[] {
+  const title = '<h2 id="gaps">What was not tested</h2>';
+  if (context !== null) {
+    return context.gaps.length > 0
+      ? [title, "<p>Nothing in this Assessment says whether these are safe.</p>", gapList(context.gaps)]
+      : [title, "<p>No Gap is recorded. Values and seeds outside the ones above were still not tested.</p>"];
+  }
+  const limits = [
+    ...model.coverage_statement.blocked.map((row) => `${row.flow} (${row.status}): ${row.notes}`),
+    ...model.risk_plan.known_coverage_limits
+  ];
+  return [
+    title,
+    "<p>This page was rendered from Engine Output alone. The Gaps, Firing Checks and Causal Traces come with the delivered Assessment.</p>",
+    ...(limits.length > 0 ? [`<ul>${limits.map((limit) => `<li>${inline(limit)}</li>`).join("")}</ul>`] : [])
+  ];
+}
+
+const FIRING_CHECK_WORDS = { fired: "fired", "did-not-fire": "did not fire", "not-run": "not run" } as const;
+
+function invariantsSection(context: AssessmentContext | null): string[] {
+  if (context === null || context.invariants.length === 0) return [];
+  const rows = context.invariants
+    .map(
+      (invariant) =>
+        `<tr><th scope="row">${code(invariant.id)}</th><td>${
+          invariant.provenance === "floor" ? `Floor Invariant (${escapeHtml(context.family)})` : "written for this program"
+        }</td><td>${FIRING_CHECK_WORDS[invariant.firing_check]}</td><td>${invariant.outcome === "gap" ? "Gap" : invariant.outcome}</td></tr>`
+    )
+    .join("\n");
+  return [
+    "<h2>Invariants</h2>",
+    "<p>A Firing Check injects a violation to prove the invariant can catch one. Without it, silence counts for nothing.</p>",
+    '<div class="scroll" tabindex="0" role="region" aria-label="Invariants"><table>' +
+      '<thead><tr><th scope="col">Invariant</th><th scope="col">Where it comes from</th><th scope="col">Firing Check</th><th scope="col">Outcome</th></tr></thead>' +
+      `<tbody>\n${rows}\n</tbody></table></div>`
+  ];
+}
+
+export function assumptionList(assumptions: AssessmentContext["scope_declaration"]): string {
+  return `<ul class="gaps">${assumptions
+    .map(
+      (entry) =>
+        `<li>${inline(entry.assumption)}<p class="note">Why: ${inline(entry.reason)}</p>` +
+        `<p class="note">To change it: ${code(entry.override)}</p></li>`
+    )
+    .join("\n")}</ul>`;
+}
+
+function scopeSection(context: AssessmentContext | null): string[] {
+  if (context === null) return [];
+  const names = (values: string[]) => (values.length > 0 ? values.map(code).join(", ") : "none");
+  const { instructions, actors } = context.coverage;
+  return [
+    "<h2>What was assumed and exercised</h2>",
+    `<p>Instructions exercised: ${names(instructions.exercised)}. Not exercised: ${names(instructions.not_exercised)}.</p>`,
+    `<p>Actors exercised: ${names(actors.exercised)}. Not exercised: ${names(actors.not_exercised)}.</p>`,
+    ...(context.scope_declaration.length > 0
+      ? [
+          `<details><summary>${plural(context.scope_declaration.length, "assumption")} made in place of asking (Depth: ${escapeHtml(context.depth)})</summary>` +
+            `<div class="in">${assumptionList(context.scope_declaration)}</div></details>`
+        ]
+      : [])
+  ];
+}
+
+function rerunSection(model: AssessmentModel): string[] {
+  const { commands } = model.reproduction;
+  if (commands.length === 0) return [];
+  return [
+    "<h2>Rerun the whole Assessment</h2>",
+    `<p>In order, in the folder that holds ${code(".riptide/")}:</p>`,
+    ...commands.map((command, index) => commandBlock(command, `rerun step ${index + 1} of ${commands.length}`))
+  ];
+}
+
+function engineOutputSection(markdown: string, model: AssessmentModel, open: boolean): string {
+  let body = markdownToHtml(markdown, 1).replace(/<h2 class="rt-h1">[\s\S]*?<\/h2>\n?/, "");
+  const heatmap = model.surface ? renderHeatmapHtml(model.surface) : "";
+  if (heatmap) body = replaceFailureHeatmapSection(body, heatmap);
+  return [
+    "<h2>Full Engine Output</h2>",
+    `<p class="note">Assessment digest ${code(model.assessment_digest)}</p>`,
+    `<details${open ? " open" : ""}><summary>Everything the Engine recorded</summary><div class="in engine">`,
     body,
-    "</main>",
-    "</body>",
-    "</html>",
-    ""
+    "</div></details>"
   ].join("\n");
 }
 
 // ---------------------------------------------------------------------------
-// Cover page + cover art (R2) — real Riptide logo, title, metadata, topo art
+// Cover page for the PDF
 // ---------------------------------------------------------------------------
 
-/**
- * Build the dedicated cover page from the model and remove the duplicate report
- * H1 from the body. The cover fills the first print page (R2.3): the real
- * Riptide logo lockup, a teal rule, the report title (the `rt-h1` lifted from the
- * body) over the original topographic cover art (R2.2), the
- * one-line claim boundary, and a metadata strip carrying the protocol, verdict,
- * date, and commit (R2.1). It is template-driven, so it renders for any protocol
- * name/verdict and both assessment shapes (R2.4). Returns the cover HTML plus
- * the body with its leading H1 stripped so the title is shown once, on the
- * cover; the body starts on the next page via the `break-after` on `.rt-cover`.
- */
-function buildCoverPage(body: string, model: AssessmentModel): { cover: string; body: string } {
-  const h1Match = body.match(/<h1 class="rt-h1">[\s\S]*?<\/h1>/);
-  const titleHtml = h1Match ? h1Match[0] : `<h1 class="rt-h1">${escapeHtml(`Protocol assessment — ${model.protocol.name}`)}</h1>`;
-  const strippedBody = h1Match ? body.replace(h1Match[0], "").replace(/^\n+/, "") : body;
-
-  const meta: string[] = [
+function coverPage(model: AssessmentModel): string {
+  const meta = [
     metaItem("Protocol", model.protocol.name),
-    metaItem("Verdict", model.verdict.value)
+    metaItem("Verdict", VERDICT_WORDS[model.verdict.value]),
+    ...(model.protocol.assessment_date?.trim() ? [metaItem("Date", model.protocol.assessment_date)] : []),
+    metaItem("Commit", model.protocol.commit?.trim() || "not declared")
   ];
-  if (present(model.protocol.assessment_date)) meta.push(metaItem("Date", model.protocol.assessment_date!));
-  meta.push(metaItem("Commit", present(model.protocol.commit) ? model.protocol.commit! : "not declared"));
-
-  const cover = [
+  const art = readBrandAsset("cover-art.png").toString("base64");
+  return [
     '<section class="rt-cover">',
-    `<div class="rt-cover-art" aria-hidden="true"><img class="rt-cover-art-img" src="${RIPTIDE_COVER_ART}" alt=""></div>`,
+    `<div class="rt-cover-art" aria-hidden="true"><img class="rt-cover-art-img" src="data:image/png;base64,${art}" alt=""></div>`,
     '<div class="rt-cover-inner">',
-    '<div class="rt-cover-head">',
     `<div class="rt-brand">${RIPTIDE_LOGO_SVG}</div>`,
-    '<hr class="rt-cover-rule">',
-    '<p class="rt-cover-kicker"><strong>Riptide</strong> Protocol Assessment</p>',
-    "</div>",
-    '<div class="rt-cover-mid">',
-    titleHtml,
-    '<p class="rt-cover-boundary">Simulation evidence over a declared, fixed-seed region — not audit signoff, formal verification, complete protocol safety, or a mainnet prediction.</p>',
-    "</div>",
-    '<div class="rt-cover-foot">',
+    `<div class="rt-cover-mid"><p class="rt-cover-title">${escapeHtml(model.protocol.name)} Assessment</p>`,
+    '<p class="rt-cover-boundary">Simulation evidence over a declared, fixed-seed region. It is not audit signoff, formal verification or a mainnet prediction.</p></div>',
     `<dl class="rt-cover-meta">${meta.join("")}</dl>`,
-    "</div>",
     "</div>",
     "</section>"
   ].join("\n");
-
-  return { cover, body: strippedBody };
 }
 
 function metaItem(label: string, value: string): string {
   return `<div class="rt-cover-cell"><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`;
 }
 
-function present(value: string | null): boolean {
-  return Boolean(value && value.trim().length > 0);
-}
-
-/**
- * Resolve a vendored brand asset (`cli/assets/brand/<file>`), probing the layouts
- * the module runs from: the source tree (`cli/src/assess` → `../../assets`), the
- * compiled+copied dist (`cli/dist/src/assess` → `../../assets` = `dist/assets`),
- * and a one-up fallback. Mirrors the resolution used by the init catalogs.
- */
-function readBrandAsset(file: string): Buffer {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(here, "..", "..", "..", "assets", "brand", file),
-    path.resolve(here, "..", "..", "assets", "brand", file),
-    path.resolve(here, "..", "assets", "brand", file)
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return readFileSync(candidate);
-  }
-  throw new Error(`brand asset not found: ${file} (looked in ${candidates.join(", ")})`);
-}
-
-/**
- * The real Riptide logo lockup (R1.1): the canonical vector lockup vendored at
- * `cli/assets/brand/riptide-logo.svg`, inlined so it is self-contained and
- * crisp at any size (no remote fetch, no raster). The opaque ink backplate is
- * stripped so the mark + wordmark sit transparently over the cover art, and the
- * fixed width/height are dropped so CSS controls the rendered size. Reading a
- * fixed vendored file makes the inlined markup byte-identical on every render.
- */
-function loadInlineLogoSvg(): string {
-  const raw = readBrandAsset("riptide-logo.svg").toString("utf8").trim();
-  return raw
-    .replace(/<rect width="1200" height="270" fill="#070b11"\/>\s*/, "")
-    .replace(
-      /<svg\b[^>]*>/,
-      '<svg class="rt-logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 270" role="img" aria-label="Riptide">'
-    );
-}
-
-/**
- * The original topographic cover art (R2.1): the teal particle/topographic swirl
- * with the bright focal point, vendored at `cli/assets/brand/cover-art.png` and
- * embedded inline as a deterministic base64 data URI — self-contained, no remote
- * asset. Base64 of a fixed file is byte-identical on every render.
- */
-function loadCoverArtDataUri(): string {
-  const base64 = readBrandAsset("cover-art.png").toString("base64");
-  return `data:image/png;base64,${base64}`;
-}
-
-/** Precomputed once; deterministic, so the cover brand assets are identical every render. */
-const RIPTIDE_LOGO_SVG = loadInlineLogoSvg();
-const RIPTIDE_COVER_ART = loadCoverArtDataUri();
-
-/**
- * Wrap the body of the correctness "Risk Surface" section (the prose explaining
- * that a correctness-dominated assessment has no parameter-failure gradient, so
- * there is no heatmap) in a design-system callout (R3.3). Presentation only: the
- * paragraph HTML is moved verbatim into the callout body, the markdown is never
- * touched, and the section heading stays in place. No-op if the section or its
- * paragraphs are absent, so it is safe across template shapes.
- */
-function calloutRiskSurfaceNote(body: string): string {
-  const marker = '<h2 class="rt-h2">Risk Surface</h2>';
+/** Swap the markdown glyph heatmap for the drawn one; the headings are one level down, inside the Engine Output. */
+function replaceFailureHeatmapSection(body: string, heatmap: string): string {
+  const marker = '<h4 class="rt-h3">Failure-rate heatmap</h4>';
   const start = body.indexOf(marker);
   if (start < 0) return body;
-
   const contentStart = start + marker.length;
-  const nextH2 = body.indexOf('<h2 class="rt-h2">', contentStart);
-  const end = nextH2 < 0 ? body.length : nextH2;
-  const inner = body.slice(contentStart, end).trim();
-  if (!inner.startsWith('<p class="rt-body">')) return body;
-
-  const callout = [
-    '<aside class="rt-callout">',
-    '<p class="rt-callout-title">No risk-surface heatmap</p>',
-    `<div class="rt-callout-body">\n${inner}\n</div>`,
-    "</aside>"
-  ].join("\n");
-  return `${body.slice(0, contentStart)}\n${callout}\n${body.slice(end)}`;
-}
-
-function replaceFailureHeatmapSection(body: string, marker: string, heatmap: string): string {
-  const start = body.indexOf(marker);
-  if (start < 0) return body;
-
-  const contentStart = start + marker.length;
-  const nextH3 = body.indexOf('<h3 class="rt-h3">', contentStart);
-  const nextH2 = body.indexOf('<h2 class="rt-h2">', contentStart);
-  const candidates = [nextH3, nextH2].filter((index) => index >= 0);
-  const end = candidates.length > 0 ? Math.min(...candidates) : body.length;
+  const next = body.slice(contentStart).search(/<h[34] class="rt-h[23]">/);
+  const end = next < 0 ? body.length : contentStart + next;
   return `${body.slice(0, contentStart)}\n${heatmap}\n${body.slice(end)}`;
 }
 
@@ -388,8 +681,10 @@ function formatPercent(rate: number): string {
  * GFM pipe tables, plus inline bold (`**`) and code (`` ` ``). It is not a
  * general markdown engine; it covers exactly what the assessment template
  * produces so the presentation export stays dependency-free and deterministic.
+ * `under` is how many heading levels the result sits below, so a `#` inside a
+ * Causal Trace never outranks the page's own headings.
  */
-export function markdownToHtml(markdown: string): string {
+export function markdownToHtml(markdown: string, under = 0): string {
   const lines = markdown.split("\n");
   const out: string[] = [];
   let index = 0;
@@ -412,7 +707,7 @@ export function markdownToHtml(markdown: string): string {
         index += 1;
       }
       index += 1; // closing fence
-      out.push(`<pre class="rt-code"><code>${code.map(escapeHtml).join("\n")}</code></pre>`);
+      out.push(`<pre class="rt-code" tabindex="0"><code>${code.map(escapeHtml).join("\n")}</code></pre>`);
       continue;
     }
 
@@ -420,7 +715,7 @@ export function markdownToHtml(markdown: string): string {
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
     if (heading) {
       const level = heading[1]!.length;
-      out.push(renderHeading(level, heading[2]!));
+      out.push(renderHeading(level, heading[2]!, under));
       index += 1;
       continue;
     }
@@ -467,9 +762,9 @@ export function markdownToHtml(markdown: string): string {
   return out.join("\n");
 }
 
-function renderHeading(level: number, text: string): string {
+function renderHeading(level: number, text: string, under: number): string {
   const cls = level === 1 ? "rt-h1" : level === 2 ? "rt-h2" : level === 3 ? "rt-h3" : "rt-subhead";
-  const tag = `h${Math.min(level, 4)}`;
+  const tag = `h${Math.min(level + under, 6)}`;
   return `<${tag} class="${cls}">${inline(text)}</${tag}>`;
 }
 
@@ -491,14 +786,14 @@ function isTableSeparator(line: string): boolean {
 function renderTable(rows: string[]): string {
   const header = splitRow(rows[0]!);
   const bodyRows = rows.slice(1);
-  const head = `<tr>${header.map((cellText) => `<th>${inline(cellText)}</th>`).join("")}</tr>`;
+  const head = `<tr>${header.map((cellText) => `<th scope="col">${inline(cellText)}</th>`).join("")}</tr>`;
   const body = bodyRows
     .map((row) => {
       const cells = splitRow(row);
       return `<tr>${cells.map((cellText) => `<td>${inline(cellText)}</td>`).join("")}</tr>`;
     })
     .join("\n");
-  return `<div class="rt-table-wrap"><table class="rt-table">\n<thead>${head}</thead>\n<tbody>\n${body}\n</tbody>\n</table></div>`;
+  return `<div class="scroll"><table class="rt-table">\n<thead>${head}</thead>\n<tbody>\n${body}\n</tbody>\n</table></div>`;
 }
 
 /** Split a pipe-table row into trimmed cells, honoring the renderer's `\|` escape. */
@@ -540,157 +835,56 @@ function inlineCodeToken(token: string): string {
   return token.replace(/\//g, "/<wbr>").replace(/(?<=[A-Za-z0-9])-(?=[A-Za-z0-9])/g, "-<wbr>");
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
 // ---------------------------------------------------------------------------
-// Design-system styles (Riptide tokens; self-contained, no remote assets)
+// Styles this page adds to the shared ones
 // ---------------------------------------------------------------------------
 
-const STYLES = `
-:root{
-  --rt-ink:#070B11;--rt-deep-ocean:#0B141C;--rt-slate-panel:#121A24;--rt-slate-2:#17212E;
-  --rt-slate-line:#1E2A38;--rt-slate-strong:#2A3B4E;--rt-signal-cyan:#22F0E6;--rt-teal:#14B8B6;
-  --rt-off-white:#E6EEF2;--rt-fog:#AEBDCB;--rt-fog-dim:#7A8A99;
-  --rt-pass:#22C55E;--rt-fail:#EF4444;--rt-warn:#F5B041;--rt-orange:#F97316;
-  --rt-font-sans:'Inter',ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif;
-  --rt-font-mono:'IBM Plex Mono',ui-monospace,'JetBrains Mono','SF Mono',Menlo,monospace;
-  /* Comfortable prose measure (R3.1): body text + lists cap here for a readable
-     line length, while section headers, tables, and figures stay full width. */
-  --rt-measure:42em;
-}
-*{box-sizing:border-box;}
-body.rt-bg{margin:0;background:var(--rt-ink);color:var(--rt-fog);font-family:var(--rt-font-sans);
-  font-size:15px;line-height:1.55;-webkit-print-color-adjust:exact;print-color-adjust:exact;}
-.rt-doc{max-width:880px;margin:0 auto;padding:48px 40px 80px;}
-h1.rt-h1{font-size:38px;line-height:1.08;font-weight:600;color:var(--rt-off-white);letter-spacing:-0.01em;
-  margin:0 0 24px;padding-bottom:16px;border-bottom:2px solid var(--rt-teal);}
-/* Cover page (R2): a dedicated first page carrying the brand, title over the
-   art motif, and the metadata strip; it breaks to the body on the next page. */
-.rt-cover{position:relative;overflow:hidden;display:flex;flex-direction:column;
-  min-height:980px;margin:0 0 44px;padding:46px 44px;
-  background:var(--rt-deep-ocean);border:1px solid var(--rt-slate-line);border-radius:16px;}
-.rt-cover-art{position:absolute;inset:0;z-index:0;pointer-events:none;}
-.rt-cover-art-img{display:block;width:100%;height:100%;object-fit:cover;object-position:center;}
-/* Scrim over the topographic art so the title / logo / metadata stay legible
-   (R2.3): darker at the top/bottom edges where the brand + metadata sit, lighter
-   through the middle so the bright focal point still reads. */
+const ENGINE_STYLES = `
+.engine{font-size:15px;}
+.engine h3{font-size:19px;margin-top:36px;}
+.engine h4{font-size:16px;margin-top:24px;}
+.engine table.rt-table{min-width:640px;font-size:13px;}
+.engine li.rt-check{list-style:none;margin-left:-22px;}
+figure.rt-heatmap{margin:0 0 18px;overflow-x:auto;}
+.rt-heatmap figcaption{color:var(--dim);font-size:14px;margin:0 0 8px;}
+table.rt-hm-grid{border-collapse:separate;border-spacing:3px;width:auto;min-width:min(100%,420px);}
+table.rt-hm-grid th,table.rt-hm-grid td{border:0;}
+.rt-hm-corner{color:var(--dim);font-weight:500;}
+.rt-hm-axis{font-family:var(--mono);font-size:13px;white-space:nowrap;}
+.rt-hm-cell{border-radius:5px;text-align:center;min-width:68px;line-height:1.3;}
+.rt-hm-rate{display:block;font-weight:650;}
+.rt-hm-n{display:block;font-size:12px;}
+.rt-hm-b0{color:var(--ok);background:var(--ok-bg);}
+.rt-hm-b1{color:var(--ink);background:color-mix(in srgb,var(--bad-bg) 45%,var(--bg));}
+.rt-hm-b2{color:var(--bad);background:var(--bad-bg);}
+.rt-hm-b3{color:var(--bad);background:var(--bad-bg);box-shadow:inset 0 0 0 1px var(--bad-line);}
+.rt-hm-empty{color:var(--dim);}
+.rt-hm-legend{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;}
+.rt-hm-key{font-size:12px;padding:3px 8px;border-radius:4px;}
+`;
+
+/* The cover fills its own sheet, and Chromium paints the @page background into
+   the margins, so the PDF is dark to every edge. */
+const COVER_STYLES = `
+.rt-cover{position:relative;overflow:hidden;display:flex;min-height:980px;padding:46px 44px;background:#0B141C;}
+.rt-cover-art{position:absolute;inset:0;}
+.rt-cover-art-img{display:block;width:100%;height:100%;object-fit:cover;}
 .rt-cover-art::after{content:"";position:absolute;inset:0;
-  background:linear-gradient(176deg,rgba(7,11,17,0.84) 0%,rgba(7,11,17,0.44) 24%,
-    rgba(7,11,17,0.34) 50%,rgba(7,11,17,0.62) 80%,rgba(7,11,17,0.9) 100%);}
-.rt-cover-inner{position:relative;z-index:1;display:flex;flex-direction:column;flex:1 1 auto;}
-.rt-brand{display:flex;align-items:center;margin:0 0 20px;}
+  background:linear-gradient(176deg,rgba(7,11,17,0.84) 0%,rgba(7,11,17,0.4) 40%,rgba(7,11,17,0.9) 100%);}
+.rt-cover-inner{position:relative;display:flex;flex-direction:column;flex:1;}
 .rt-brand .rt-logo{display:block;height:42px;width:auto;}
-hr.rt-cover-rule{border:none;border-top:1.5px solid var(--rt-teal);margin:0 0 13px;width:60%;max-width:430px;}
-.rt-cover-kicker{margin:0;font-size:15px;letter-spacing:0.01em;color:var(--rt-fog);}
-.rt-cover-kicker strong{color:var(--rt-off-white);font-weight:600;}
-.rt-cover-mid{flex:1 1 auto;display:flex;flex-direction:column;justify-content:center;margin:40px 0;}
-.rt-cover h1.rt-h1{font-size:52px;line-height:1.04;margin:0 0 22px;padding-bottom:0;border-bottom:none;
-  max-width:78%;}
-p.rt-cover-boundary{margin:0;max-width:62%;font-size:14px;line-height:1.55;color:var(--rt-fog);}
-.rt-cover-foot{margin-top:auto;}
+.rt-cover-mid{flex:1;display:flex;flex-direction:column;justify-content:center;}
+p.rt-cover-title{font-size:52px;line-height:1.05;font-weight:650;color:var(--ink);margin:0 0 22px;max-width:12em;}
+p.rt-cover-boundary{max-width:30em;}
 dl.rt-cover-meta{display:flex;flex-wrap:wrap;gap:14px 36px;margin:0;}
-dl.rt-cover-meta .rt-cover-cell{margin:0;}
-dl.rt-cover-meta dt{font-family:var(--rt-font-mono);font-size:10px;letter-spacing:0.16em;text-transform:uppercase;
-  color:var(--rt-fog-dim);margin:0 0 4px;}
-dl.rt-cover-meta dd{margin:0;font-size:14px;font-weight:600;color:var(--rt-off-white);}
-/* Section rhythm (R3.2): a short teal accent rides the left of the H2 rule and a
-   teal tick leads each H3, giving the document a consistent on-palette cadence
-   across pages without a heavy divider system. */
-h2.rt-h2{position:relative;font-size:26px;line-height:1.15;font-weight:600;color:var(--rt-off-white);
-  letter-spacing:-0.01em;margin:52px 0 18px;padding-bottom:9px;border-bottom:1px solid var(--rt-slate-line);}
-h2.rt-h2::after{content:"";position:absolute;left:0;bottom:-1px;width:46px;height:2px;background:var(--rt-teal);}
-h3.rt-h3{position:relative;font-size:19px;font-weight:600;color:var(--rt-off-white);
-  margin:30px 0 12px;padding-left:15px;}
-h3.rt-h3::before{content:"";position:absolute;left:0;top:0.16em;width:3px;height:0.92em;
-  background:var(--rt-teal);border-radius:2px;}
-h4.rt-subhead{font-size:16px;font-weight:600;color:var(--rt-fog);margin:22px 0 10px;}
-p.rt-body{margin:0 0 15px;max-width:var(--rt-measure);}
-strong{color:var(--rt-off-white);font-weight:600;}
-code.rt-ic{font-family:var(--rt-font-mono);font-size:0.88em;color:var(--rt-signal-cyan);
-  background:var(--rt-slate-2);border:1px solid var(--rt-slate-line);border-radius:4px;padding:1px 5px;}
-pre.rt-code{font-family:var(--rt-font-mono);font-size:12px;line-height:1.5;color:var(--rt-off-white);
-  background:var(--rt-slate-2);border:1px solid var(--rt-slate-line);border-radius:8px;
-  padding:14px 16px;overflow-x:auto;margin:0 0 16px;}
-pre.rt-code code{font-family:inherit;}
-/* Kill mono ligatures so '--flag' renders as two hyphens, not an en-dash glyph —
-   reproduction commands copied from the PDF stay copy-correct (R1.4). */
-code.rt-ic,pre.rt-code,pre.rt-code code{font-variant-ligatures:none;
-  font-feature-settings:"liga" 0,"clig" 0,"calt" 0;}
-/* List density (R3.1): give the Scope / Risk Plan bullet walls breathing room —
-   more row spacing and a comfortable measure — without restructuring them. */
-ul.rt-list{margin:0 0 18px;padding-left:22px;max-width:var(--rt-measure);}
-ul.rt-list li{margin:7px 0;padding-left:3px;}
-li.rt-check{list-style:none;margin-left:-22px;padding-left:0;}
-li.rt-check .rt-box{color:var(--rt-teal);font-size:1.05em;}
-/* Correctness "no heatmap" note as a clean callout (R3.3): a slate panel with a
-   teal left accent + dot title, on-palette with the design-system tokens. */
-aside.rt-callout{max-width:var(--rt-measure);margin:0 0 22px;padding:15px 18px;
-  background:var(--rt-slate-panel);border:1px solid var(--rt-slate-line);
-  border-left:3px solid var(--rt-teal);border-radius:10px;}
-.rt-callout-title{display:flex;align-items:center;gap:9px;margin:0 0 9px;
-  font-size:13px;font-weight:600;letter-spacing:0.01em;color:var(--rt-off-white);}
-.rt-callout-title::before{content:"";flex:none;width:7px;height:7px;border-radius:50%;
-  background:var(--rt-teal);}
-.rt-callout-body p.rt-body{max-width:none;}
-.rt-callout-body p.rt-body:last-child{margin-bottom:0;}
-/* Fixed layout shares the page width across columns so a wide table (the
-   7-column Coverage Matrix) never overflows or clips at the right edge; cells
-   wrap long path/command tokens instead of forcing the column wider (R1.1–R1.3). */
-.rt-table-wrap{margin:0 0 18px;}
-table.rt-table{border-collapse:collapse;width:100%;table-layout:fixed;font-size:12px;}
-table.rt-table th{text-align:left;font-weight:600;color:var(--rt-off-white);background:var(--rt-deep-ocean);
-  border:1px solid var(--rt-slate-line);padding:8px 10px;overflow-wrap:anywhere;word-break:break-word;}
-table.rt-table td{border:1px solid var(--rt-slate-line);padding:8px 10px;vertical-align:top;
-  color:var(--rt-fog);overflow-wrap:anywhere;word-break:break-word;}
-/* Inline code in a cell wraps with its column rather than overflowing the page. */
-table.rt-table code.rt-ic{white-space:normal;overflow-wrap:normal;word-break:normal;}
-table.rt-table code.rt-ic .rt-ic-flag{white-space:nowrap;}
-table.rt-table tbody tr:nth-child(even){background:rgba(18,26,36,0.5);}
-.rt-label{font-family:var(--rt-font-mono);font-size:11px;letter-spacing:0.14em;text-transform:uppercase;
-  color:var(--rt-fog-dim);}
-figure.rt-heatmap{margin:0 0 22px;padding:18px;background:var(--rt-slate-panel);
-  border:1px solid var(--rt-slate-line);border-radius:12px;}
-figure.rt-heatmap figcaption{margin-bottom:12px;}
-table.rt-hm-grid{border-collapse:separate;border-spacing:4px;width:100%;}
-.rt-hm-corner{font-family:var(--rt-font-mono);font-size:11px;color:var(--rt-fog-dim);text-align:left;
-  padding:6px 8px;white-space:nowrap;}
-.rt-hm-axis{font-family:var(--rt-font-mono);font-size:11px;color:var(--rt-off-white);
-  background:var(--rt-slate-2);border-radius:6px;padding:6px 8px;text-align:center;white-space:nowrap;}
-.rt-hm-cell{border-radius:6px;padding:8px 6px;text-align:center;min-width:64px;line-height:1.25;}
-.rt-hm-cell .rt-hm-rate{display:block;font-weight:600;font-size:13px;}
-.rt-hm-cell .rt-hm-n{display:block;font-family:var(--rt-font-mono);font-size:10px;opacity:0.75;}
-.rt-hm-n-col{font-family:var(--rt-font-mono);font-size:12px;color:var(--rt-fog);text-align:right;padding:0 10px;}
-.rt-hm-b0{background:var(--rt-pass);color:#07140d;}
-.rt-hm-b1{background:var(--rt-warn);color:#2a1c05;}
-.rt-hm-b2{background:var(--rt-orange);color:#2a1405;}
-.rt-hm-b3{background:var(--rt-fail);color:#2a0b0b;}
-.rt-hm-empty{background:var(--rt-slate-2);color:var(--rt-fog-dim);}
-.rt-hm-legend{display:flex;flex-wrap:wrap;gap:6px;margin-top:14px;}
-.rt-hm-key{font-family:var(--rt-font-mono);font-size:10px;padding:3px 8px;border-radius:999px;}
-/* Full-bleed print geometry (R3): Chromium paints @page background into the
-   sheet margin band, so the default page can keep a real per-page text
-   safe-area while the paper still bleeds ink to every edge. Keep the color
-   literal here: custom properties are less portable in @page rules. The cover
-   uses a zero-margin named page so its topographic art bleeds edge-to-edge. */
+dl.rt-cover-meta dt{font-size:14px;color:var(--dim);}
+dl.rt-cover-meta dd{margin:0;font-weight:600;color:var(--ink);}
 @page{size:letter;margin:16mm 14mm 18mm;background:#070B11;}
 @page rt-cover-page{margin:0;background:#070B11;}
 @media print{
-  .rt-doc{max-width:none;padding:0;}
-  /* No section header orphaned at a page bottom: keep every heading with the
-     content that follows it (R3.5). */
-  h2.rt-h2,h3.rt-h3,h4.rt-subhead{page-break-after:avoid;break-after:avoid;}
-  /* The cover fills its own zero-margin page (full sheet) so the art reaches all
-     four edges, then breaks to the body on page 2; its own padding keeps the
-     mark/title/metadata comfortably off the paper edge (R2.3, R3.2). */
-  .rt-cover{page:rt-cover-page;min-height:277mm;margin:0;padding:30mm 26mm;
-    border:none;border-radius:0;break-after:page;page-break-after:always;}
-  table.rt-table{font-size:11px;}
-  figure.rt-heatmap,pre.rt-code,aside.rt-callout{page-break-inside:avoid;break-inside:avoid;}
-  /* A wide table may span pages, but never split a row across the page break. */
-  table.rt-table tr{page-break-inside:avoid;break-inside:avoid;}}
-`.trim();
+  body{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  .rt-cover{page:rt-cover-page;min-height:277mm;padding:30mm 26mm;break-after:page;}
+  .top{display:none;}
+  main,.top{max-width:none;padding:0;}
+}
+`;

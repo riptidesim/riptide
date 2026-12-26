@@ -56,21 +56,25 @@ export async function loadAssessment(
       next: `render ${label} again with the pinned Engine, ${rerun}`
     });
   }
-  const context = await checkContext(at, problems);
+  const context = await checkContext(at, problems, model?.reproduction?.flows_per_iteration);
   if (problems.length > 0 || model === null || context === null) return { ok: false, problems };
   return { ok: true, assessment: { name: path.basename(dir), label, model, context } };
 }
 
 /**
- * The declared region an Assessment ran: its Depth and what the Engine Output
- * says was swept (axes, bins, seed policy and run budget), or, for a
- * correctness Assessment, how many guided-sim iterations ran.
+ * The declared region an Assessment ran: its Depth, the flow calls each run
+ * made when recorded, and what the Engine Output says was swept (axes, bins,
+ * seed policy and run budget), or, for a correctness Assessment, how many
+ * guided-sim iterations ran.
  */
-export function regionOf({ model, context }: LoadedAssessment): JsonValue {
+export function regionOf({ model, context }: LoadedAssessment): Record<string, JsonValue> {
   const probed = model.coverage_statement.probed;
+  const flows = model.reproduction.flows_per_iteration;
+  const perRun: Record<string, JsonValue> = flows === undefined ? {} : { flows_per_iteration: flows };
   if (probed.kind === "swept-gradient") {
     return {
       depth: context.depth,
+      ...perRun,
       shape: "cartography",
       seed_policy: probed.seed_policy,
       run_budget: probed.run_budget,
@@ -81,11 +85,79 @@ export function regionOf({ model, context }: LoadedAssessment): JsonValue {
       }))
     };
   }
-  return { depth: context.depth, shape: "correctness", iterations: probed.guided_sim?.iterations ?? null };
+  return { depth: context.depth, ...perRun, shape: "correctness", iterations: probed.guided_sim?.iterations ?? null };
 }
 
+/** Whether two Assessments ran one region of one program, which is what a Delta compares. */
 export function sameRegion(a: LoadedAssessment, b: LoadedAssessment): boolean {
-  return canonicalJson(regionOf(a)) === canonicalJson(regionOf(b));
+  return canonicalJson(regionOf(a)) === canonicalJson(regionOf(b)) && programDifference(a, b) === null;
+}
+
+/** What differs between two regions, in words: `Depth: default, then deep`. */
+export function regionDifferences(previous: LoadedAssessment, current: LoadedAssessment): string[] {
+  const before = regionOf(previous);
+  const after = regionOf(current);
+  const words: Record<string, string> = {
+    depth: "Depth",
+    shape: "kind of Assessment",
+    seed_policy: "seeds",
+    run_budget: "number of runs",
+    flows_per_iteration: "flows per run",
+    axes: "tested values",
+    iterations: "number of runs"
+  };
+  const show = (region: Record<string, JsonValue>, field: string): string => {
+    const value = region[field] ?? null;
+    if (value === null) return "not recorded";
+    if (field !== "axes") return String(value);
+    return (current.model.surface && previous.model.surface ? [previous, current] : [])
+      .filter((entry) => (region === before ? entry === previous : entry === current))
+      .flatMap((entry) => entry.model.surface!.axes)
+      .map((axis) => `${axis.name} ${axis.bins.map((bin) => bin.label).join(", ")}`)
+      .join("; ");
+  };
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter((field) => canonicalJson(before[field] ?? null) !== canonicalJson(after[field] ?? null))
+    .map((field) => `${words[field] ?? field}: ${show(before, field)}, then ${show(after, field)}`);
+}
+
+/**
+ * Why two Assessments are not of the same program, or null when they are.
+ * Program ids decide it: one run may load a program the other did not, such as
+ * a new dependency, but each must not have its own. An Assessment from before
+ * ids were recorded is told apart by family and protocol name instead.
+ */
+export function programDifference(previous: LoadedAssessment, current: LoadedAssessment): string | null {
+  const before = programIds(previous);
+  const after = programIds(current);
+  if (before.length > 0 && after.length > 0) {
+    const same = before.every((id) => after.includes(id)) || after.every((id) => before.includes(id));
+    return same ? null : `they ran different programs: ${before.join(", ")}, then ${after.join(", ")}`;
+  }
+  if (previous.context.family !== current.context.family) {
+    return `they are of different families: ${previous.context.family}, then ${current.context.family}`;
+  }
+  const [was, now] = [previous.model.protocol.name, current.model.protocol.name];
+  return was === now ? null : `they name different protocols and record no program id to match: ${was}, then ${now}`;
+}
+
+function programIds({ model }: LoadedAssessment): string[] {
+  return (model.tested?.programs ?? []).map((program) => program.program_id);
+}
+
+/** What moved between the two runs besides their results: `null` when an Assessment does not record it. */
+export function testedChanges(
+  previous: LoadedAssessment,
+  current: LoadedAssessment
+): { program_changed: boolean | null; simulation_changed: boolean | null } {
+  const before = previous.model.tested;
+  const after = current.model.tested;
+  if (!before || !after) return { program_changed: null, simulation_changed: null };
+  const binaries = (tested: typeof before) => canonicalJson(tested.programs as unknown as JsonValue);
+  return {
+    program_changed: before.programs.length > 0 && after.programs.length > 0 ? binaries(before) !== binaries(after) : null,
+    simulation_changed: before.sim_inputs_sha256 !== after.sim_inputs_sha256
+  };
 }
 
 /** Compare two Assessments of the same region. Every list is sorted, so equal inputs give equal bytes. */

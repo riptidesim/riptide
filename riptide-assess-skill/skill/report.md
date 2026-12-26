@@ -361,6 +361,13 @@ section naming it. A failure lists every problem under
 `data.problems`, each with a `code` and a `next` repair; fix them all and
 rerun the gate. Never declare completion on a failing gate.
 
+Once the gate passes, run it again with `--html`: it also writes the output as
+one self-contained page beside the report, `assessment.html` or
+`blocker-report.html`, and names it in `data.html`. The page opens with what
+broke, the first tested value it broke at and its replay command. An
+Out-of-Scope Note has no page (`data.html` is `null`). Never edit the page:
+fix the source and run the gate again.
+
 ### Delivery
 
 Deliver only after `riptide validate` passes. Read the composed
@@ -375,10 +382,11 @@ complete:
    summary; or, when nothing breached, the Firing-Checked invariants that held
    and the structural reason each held.
 4. Gaps, each with its unblock.
-5. On a rerun, the Delta: the previous Assessment, the metrics that moved,
-   the Gaps opened and closed, and the Coverage of new instructions.
-6. Paths: `assessment.md`, `assessment.json`, `assessment-context.json`, the
-   brief, and the evidence pack (`campaign-summary.md`,
+5. On a rerun, the Delta: the previous Assessment, the Breaches added, fixed
+   and unchanged at each tested value (`data.breaches` from `riptide delta`),
+   the metrics that moved, the Gaps opened and closed, and the Coverage of new instructions.
+6. Paths: `assessment.html` first, then `assessment.md`, `assessment.json`,
+   `assessment-context.json`, the brief, and the evidence pack (`campaign-summary.md`,
    `retention-manifest.json`, `retained/`, any `rerun.sh`).
 7. The exact rerun commands, verbatim from the Engine Output's reproduction
    block: every `sim run`, `sim surface` and `assess` invocation with its

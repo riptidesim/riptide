@@ -356,19 +356,35 @@ text output without it is a debugging aid for contributors.
 - **`delta <previous-dir> <current-dir>`**: the deterministic comparison of
   two Assessments of the same declared region, read from both Engine Outputs
   and Assessment Contexts. The region is the Depth plus the swept axes,
-  bins, seed policy and run budget (a correctness Assessment's guided-sim
-  iteration count). `data` is the `delta-cli.v1` result: both directories
+  bins, seed policy, run budget (a correctness Assessment's guided-sim
+  iteration count) and flows per run when recorded. `data` is the `delta-cli.v1` result: both directories
   and digests, the region, and `data.delta`, which the Skill copies verbatim
   into the rerun's Assessment Context: `previous` (the earlier directory's
   name), `metric_moves` (every Engine Output figure and invariant outcome
   that changed, sorted by metric), `gaps_opened`, `gaps_closed` and
-  `new_instructions` (each with whether it was exercised). Failures:
-  `delta_same_assessment`, `delta_assessment_invalid` (with every problem
+  `new_instructions` (each with whether it was exercised). Beside it,
+  `data.breaches` (`breach-comparison.v1`) lists every invariant that broke on
+  either side at each tested value as `added`, `fixed`, `unchanged` or
+  `not_judged`, and `program_changed` / `simulation_changed` say whether the
+  loaded binaries and the sim crate's inputs differ (`null` when not
+  recorded). It reads the Engine Output's `value_outcomes`, which `assess`
+  fills from the run document whose sha256 the surface recorded, when that
+  run is in the root; an Assessment without it falls back to the Breaches its
+  Assessment Context names, and marks what that cannot settle `not_judged`.
+  `--html <file>` also writes the comparison as a page.
+  `--fail-on-added-breach` exits 3 when a Breach was added or a result can no
+  longer be judged. Two Assessments are of the same program when the program
+  ids one run loaded include all of the other's; without ids, when family and
+  protocol name match. Failures: `delta_same_assessment`,
+  `delta_not_an_assessment`, `delta_program_mismatch`, `delta_breach_added`,
+  `delta_breach_not_judged`, `delta_assessment_invalid` (with every problem
   as `data.problems`, including `delta_engine_output_unsupported`), `delta_region_mismatch` (with both regions),
   `delta_failed`.
 - **`validate`**: the gate the Skill runs on whatever it delivers. It
-  recognises the output from the one agent-written file in the directory
-  and reads only. An **Assessment** (`assessment-context.json`, or Engine
+  recognises the output from the one agent-written file in the directory.
+  It reads only, except that `--html` writes `assessment.html` or
+  `blocker-report.html` there once the gate passes: one file with no network
+  requests, outside the byte-hash gate. An **Assessment** (`assessment-context.json`, or Engine
   Output with no sidecar): `assessment.json` still matches its own
   `assessment_digest` (Engine Output is never edited),
   `assessment-context.json` is a valid `assessment-context.v1` Assessment

@@ -54,9 +54,8 @@ starts from what the Workspace already holds.
    `seeds_per_value`) as it was, rerun the Firing Check for every invariant,
    then run the full sweep with the same `riptide sim run` options the
    previous Assessment ran (its `--flows` and any `--seed`) and surface it.
-   `riptide delta` checks the Depth, swept axes, bins, seed policy and run
-   budget (a correctness Assessment's iteration count); keeping `--flows`
-   the same is the Skill's job. A changed region is a new region: it gets no
+   `riptide delta` checks the program, Depth, swept axes, bins, seed policy,
+   run budget (a correctness Assessment's iteration count) and `--flows`. A changed region is a new region: it gets no
    Delta, and the Scope Declaration records the change and why.
 6. **Report into the next name.** Render the Engine Output into the next
    Assessment directory, write its Assessment Context, then compute the
@@ -79,8 +78,26 @@ from `riptide delta` into the new Assessment Context as `"delta"`, verbatim:
 - `new_instructions` — instructions the previous Assessment did not know,
   each with whether this run `exercised` it.
 
-`riptide delta` fails with `delta_region_mismatch` when the two Assessments
-ran different regions; follow its `next` and rerun the previous region, or
+Beside the Delta, `data.breaches` compares the two Assessments invariant by
+invariant at each tested value. Each entry of `changes` is `added`, `fixed`,
+`unchanged` or `not_judged`. `fixed` needs a Firing Check that fired and
+every run at that value finished; without either it is `not_judged`, which is
+neither a fix nor a pass. `data.program_changed` and
+`data.simulation_changed` say what differed between the runs: when the
+simulation changed too, say that a moved result may come from it. Report the
+added Breaches first. `--html <file>` also writes the comparison as one
+self-contained page, such as `.riptide/assessments/002/delta.html`.
+
+When a repo's CI reruns an Assessment, `--fail-on-added-breach` gives it an
+exit status: 0 when no Breach was added, 3 when one was
+(`delta_breach_added`) or when a result can no longer be judged
+(`delta_breach_not_judged`), 1 when the two cannot be compared, 2 when the
+command itself failed.
+
+`riptide delta` fails with `delta_program_mismatch` when the two ran different
+programs, with `delta_not_an_assessment` when a directory holds a Blocker
+Report or an Out-of-Scope Note, and with `delta_region_mismatch` when the two
+Assessments ran different regions; its message names what differs. Follow its `next` and rerun the previous region, or
 deliver the new Assessment as the first of a new region, with no Delta.
 
 The Delta section is required on reruns: when an earlier Assessment in

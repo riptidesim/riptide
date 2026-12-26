@@ -1,12 +1,28 @@
 // `riptide delta <previous-dir> <current-dir>` — the deterministic comparison
 // of two Assessments of the same declared region. The Skill copies `data.delta`
 // into the rerun's Assessment Context; `riptide validate` recomputes it.
+// `data.breaches` beside it says which Breaches were added, fixed or unchanged
+// at each tested value.
 
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { Command } from "commander";
 
-import { computeDelta, loadAssessment, regionOf, sameRegion, type Delta } from "../assess/delta.js";
+import { breachTable, compareBreaches, type BreachComparison } from "../assess/breach-table.js";
+import {
+  computeDelta,
+  loadAssessment,
+  programDifference,
+  regionDifferences,
+  regionOf,
+  sameRegion,
+  testedChanges,
+  type Delta
+} from "../assess/delta.js";
+import { BLOCKER_REPORT_FILE, OUT_OF_SCOPE_NOTE_FILE } from "../assess/outputs.js";
+import { renderDeltaHtml } from "../assess/render-delta-html.js";
 import {
   errorEnvelope,
   oneLineMessage,
@@ -17,7 +33,12 @@ import {
   type CommandIO
 } from "../contract/index.js";
 
+/** The exit code of `--fail-on-added-breach` when the comparison ran and did not come out clean. */
+export const BREACH_ADDED_EXIT_CODE = 3;
+
 export interface DeltaOptions {
+  html?: string;
+  failOnAddedBreach?: boolean;
   json?: boolean;
 }
 
@@ -26,6 +47,12 @@ export function createDeltaCommand(deps: CommandIO = {}): Command {
     .description("Compare an Assessment with the previous Assessment of the same region in the Workspace")
     .argument("<previous-dir>", "Directory of the previous Assessment")
     .argument("<current-dir>", "Directory of the Assessment that reruns its region")
+    .option("--html <file>", "Also write the comparison as one self-contained HTML page")
+    .option(
+      "--fail-on-added-breach",
+      `Exit ${BREACH_ADDED_EXIT_CODE} when a Breach was added, or when a result can no longer be judged; for CI that reruns an Assessment`,
+      false
+    )
     .option("--json", "Emit the result as a command envelope", false)
     .action(async (previous: string, current: string, options: DeltaOptions) => {
       const exitCode = await runDelta(previous, current, options, deps);
@@ -45,10 +72,10 @@ export async function runDelta(
   const currentLabel = labelOf(currentDir);
   const rerun = `then rerun \`riptide delta ${previousLabel} ${currentLabel} --json\``;
 
-  const fail = (error: CommandError, data?: Record<string, unknown>): number => {
+  const fail = (error: CommandError, data?: Record<string, unknown>, exitCode = 1): number => {
     if (options.json) stdout(renderEnvelope(errorEnvelope("delta", error, data)));
     else stderr(`riptide delta: ${error.message}\n  next: ${error.next}\n`);
-    return 1;
+    return exitCode;
   };
 
   try {
@@ -57,6 +84,16 @@ export async function runDelta(
         code: "delta_same_assessment",
         message: `${previousLabel} is compared with itself`,
         next: "pass the previous Assessment's directory first and the rerun's directory second"
+      });
+    }
+
+    for (const [dir, label] of [[previousDir, previousLabel], [currentDir, currentLabel]] as const) {
+      const kind = shortCircuitOutput(path.resolve(cwd, dir));
+      if (kind === null) continue;
+      return fail({
+        code: "delta_not_an_assessment",
+        message: `${label} holds ${kind}, not an Assessment: nothing ran there, so there is no result to compare`,
+        next: `resolve what it names, deliver an Assessment of the same region, ${rerun}`
       });
     }
 
@@ -79,13 +116,23 @@ export async function runDelta(
 
     const before = previous.assessment;
     const after = current.assessment;
+    const otherProgram = programDifference(before, after);
+    if (otherProgram !== null) {
+      return fail({
+        code: "delta_program_mismatch",
+        message: oneLineMessage(`${currentLabel} is not an Assessment of the same program as ${previousLabel}: ${otherProgram}`),
+        next: "compare two Assessments of one program, or deliver this one as the program's first, with no Delta"
+      });
+    }
     if (!sameRegion(before, after)) {
       return fail(
         {
           code: "delta_region_mismatch",
-          message: `${currentLabel} ran a different region from ${previousLabel}; a Delta compares one region only`,
+          message: oneLineMessage(
+            `${currentLabel} ran a different region from ${previousLabel} (${regionDifferences(before, after).join("; ")}); a Delta compares one region only`
+          ),
           next:
-            `rerun the region the previous Assessment declared (its Depth, sweep axes, values and seeds), ` +
+            `rerun the region the previous Assessment declared (its Depth, sweep axes, values, seeds and flows per run), ` +
             `or deliver ${currentLabel} as the first Assessment of a new region, with no Delta`
         },
         { previous_region: regionOf(before), current_region: regionOf(after) }
@@ -93,21 +140,51 @@ export async function runDelta(
     }
 
     const delta = computeDelta(before, after);
-    if (options.json) {
-      stdout(
-        renderEnvelope(
-          successEnvelope("delta", {
-            schema_version: "delta-cli.v1",
-            previous: { assessment_dir: previousLabel, assessment_digest: before.model.assessment_digest },
-            current: { assessment_dir: currentLabel, assessment_digest: after.model.assessment_digest },
-            region: regionOf(after),
-            delta
-          })
-        )
-      );
-    } else {
-      stdout(renderHuman(previousLabel, currentLabel, delta));
+    const table = breachTable(after.model, after.context);
+    const comparison = compareBreaches(breachTable(before.model, before.context), table);
+    const changed = testedChanges(before, after);
+    if (options.html) {
+      const page = renderDeltaHtml({
+        previous: before,
+        current: after,
+        table,
+        comparison,
+        delta,
+        programChanged: changed.program_changed,
+        simulationChanged: changed.simulation_changed
+      });
+      await writeFile(path.resolve(cwd, options.html), page, "utf8");
     }
+    const data = {
+      schema_version: "delta-cli.v1",
+      previous: { assessment_dir: previousLabel, assessment_digest: before.model.assessment_digest },
+      current: { assessment_dir: currentLabel, assessment_digest: after.model.assessment_digest },
+      region: regionOf(after),
+      ...changed,
+      delta,
+      breaches: comparison,
+      ...(options.html ? { html: path.relative(cwd, path.resolve(cwd, options.html)) } : {})
+    };
+    if (!options.json) stdout(renderHuman(previousLabel, currentLabel, delta, comparison));
+
+    const { added, not_judged } = comparison.summary;
+    if (options.failOnAddedBreach && added + not_judged > 0) {
+      const named = comparison.changes
+        .filter((change) => change.change === "added" || change.change === "not_judged")
+        .map((change) => `${change.invariant} at ${change.value} (${change.current})`);
+      return fail(
+        {
+          code: added > 0 ? "delta_breach_added" : "delta_breach_not_judged",
+          message: oneLineMessage(
+            `${added} added and ${not_judged} no longer comparable since ${previousLabel}: ${named.join("; ")}`
+          ),
+          next: "replay each one at its seed with `riptide sim debug`, then fix the program or, if the change is intended, deliver a new Assessment"
+        },
+        data,
+        BREACH_ADDED_EXIT_CODE
+      );
+    }
+    if (options.json) stdout(renderEnvelope(successEnvelope("delta", data)));
     return 0;
   } catch (error) {
     const failure: CommandError = {
@@ -121,10 +198,21 @@ export async function runDelta(
   }
 }
 
-function renderHuman(previous: string, current: string, delta: Delta): string {
+/** The output a directory holds when it is not an Assessment, or null. */
+function shortCircuitOutput(dir: string): string | null {
+  if (existsSync(path.join(dir, BLOCKER_REPORT_FILE))) return "a Blocker Report";
+  if (existsSync(path.join(dir, OUT_OF_SCOPE_NOTE_FILE))) return "an Out-of-Scope Note";
+  return null;
+}
+
+function renderHuman(previous: string, current: string, delta: Delta, { summary, changes }: BreachComparison): string {
   const list = (items: string[]) => (items.length > 0 ? items.join(", ") : "none");
   return [
     `riptide delta: ${previous} → ${current}`,
+    `  breaches: ${summary.added} added, ${summary.fixed} fixed, ${summary.unchanged} unchanged, ${summary.not_judged} not judged`,
+    ...changes
+      .filter((change) => change.change !== "unchanged")
+      .map((change) => `  ${change.change} ${change.invariant} at ${change.value}: ${change.previous} → ${change.current}`),
     ...delta.metric_moves.map(
       (move) => `  ${move.metric}: ${JSON.stringify(move.previous)} → ${JSON.stringify(move.current)}`
     ),

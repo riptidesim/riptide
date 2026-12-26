@@ -166,9 +166,12 @@ every one of them: each writes one envelope to stdout, and on failure its
   the required `assessment.md` sections), an Out-of-Scope
   Note or a Blocker Report, and names it as `data.kind`. Failures list every
   problem under `data.problems`. On a rerun it also requires the Delta.
+  `--html` also writes the page to deliver, named in `data.html`.
 - `riptide delta <previous-assessment-dir> <assessment-dir> --json` — the
   deterministic Delta between two Assessments of the same region, as
-  `data.delta`.
+  `data.delta`, and the Breaches added, fixed and unchanged at each tested
+  value, as `data.breaches`. `--html <file>` writes the comparison as a page;
+  `--fail-on-added-breach` gives CI an exit status.
 
 ## The flow
 

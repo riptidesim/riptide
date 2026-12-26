@@ -6,7 +6,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -131,7 +131,7 @@ export function createAssessCommand(deps: AssessCommandDeps = {}): Command {
       `--verdict <verdict>`,
       `Declared send/readiness verdict (one of: ${ASSESSMENT_VERDICTS.join(", ")}); derived from the campaign when omitted`
     )
-    .option("--html", "Also write a design-system-styled assessment.html presentation export (out of the byte-hash gate)", false)
+    .option("--html", "Also write assessment.html from the Engine Output (out of the byte-hash gate); `riptide validate --html` rewrites it with the Assessment Context", false)
     .option("--pdf", "Also write assessment.pdf rendered from the HTML via a local headless browser (implies --html)", false)
     .option(
       "--brief",
@@ -529,7 +529,14 @@ async function writePresentationExports(
     if (options.pdf) {
       if (browser) {
         const pdfPath = path.join(outDir, ASSESSMENT_PDF_FILE);
-        await htmlToPdf(browser, htmlPath, pdfPath);
+        // The PDF opens with a cover the page does not have, so it prints from its own source.
+        const sourcePath = path.join(outDir, `.${ASSESSMENT_PDF_FILE}.html`);
+        await writeFile(sourcePath, renderAssessmentHtml(markdown, model, { cover: true }), "utf8");
+        try {
+          await htmlToPdf(browser, sourcePath, pdfPath);
+        } finally {
+          await rm(sourcePath, { force: true });
+        }
         out.pdfPath = pdfPath;
       } else {
         out.pdfSkipped = `${noBrowser} assessment.html still rendered.`;
