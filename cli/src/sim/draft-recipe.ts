@@ -22,7 +22,7 @@ type TomlValue = string | number | boolean | TomlValue[] | { [key: string]: Toml
 interface Planned {
   instruction: GenericInstruction;
   plan: ResolvePlan;
-  /** Writable accounts the IDL derives as PDAs: what this step creates. */
+  /** Writable accounts the IDL derives as PDAs: what this step may create. The IDL does not tell creating from changing. */
   creates: string[];
   /** Every account the IDL derives as a PDA, created or not: what later steps can refer to. */
   derives: string[];
@@ -100,7 +100,7 @@ export function draftRecipe(adapter: Adapter, idl: GenericIdl): RecipeDraft {
         const from = choices(account.name);
         decisions.push(
           from.length > 0
-            ? `\`${name}\` takes \`${account.name}\`, which ${from.map((step) => `\`${step}\``).join(" and ")} each create: add the step that creates the one it needs, and bind it to that`
+            ? `\`${name}\` takes \`${account.name}\`, which ${from.map((step) => `\`${step}\``).join(" and ")} may each create: add the step that creates the one it needs, and bind it to that`
             : `\`${name}\` takes \`${account.name}\`, which no drafted step creates: bind it to a fixture, a step's account or an identity`
         );
       }
@@ -132,6 +132,11 @@ export function draftRecipe(adapter: Adapter, idl: GenericIdl): RecipeDraft {
     if (Object.keys(accounts).length > 0) table.accounts = accounts;
     if (Object.keys(args).length > 0) table.args = args;
     if (step.creates.length > 0) table.expect = step.creates.map((account) => ({ account: `@${name}.${account}`, exists: true }));
+    if (step.creates.length > 0) {
+      decisions.push(
+        `${step.creates.map((account) => `\`${account}\``).join(", ")} may be created by \`${name}\`: the IDL lists a writable PDA, created there or only changed. If one is only changed, add the step that creates it before this one`
+      );
+    }
     stepTables.push(table);
   }
 
