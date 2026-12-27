@@ -58,5 +58,19 @@ its repair in `next`.
 
 ### Fixed
 
+- **An interrupted run is never read as a finished one.** Ctrl-C, a kill or a
+  closed terminal stops the simulation that `sim run --out` started, which used
+  to keep running, and removes temporary folders. The run folder then says the
+  run did not finish, and `assess` refuses it with `assess_run_unfinished`
+  instead of assessing another run in the Workspace.
+- **Outputs are written whole.** A kill or a full disk no longer leaves half an
+  `assessment.json`, surface, run document or account snapshot.
+- **Failures name what happened.** A folder that cannot be written, a full
+  disk, a simulation killed by a signal, a missing Rust toolchain, a build out
+  of memory and a PDF the browser did not print each have a message and a
+  `next`. `sim run --json` printed no envelope for the first two.
+- **`sim run --out` no longer succeeds without a result**
+  (`sim_run_result_missing`), and a second run into a folder in use is refused
+  (`sim_run_out_busy`).
 - `riptide delta` no longer rejects an Assessment whose Breach replays with
   `--flows`.

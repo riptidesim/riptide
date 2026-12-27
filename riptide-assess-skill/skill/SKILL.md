@@ -145,6 +145,8 @@ every one of them: each writes one envelope to stdout, and on failure its
   expect) is `sim_setup_failed`: fix the setup it names; it is never a finding.
   A crate whose adapter or IDL changed since it was generated is
   `sim_generated_stale`: run the `sim refresh` its `next` gives, then rerun.
+  A run you stop leaves no result and is not resumed: rerun it, or delete its
+  folder, since `assess` refuses a run that did not finish.
 - `riptide sim debug <sim-dir> --seed <hex> [--at <axis>=<value> ...] [--flows N] --json`
   — replay one iteration with verbose labelled transaction logging, returned
   as `data.log`, plus the `data.parameters`, `data.metrics` and
