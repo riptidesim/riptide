@@ -74,6 +74,29 @@ its repair in `next`.
 
 ### Fixed
 
+- **An interrupted run is never read as a finished one.** Ctrl-C, a kill or a
+  closed terminal stops the simulation that `sim run --out` started, which used
+  to keep running, and removes temporary folders. The run folder then says the
+  run did not finish, and `assess` refuses it with `assess_run_unfinished`
+  instead of assessing another run, or an earlier surface, in the Workspace.
+  `--out` receives the result only once the run has finished; a run refused
+  with `sim_run_inputs_changed` or `sim_run_sources_unknown` used to leave a
+  document there that `assess` accepted.
+- **Outputs are written whole.** A kill or a full disk no longer leaves half an
+  `assessment.json`, surface, run document or account snapshot.
+- **Failures name what happened.** A folder that cannot be written, a full
+  disk, a simulation killed by a signal, a missing Rust toolchain, a build out
+  of memory and a PDF the browser did not print each have a message and a
+  `next`. `sim run --json` printed no envelope for the first two.
+- **`sim run --out` no longer succeeds without a result**: it exits 2 with
+  `sim_run_result_missing`, where it exited 0 with `run: null`. A second run
+  into a folder in use exits 2 with `sim_run_out_busy`.
+- **Two failures of `sim run` and `sim debug` have a new code and exit
+  status.** A simulation killed by a signal exits 128 plus the signal's number
+  (137 for SIGKILL, 139 for a segfault) with `sim_runner_killed`; it exited 1
+  with `sim_runner_failed`. A missing Rust toolchain behind an installed
+  `cargo` exits 2 with `sim_cargo_unavailable`; it exited 1 with
+  `sim_build_failed`.
 - `riptide delta` no longer rejects an Assessment whose Breach replays with
   `--flows`.
 - Every TOML error names its file and line.
