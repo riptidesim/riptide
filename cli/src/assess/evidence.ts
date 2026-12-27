@@ -313,7 +313,12 @@ function failedRuns(cell: Surface["cells"][number]): number {
 function singleRun(model: AssessmentModel): EngineEvidence {
   const run = SingleRunSchema.safeParse(model.correctness?.guided_sim);
   const steps = StepChecksSchema.safeParse(model.scope.step_checks ?? []);
-  if (!run.success || !steps.success) return unreadable("the run", WHOLE_RUN, model);
+  if (!run.success || !steps.success) {
+    const nothing = unreadable("the run", WHOLE_RUN, model);
+    // The Engine writes null for a workspace with no guided-sim run: nothing is damaged.
+    if (model.correctness?.guided_sim !== null || !steps.success || nothing.broken.runs > 0) return nothing;
+    return { ...nothing, unreadable: null, values: nothing.values.map((value) => ({ ...value, blocked: "no guided-sim run was assessed" })) };
+  }
   const { iterations, tx_success, errors, panics } = run.data;
   const stopped = errors + panics;
   const recorded = model.correctness?.guided_sim?.value_outcomes;
