@@ -430,13 +430,14 @@ function anyPriceBeside(model: AssessmentModel, breach: AssessmentContext["breac
     (entry) => entry.invariant === breach.invariant_id && sameCoordinate(entry.coordinate, breach.coordinate ?? {})
   );
   if (found === undefined) return [];
-  const { broke, seeds, sent, unclear, unclear_runs } = found;
+  const { broke, seeds, sent, unclear, unclear_seeds } = found;
   const names = (values: string[]) => joined(values.map(code), ", ");
-  const replayed = seeds.includes(breach.seed) ? ", the one this command replays among them," : ", but not the one this command replays,";
+  const among = (runs: string[]) => (runs.includes(breach.seed) ? ", the one this command replays among them," : "");
+  const replayed = unclear_seeds.includes(breach.seed) ? "" : among(seeds) || ", but not the one this command replays,";
   const sure = html`${seeds.length} of the ${plural(broke, "run")} that broke it here${replayed} also sent ${names(sent)} at any price.`;
-  const maybe = html`${unclear_runs} of the ${plural(broke, "run")} that broke it here may also have sent ${names(unclear)} at any price.`;
+  const maybe = html`${unclear_seeds.length} of the ${plural(broke, "run")} that broke it here${among(unclear_seeds)} may also have sent ${names(unclear)} at any price.`;
   return [
-    html`<p class="note">${joined([...(seeds.length > 0 ? [sure] : []), ...(unclear_runs > 0 ? [maybe] : [])], " ")} This does not show that the Breach needs that call.</p>`
+    html`<p class="note">${joined([...(seeds.length > 0 ? [sure] : []), ...(unclear_seeds.length > 0 ? [maybe] : [])], " ")} This does not show that the Breach needs that call.</p>`
   ];
 }
 

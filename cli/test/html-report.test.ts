@@ -153,14 +153,15 @@ test("html report: a call sent at any price is named, and named beside a Breach 
 });
 
 test("html report: a call is sent at any price only by the personas whose own limit is 0", async () => {
+  const exercisedBy = (actor: string) => (context: Context) => {
+    context.coverage.instructions.exercised = ["borrow", "swap"];
+    context.coverage.actors = { exercised: [actor], not_exercised: [] };
+  };
   // ana's limit is 95 and ben's 0: the adapter names one limit, and each persona fills it in.
   const spec: AssessmentSpec = {
     breaks: { debt_below_max_borrow: [90] },
     anyPrice: [{ instruction: "swap", action: "swap", args: ["min_out"], personas: ["ben"] }],
-    claim: (context) => {
-      context.coverage.instructions.exercised = ["borrow", "swap"];
-      context.coverage.actors = { exercised: ["ana"], not_exercised: [] };
-    }
+    claim: exercisedBy("ana")
   };
   const byAna = prose(await page({ ...spec, sends: () => ({ ok: ["borrow", "swap"], actor: "ana" }) }));
   assert.match(byAna, /No call that landed had a limit the Engine knows by name/);
@@ -168,7 +169,13 @@ test("html report: a call is sent at any price only by the personas whose own li
 
   const unnamed = prose(await page({ ...spec, sends: () => ({ ok: ["borrow", "swap"], actor: null }) }));
   assert.match(unnamed, /May have been sent at any price: swap \(min_out 0 when sent by ben\); the run does not record who sent it\./);
-  assert.match(unnamed, /2 of the 2 runs that broke it here may also have sent swap at any price/);
+  assert.match(unnamed, /2 of the 2 runs that broke it here, the one this command replays among them, may also have sent swap at any price/);
+
+  // The replayed run, the first, does not say who sent its swap; the other one's was ben's.
+  const mixed = prose(
+    await page({ ...spec, sends: (_value, replica) => ({ ok: ["borrow", "swap"], actor: replica === 0 ? null : "ben" }), claim: exercisedBy("ben") })
+  );
+  assert.match(mixed, /1 of the 2 runs that broke it here also sent swap at any price\. 1 of the 2 runs that broke it here, the one this command replays among them, may also have sent swap/);
 });
 
 test("html report: a Blocker Report says nothing ran and what would unblock it", async () => {

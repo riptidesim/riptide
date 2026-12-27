@@ -469,6 +469,12 @@ test("a sim whose adapter sends a slippage limit of 0 says so in its record and 
     "a persona with a limit is not one that sends it at any price"
   );
 
+  assert.deepEqual(
+    await generated(", min_output_amount = 0", (adapter) => adapter.replaceAll("swap_exact_tokens_for_tokens", "Swap-exact-tokens-for-tokens")),
+    swap,
+    "an instruction the adapter spells another way is recorded by its IDL name, which a transaction carries"
+  );
+
   const summary = async (record: object) => {
     const cwd = await tempRepo("any-price-surface");
     await writeGuidedSimWorkspace(cwd, record);

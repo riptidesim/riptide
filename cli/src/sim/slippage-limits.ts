@@ -4,7 +4,7 @@
 import type { Adapter } from "../schemas/adapter.js";
 import { argLeaves, type ArgLeaf } from "./arg-leaves.js";
 import type { GenericIdl } from "./idl.js";
-import { sends, type PersonaDefinition } from "./render-flows.js";
+import { findIdlInstruction, sends, type PersonaDefinition } from "./render-flows.js";
 
 /** What a call hands back, which a `min_` arg sets a limit under. */
 const RECEIVED_WORDS = new Set(["out", "output", "received", "credit"]);
@@ -51,8 +51,8 @@ export interface AnyPriceBreak {
   /** The runs that landed at least one of `sent`, by seed. */
   seeds: string[];
   sent: string[];
-  /** How many of the other runs may have landed one of `unclear`. */
-  unclear_runs: number;
+  /** The other runs that may have landed one of `unclear`, by seed. */
+  unclear_seeds: string[];
   unclear: string[];
 }
 
@@ -62,9 +62,11 @@ export interface AnyPriceBreak {
  * instruction are separate entries.
  */
 export function anyPriceCalls(adapter: Adapter, idl: GenericIdl): AnyPriceCall[] {
-  return Object.entries(adapter.instructions).flatMap(([instruction, mapping]) => {
-    const definition = idl.instructions.find((candidate) => candidate.name === instruction);
+  return Object.entries(adapter.instructions).flatMap(([name, mapping]) => {
+    const definition = findIdlInstruction(idl, name);
     if (!definition) return [];
+    // A transaction carries the IDL's name, however the adapter spells it.
+    const instruction = definition.name;
     const limits = argLeaves(definition.args, idl).filter((arg) => arg.path !== mapping.amount && isSlippageLimit(arg));
     const calls = new Map<string, AnyPriceCall>();
     for (const [id, persona] of Object.entries(adapter.personas)) {

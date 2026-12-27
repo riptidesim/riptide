@@ -720,14 +720,14 @@ export function anyPriceLanded(runDoc: GuidedSimRunDocument, calls: AnyPriceCall
     const coordinate = iteration.parameters ?? {};
     for (const invariant of new Set(iteration.invariant_fires ?? [])) {
       const key = canonicalJson({ invariant, coordinate });
-      const entry = breaks.get(key) ?? { invariant, coordinate, broke: 0, seeds: [], sent: [], unclear_runs: 0, unclear: [] };
+      const entry = breaks.get(key) ?? { invariant, coordinate, broke: 0, seeds: [], sent: [], unclear_seeds: [], unclear: [] };
       const known = run.sent.size > 0;
       breaks.set(key, {
         ...entry,
         broke: entry.broke + 1,
         ...(known ? { seeds: [...entry.seeds, iteration.seed], sent: sorted([...entry.sent, ...run.sent]) } : {}),
         ...(!known && run.unclear.size > 0
-          ? { unclear_runs: entry.unclear_runs + 1, unclear: sorted([...entry.unclear, ...run.unclear]) }
+          ? { unclear_seeds: [...entry.unclear_seeds, iteration.seed], unclear: sorted([...entry.unclear, ...run.unclear]) }
           : {})
       });
     }
@@ -737,7 +737,7 @@ export function anyPriceLanded(runDoc: GuidedSimRunDocument, calls: AnyPriceCall
       .map((call) => ({ ...call, personas: call.personas.filter((persona) => senders.get(call.instruction)?.has(persona)) }))
       .filter((call) => call.personas.length > 0),
     unclear: calls.filter((call) => unnamed.has(call.instruction) && !senders.has(call.instruction)),
-    breaks: [...breaks.values()].filter((entry) => entry.seeds.length > 0 || entry.unclear_runs > 0)
+    breaks: [...breaks.values()].filter((entry) => entry.seeds.length > 0 || entry.unclear_seeds.length > 0)
   };
 }
 

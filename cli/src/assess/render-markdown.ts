@@ -152,11 +152,11 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
       ].join(" "),
       ""
     );
-    for (const { invariant, coordinate, broke, seeds, sent, unclear_runs, unclear: maybe } of breaks) {
+    for (const { invariant, coordinate, broke, seeds, sent, unclear_seeds, unclear: maybe } of breaks) {
       const at = Object.entries(coordinate).map(([axis, value]) => `${axis} ${value}`).join(", ");
       const runs = [
         ...(seeds.length > 0 ? [`${seeds.length} of the ${broke} runs that broke it also sent ${names(sent)}`] : []),
-        ...(unclear_runs > 0 ? [`${unclear_runs} of the ${broke} runs that broke it may also have sent ${names(maybe)}`] : [])
+        ...(unclear_seeds.length > 0 ? [`${unclear_seeds.length} of the ${broke} runs that broke it may also have sent ${names(maybe)}`] : [])
       ];
       lines.push(`- \`${invariant}\`${at ? ` at ${at}` : ""}: ${runs.join("; ")}.`);
     }
