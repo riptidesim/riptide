@@ -14,7 +14,7 @@ its repair in `next`.
   "no_bad_debt" as held, but the run shows it broke at oracle_price 65 in 4 of
   4 runs and at oracle_price 50 in 4 of 4 runs". When the Engine Output does not
   name the invariant: "reports no Breach, but the run shows an invariant broke
-  at …".
+  at …", also when another invariant is a Gap.
 - **A Breach that the run does not show.** `validate_breach_unevidenced`:
   "reports a Breach of invariant "no_bad_debt" at seed … at oracle_price 100,
   but the run shows no invariant broke there". Other endings are "but the run

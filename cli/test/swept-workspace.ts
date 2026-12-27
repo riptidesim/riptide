@@ -68,6 +68,8 @@ export interface AssessmentSpec extends SweepSpec {
   trace?: string;
   /** The surface came from an Engine that did not record which invariant broke at which value. */
   unnamed?: boolean;
+  /** `assess` reads a surface Engine 0.13.0 wrote: it counts the runs that broke at each value and names no invariant. */
+  surfacedBy013?: boolean;
   /** Change the Assessment Context before it is written, as an agent that got it wrong would. */
   claim?: (context: Context) => void;
 }
@@ -270,6 +272,11 @@ export async function rewriteEngineOutput(dir: string, change: (facts: any) => o
 /** Render and compose one Assessment into `.riptide/assessments/<name>`; returns its directory. */
 export async function deliver(cwd: string, name: string, spec: AssessmentSpec = {}): Promise<string> {
   await surface(cwd, spec);
+  if (spec.surfacedBy013) {
+    const file = path.join(cwd, ".riptide", "campaign-summary.json");
+    const { guided_sim_value_outcomes: _named, ...older } = JSON.parse(await readFile(file, "utf8"));
+    await writeFile(file, JSON.stringify(older, null, 2));
+  }
   const dir = `.riptide/assessments/${name}`;
   const engine = cliPackageVersion();
   const input = path.join(cwd, "input.json");

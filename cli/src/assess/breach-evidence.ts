@@ -69,8 +69,10 @@ function checkUnreported(
   }
 
   if (named.size > 0 || context.breaches.length > 0) return;
-  // The one that broke may be the one already named as a Gap.
-  if (context.invariants.some((entry) => entry.outcome === "gap")) return;
+  // An invariant without a Firing Check can only be a Gap. Where that is all of
+  // them, nothing is claimed that the break could contradict.
+  const open = context.invariants.filter((entry) => entry.outcome === "gap" && entry.firing_check !== "fired");
+  if (open.length > 0 && open.length === context.invariants.length) return;
   const breaks = unnamedBreaks(engine);
   if (breaks.length === 0) return;
   problems.push({
@@ -78,7 +80,7 @@ function checkUnreported(
     message: `${ASSESSMENT_CONTEXT_FILE} reports no Breach, but the run shows an invariant broke ${list(breaks)}`,
     next:
       "find the iterations in guided-sim-run.json whose invariant_fires is not empty or whose error says one was violated, report each invariant they name " +
-      `as "breached" and add its Breach, ${rerun}`
+      `as "breached" and add its Breach, a Gap too once its Firing Check fires, ${rerun}`
   });
 }
 
