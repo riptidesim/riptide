@@ -1389,3 +1389,77 @@ test("a data account only another account's field names is a guess, and its vaul
   assert.equal(slotOf(json, "close", "vault")!.guess, true);
   assert.equal(toml.accounts!.market!.kind, "shared");
 });
+
+test("an account is declared only if everything it rests on is", async () => {
+  const LEDGER = "#[account(mut, address = position.ledger)]\n    pub ledger: Account<'info, Ledger>,";
+  const OF_POOL = "token::mint = pool.usdc, token::authority = pool";
+  const vault = (constraints: string) => `#[account(mut, ${constraints})]\n    ${VAULT_FIELD}`;
+  const mint = (constraints: string) => `#[account(${constraints})]\n    pub mint: Account<'info, Mint>,`;
+  const BOOK = "pub book: Account<'info, Book>,";
+  const bookOf = seededBy('b"book", ledger.key().as_ref()', BOOK);
+  const GUESS = { guess: true, basis: /./ };
+  const DECLARED = { guess: false, basis: /./ };
+  // Computed from the ledger, whichever that is.
+  const DERIVED = { guess: false, basis: /^PDA seeds in the IDL$/ };
+  const named = { guess: true, basis: /`ledger` is itself a guess to check/ };
+  const positions = { unmapped: /at `position\.vault`, and `position` is the actor's own/ };
+  type Expected = { guess: boolean; basis: RegExp } | { unmapped: RegExp };
+  const cases: Array<[string, string[], Record<string, Expected>, Array<{ name: string }>?, object[]?]> = [
+    ["P1 named by the ledger, which holds it", [LEDGER, vault("address = ledger.vault, token::mint = ledger.mint, token::authority = ledger")], { ledger: GUESS, vault: GUESS }],
+    ["P2 named by the ledger, the pool holds it", [LEDGER, vault(`address = ledger.vault, ${OF_POOL}`)], { ledger: GUESS, vault: named }],
+    ["P3 seeded by the ledger", [LEDGER, vault(`seeds = [b"v", ledger.key().as_ref()], bump, ${OF_POOL}`)], { ledger: GUESS, vault: named }],
+    ["P4 the ledger's associated account", [LEDGER, vault("associated_token::mint = pool.usdc, associated_token::authority = ledger")], { ledger: GUESS, vault: GUESS }],
+    ["P5 only its authority is the ledger", [LEDGER, vault("token::mint = pool.usdc, token::authority = ledger")], { ledger: GUESS, vault: GUESS }],
+    ["P6 a mint the ledger names", [LEDGER, mint("address = ledger.mint")], { ledger: GUESS, mint: named }],
+    ["P7 a data account seeded by the ledger", [LEDGER, bookOf], { ledger: GUESS, book: GUESS }],
+    ["P7 the same, seeded in the IDL", [LEDGER, BOOK], { ledger: GUESS, book: DERIVED }, [pda("book", seed("book"), key("ledger"))]],
+    ["P8 the vault of an account seeded by the ledger", [LEDGER, bookOf, vault("address = book.vault, token::mint = pool.usdc, token::authority = book")], { book: GUESS, vault: GUESS }],
+    ["P8 the same, seeded in the IDL, the pool holds it", [LEDGER, BOOK, vault(`address = book.vault, ${OF_POOL}`)], { vault: { guess: true, basis: /`book` is itself a guess to check/ } }, [pda("book", seed("book"), key("ledger"))]],
+    ["P9 the actor's own position names it too", [LEDGER, vault(`address = ledger.vault, constraint = position.vault == vault.key(), ${OF_POOL}`)], { vault: positions }],
+    ["P10 the same, the other way round", [LEDGER, vault(`address = position.vault, constraint = ledger.vault == vault.key(), ${OF_POOL}`)], { vault: positions }],
+    ["P11 a ledger that stores its owner", [LEDGER, vault(`address = ledger.vault, ${OF_POOL}`)], { ledger: { unmapped: /stores its `trader`/ }, vault: { unmapped: /nothing declares whose `ledger` is/ } }, [], [{ name: "trader", type: "pubkey" }]],
+    ["P12 has_one on the ledger", [LEDGER.replace("address = position.ledger", "constraint = position.ledger == ledger.key(), has_one = vault"), vault(OF_POOL)], { ledger: GUESS, vault: named }],
+    ["P13 only the position names it", [vault(`address = position.vault, ${OF_POOL}`)], { vault: positions }],
+    ["P14 a ledger seeded by the actor", [seededBy('b"l", owner.key().as_ref()', "pub ledger: Account<'info, Ledger>,"), vault(`address = ledger.vault, ${OF_POOL}`)], { ledger: { unmapped: /seeded by `owner`/ }, vault: { unmapped: /nothing declares whose `ledger` is/ } }],
+    ["a declared account names it too", [LEDGER, vault(`address = pool.vault, constraint = ledger.vault == vault.key(), ${OF_POOL}`)], { ledger: GUESS, vault: DECLARED }]
+  ];
+  for (const [what, fields, expected, pdas = [], stored = []] of cases) {
+    const body = fields.join("\n    ");
+    const slots = ["ledger", "book", "vault", "mint"].filter((slot) => body.includes(`pub ${slot}:`));
+    const { json } = await init(
+      {
+        instructions: [
+          {
+            name: "deposit",
+            discriminator: [1],
+            accounts: [
+              { name: "owner", signer: true },
+              pda("pool", seed("pool")),
+              pda("position", seed("position"), key("owner")),
+              ...slots.map((slot) => pdas.find(({ name }) => name === slot) ?? { name: slot, writable: true }),
+              { name: "token_program" }
+            ],
+            args: [u64("amount")]
+          }
+        ],
+        accounts: ["Pool", "Position", "Ledger", "Book"].map((name) => ({ name, discriminator: DISCRIMINATOR })),
+        types: [
+          { name: "Pool", type: { kind: "struct", fields: [{ name: "usdc", type: "pubkey" }, { name: "vault", type: "pubkey" }] } },
+          { name: "Position", type: { kind: "struct", fields: ["owner", "ledger", "vault"].map((name) => ({ name, type: "pubkey" })) } },
+          { name: "Ledger", type: { kind: "struct", fields: [...stored, { name: "mint", type: "pubkey" }, { name: "vault", type: "pubkey" }, u64("total")] } },
+          { name: "Book", type: { kind: "struct", fields: [{ name: "vault", type: "pubkey" }, u64("total")] } }
+        ]
+      },
+      `pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> { Ok(()) }\n#[derive(Accounts)]\npub struct Deposit<'info> {\n    pub owner: Signer<'info>,\n    ${MAIN_POOL_FIELD}\n    ${seededBy('b"position", owner.key().as_ref()', "pub position: Account<'info, Position>,")}\n    ${body}\n    pub token_program: Program<'info, Token>,\n}`
+    );
+    for (const [slot, how] of Object.entries(expected)) {
+      if ("unmapped" in how) {
+        assert.match(unmapped(json, "deposit").reason, how.unmapped, `${what}: ${slot}`);
+        continue;
+      }
+      const account = slotOf(json, "deposit", slot);
+      assert.equal(account?.guess, how.guess, `${what}: ${slot}`);
+      assert.match(account!.basis, how.basis, `${what}: ${slot}`);
+    }
+  }
+});
