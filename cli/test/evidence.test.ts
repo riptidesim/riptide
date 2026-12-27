@@ -152,6 +152,38 @@ test("evidence: totals and a surface that show a break no result names are not h
   assert.match(contradicted.gate.error.message, /reports no Breach, but the run shows an invariant broke at oracle_price 80 in 2 of 2 runs/);
 });
 
+test("evidence: a break the totals count is shown and refused by the gate though the sweep's own record cannot be read", async () => {
+  const silent: AssessmentSpec = {
+    breaks: { [LTV]: [80] },
+    claim: (context) => {
+      context.breaches = [];
+      for (const entry of context.invariants) entry.outcome = "held";
+    }
+  };
+  const damage: Record<string, (facts: any) => void> = {
+    "a bin without its label": (facts) => delete facts.surface.axes[0].bins[1].label,
+    "a cell without its run count": (facts) => delete facts.surface.cells[0].run_count,
+    "a cell on no axis": (facts) => (facts.surface.cells[0].coords = []),
+    "a cell without its run count, and a total missing": (facts) => {
+      delete facts.surface.cells[0].run_count;
+      delete facts.totals.passed_runs;
+    }
+  };
+  for (const [what, edit] of Object.entries(damage)) {
+    const { title, state, exitCode, gate } = await judged({}, silent, {
+      after: (facts) => {
+        edit(facts);
+        return facts;
+      }
+    });
+    assert.equal(state, "An invariant fired", what);
+    assert.match(title, /^An invariant fired in 2 of \d+ runs$/, what);
+    assert.equal(exitCode, 3, what);
+    assert.equal(gate.ok, false, what);
+    assert.match(gate.error.message, /reports no Breach, but the run shows an invariant broke in 2 of \d+ runs/, what);
+  }
+});
+
 test("evidence: a record that lost a field or a value is not held", async () => {
   const lost: Record<string, (facts: any) => void> = {
     "no missing_runs": (facts) => delete facts.value_outcomes.missing_runs,
@@ -388,6 +420,8 @@ test("evidence: removing or changing any one field never makes a result more fav
           const now = table({ ...assessment, [part]: copy });
           const { held, clear } = favourable(now);
           const where = `${name}: ${part}.${what}`;
+          const counted = part === "model" ? (copy as any).totals?.invariant_failed_runs : 0;
+          if (Number.isInteger(counted) && counted > 0) assert.ok(now.broken.runs > 0, `${where} hides the ${counted} runs the totals count as broken`);
           tried += 1;
           for (const cell of held) assert.ok(base.held.has(cell) || (!lists && !known.includes(cell.split(" #")[0]!)), `${where} makes ${cell} held`);
           assert.ok(base.clear || !clear, `${where} makes the whole Assessment held`);
