@@ -315,7 +315,10 @@ test("a floor the program refuses at zero is left to the developer; one it only 
     "require!(min_assets_out >= ctx.accounts.vault_state.minimum, BankError::NoFloor);",
     "require!(ctx.accounts.vault_state.minimum <= min_assets_out, BankError::NoFloor);",
     "require_gte!(min_assets_out, ctx.accounts.vault_state.minimum);",
-    "if min_assets_out < ctx.accounts.vault_state.minimum { return err!(BankError::NoFloor); }"
+    "if min_assets_out < ctx.accounts.vault_state.minimum { return err!(BankError::NoFloor); }",
+    "if ctx.accounts.vault_state.minimum > min_assets_out { return Err(BankError::NoFloor.into()); }",
+    "if paused || min_assets_out < ctx.accounts.vault_state.minimum { return err!(BankError::NoFloor); }",
+    'if min_assets_out < ctx.accounts.vault_state.minimum { msg!("too low"); return err!(BankError::NoFloor); }'
   ]) {
     const { json } = await init(BANK_IDL, withBody(refusal));
     assert.match(unmapped(json, "redeem").next, /min_assets_out = <u64>/, refusal);
@@ -326,6 +329,7 @@ test("a floor the program refuses at zero is left to the developer; one it only 
     "if min_assets_out > 0 { check_floor()?; }",
     "require!(assets >= min_assets_out, BankError::Slippage);",
     "require_gte!(assets, min_assets_out);",
+    "if paused || min_assets_out > assets { return err!(BankError::NoFloor); }",
     "if assets < min_assets_out { return err!(BankError::Slippage); }"
   ]) {
     const { json } = await init(BANK_IDL, withBody(allowed));

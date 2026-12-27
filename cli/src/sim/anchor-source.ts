@@ -337,9 +337,15 @@ function refusedZeros(source: string): string[] {
       ...check[1]!.matchAll(/<=?\s*(?:\w+\s*\.\s*)*(\w+)/g)
     ]),
     ...source.matchAll(/\brequire_(?:gte?!\s*\(\s*(?:\w+\s*\.\s*)*(\w+)\s*,|neq!\s*\(\s*(?:\w+\s*\.\s*)*(\w+)\s*,\s*0\b)/g),
-    ...source.matchAll(/\bif\s+(?:\w+\s*\.\s*)*(\w+)\s*(?:==\s*0|<=?[^{;]*)\s*\{\s*(?:return\s+)?(?:Err\b|err!)/g)
   ];
-  return checks.map((check) => check[1] ?? check[2]!);
+  const refusals = [...source.matchAll(/\bif\s+([^{;]+)\{\s*(?:msg!\s*\([^;]*\)\s*;\s*)*(?:return\s+)?(?:Err\b|err!)/g)].flatMap(([, condition]) =>
+    condition!.split(/\|\||&&/).flatMap((part) => {
+      const [, left, comparison, right] = /^([^=<>!]+)(==|<=?|>=?)([^=<>]+)$/.exec(unwrapped(part)) ?? [];
+      const least = comparison === "==" ? (right!.trim() === "0" ? left : undefined) : comparison?.startsWith("<") ? left : right;
+      return /^(?:\w+\s*\.\s*)*(\w+)$/.exec(least?.trim() ?? "")?.[1] ?? [];
+    })
+  );
+  return [...checks.map((check) => check[1] ?? check[2]!), ...refusals];
 }
 
 function structNodes(struct: string, definitions: ReadonlyMap<string, StructDefinition[]>, depth: number): AccountNode<StructField>[] {
