@@ -261,14 +261,21 @@ function requiredEquals(source: string): [string, string][] {
     .filter(([name, field]) => field.includes(".") && !field.startsWith("args.") && !/^\d/.test(name));
 }
 
-/** `require!(x > 0)`, `require_gt!(x, 0)` and `if x == 0 { return Err(..) }`; `if x > 0 { .. }` refuses nothing. */
+/**
+ * Names the program refuses at 0, or below a minimum of its own that may be
+ * above 0: `require!(x > 0)`, `require_gte!(x, pool.minimum)` and
+ * `if x < pool.minimum { return Err(..) }`. `if x > 0 { .. }` refuses nothing.
+ */
 function refusedZeros(source: string): string[] {
   const checks = [
-    ...[...source.matchAll(/\brequire!\s*\(([^;]*);/g)].flatMap((check) => [...check[1]!.matchAll(/(\w+)\s*(?:>|!=)\s*0\b/g)]),
-    ...source.matchAll(/\brequire_(?:gt|neq)!\s*\(\s*(?:\w+\s*\.\s*)*(\w+)\s*,\s*0\b/g),
-    ...source.matchAll(/\bif\s+(?:\w+\s*\.\s*)*(\w+)\s*==\s*0\s*\{\s*(?:return\s+)?(?:Err\b|err!)/g)
+    ...[...source.matchAll(/\brequire!\s*\(([^;]*);/g)].flatMap((check) => [
+      ...check[1]!.matchAll(/(\w+)\s*(?:>=?|!=\s*0\b)/g),
+      ...check[1]!.matchAll(/<=?\s*(?:\w+\s*\.\s*)*(\w+)/g)
+    ]),
+    ...source.matchAll(/\brequire_(?:gte?!\s*\(\s*(?:\w+\s*\.\s*)*(\w+)\s*,|neq!\s*\(\s*(?:\w+\s*\.\s*)*(\w+)\s*,\s*0\b)/g),
+    ...source.matchAll(/\bif\s+(?:\w+\s*\.\s*)*(\w+)\s*(?:==\s*0|<=?[^{;]*)\s*\{\s*(?:return\s+)?(?:Err\b|err!)/g)
   ];
-  return checks.map((check) => check[1]!);
+  return checks.map((check) => check[1] ?? check[2]!);
 }
 
 function structNodes(struct: string, definitions: ReadonlyMap<string, StructDefinition[]>, depth: number): AccountNode<StructField>[] {

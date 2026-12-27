@@ -304,15 +304,27 @@ test("a floor the program refuses at zero is left to the developer; one it only 
   for (const refusal of [
     "require!(min_assets_out > 0, BankError::NoFloor);",
     "require_gt!(min_assets_out, 0, BankError::NoFloor);",
-    "if min_assets_out == 0 { return err!(BankError::NoFloor); }"
+    "if min_assets_out == 0 { return err!(BankError::NoFloor); }",
+    // A floor under the floor: 0 is refused wherever the stored minimum is above it.
+    "require!(min_assets_out >= ctx.accounts.vault_state.minimum, BankError::NoFloor);",
+    "require!(ctx.accounts.vault_state.minimum <= min_assets_out, BankError::NoFloor);",
+    "require_gte!(min_assets_out, ctx.accounts.vault_state.minimum);",
+    "if min_assets_out < ctx.accounts.vault_state.minimum { return err!(BankError::NoFloor); }"
   ]) {
     const { json } = await init(BANK_IDL, withBody(refusal));
     assert.match(unmapped(json, "redeem").next, /min_assets_out = <u64>/, refusal);
   }
   const stored = await init(BANK_IDL, withBody("require_eq!(min_assets_out, ctx.accounts.vault_state.minimum);"));
   assert.match(unmapped(stored.json, "redeem").next, /hand-authored flow.*`min_assets_out` must equal `vault_state\.minimum`/);
-  const { json } = await init(BANK_IDL, withBody("if min_assets_out > 0 { check_floor()?; }"));
-  assert.ok(json.mapped_instructions.includes("redeem"));
+  for (const allowed of [
+    "if min_assets_out > 0 { check_floor()?; }",
+    "require!(assets >= min_assets_out, BankError::Slippage);",
+    "require_gte!(assets, min_assets_out);",
+    "if assets < min_assets_out { return err!(BankError::Slippage); }"
+  ]) {
+    const { json } = await init(BANK_IDL, withBody(allowed));
+    assert.ok(json.mapped_instructions.includes("redeem"), allowed);
+  }
 });
 
 test("a minimum that is a rate or a deposit size is never sent as 0", async () => {
