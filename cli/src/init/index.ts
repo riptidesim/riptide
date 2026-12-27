@@ -419,7 +419,7 @@ export async function scaffold(options: ScaffoldOptions): Promise<ScaffoldResult
     // The header states readiness's verdict on the file, so it is judged first;
     // only comments change between the two writes.
     await writeFile(file, rendered.body([]), "utf8");
-    const readiness = await adapterReadiness(name, file);
+    const readiness = await adapterReadiness(name, file, cwd);
     await writeFile(file, rendered.body(readinessComment(readiness)), "utf8");
     adapters.push({ programName: name, path: adapterRel, ...rendered.summary, readiness });
     created.push(adapterRel);

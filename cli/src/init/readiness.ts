@@ -2,6 +2,8 @@
 // the check `riptide readiness` runs on it, plus whether `sim generate` could
 // create its tick-0 state. init never claims more than these two agree on.
 
+import path from "node:path";
+
 import { loadAdapter } from "../adapter/resolve.js";
 import { checkAdapter } from "../health/index.js";
 import { resolveAdapterRuntime, resolveRuntimePath } from "../schemas/adapter.js";
@@ -17,7 +19,7 @@ export interface AdapterReadiness {
    * it passes and `sim generate` derives the whole tick-0 state.
    */
   status: "rejected" | "needs_setup" | "ready";
-  /** Why it is rejected, as readiness words it. */
+  /** Why it is rejected, as readiness words it, with paths from the workspace: people commit the adapter. */
   findings: string[];
   /** Accounts and signers `sim generate` will report in `setup-gaps.json`. */
   setupGaps: number;
@@ -30,13 +32,14 @@ const SETUP_NEXT =
   "run `riptide sim generate --json`, then create each account in its `setup-gaps.json` at tick 0";
 const READY_NEXT = "run `riptide sim generate --json`";
 
-export async function adapterReadiness(name: string, adapterPath: string): Promise<AdapterReadiness> {
+export async function adapterReadiness(name: string, adapterPath: string, workspace: string): Promise<AdapterReadiness> {
   const health = await checkAdapter({ name, path: adapterPath, source: "user-repo-riptide-dir" });
   if (health.load === "fail" || health.lint === "fail") {
     const failed = (health.findings ?? []).filter((finding) => finding.level === "fail");
+    const findings = failed.length > 0 ? failed.map((finding) => finding.message) : [health.note ?? "the adapter does not load"];
     return {
       status: "rejected",
-      findings: failed.length > 0 ? failed.map((finding) => finding.message) : [health.note ?? "the adapter does not load"],
+      findings: findings.map((finding) => finding.replaceAll(`${workspace}${path.sep}`, "")),
       setupGaps: 0,
       next: health.load === "fail" && health.hint && !health.note?.startsWith("validation failed") ? health.hint : REJECTED_NEXT
     };

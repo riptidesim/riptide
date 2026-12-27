@@ -1548,3 +1548,14 @@ test("what an account is in one instruction says nothing about its name in anoth
     assert.match(unmapped(json, "stake").reason, /`book`/, names.join());
   }
 });
+
+test("a rejected adapter does not quote the folder it was made in", async () => {
+  const { cwd, body, json } = await init({
+    instructions: [{ name: "touch", discriminator: [1], accounts: [{ name: "owner", signer: true }, { name: "pool", writable: true }, { name: "anything" }], args: [u64("amount")] }],
+    accounts: [{ name: "Pool", discriminator: DISCRIMINATOR }],
+    types: [{ name: "Pool", type: { kind: "struct", fields: [u64("total")] } }]
+  });
+  assert.equal(json.readiness.status, "rejected");
+  assert.ok(![body, ...json.readiness.findings].some((text) => text.includes(cwd)), body.slice(0, 900));
+  assert.match(body, /validation failed: \.riptide\/adapters\/bank\.toml: /);
+});
