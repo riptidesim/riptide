@@ -1,5 +1,5 @@
 import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
-import type { AnyPriceCall } from "../sim/slippage-limits.js";
+import type { AnyPriceBreak, AnyPriceCall } from "../sim/slippage-limits.js";
 import type { JsonValue } from "../state-pack/json.js";
 
 import type { JsonScalar, RetentionLabel } from "./schema.js";
@@ -170,6 +170,12 @@ export interface CampaignSummaryJson {
    * Empty when there are none; absent when the crate's record does not say.
    */
   guided_sim_any_price?: AnyPriceCall[];
+  /**
+   * Additive, optional: at each value where an invariant broke, how many of the
+   * runs that broke it also landed one of those instructions. Present with
+   * `guided_sim_any_price` when the run names the instructions it sent.
+   */
+  guided_sim_any_price_breaks?: AnyPriceBreak[];
   /**
    * Additive, optional: the transactions the program refused that the sim did
    * not declare as expected, grouped by instruction and error. Absent when

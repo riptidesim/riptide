@@ -22,6 +22,7 @@ import {
   RIPTIDE_LOGO,
   trusted
 } from "./html-page.js";
+import { sameCoordinate } from "./evidence.js";
 import type { AssessmentModel } from "./model.js";
 
 /**
@@ -55,10 +56,10 @@ export function renderAssessmentHtml(
     body: [
       ...verdictSection(model, context, table),
       ...resultsSection(model, table, context),
-      ...breachesSection(context),
+      ...breachesSection(model, context),
       ...gapsSection(model, context),
       ...invariantsSection(context, table),
-      ...scopeSection(context),
+      ...scopeSection(model, context),
       ...rerunSection(model),
       engineOutputSection(markdown, model, options.cover === true)
     ]
@@ -401,7 +402,7 @@ function replayList(model: AssessmentModel, context: AssessmentContext | null, t
 // Assessment Context: Breaches, Gaps, invariants, Scope Declaration
 // ---------------------------------------------------------------------------
 
-function breachesSection(context: AssessmentContext | null): Markup[] {
+function breachesSection(model: AssessmentModel, context: AssessmentContext | null): Markup[] {
   if (context === null || context.breaches.length === 0) return [];
   return [
     html`<h2>${context.breaches.length === 1 ? "The Breach" : "Breaches"}, step by step</h2>`,
@@ -414,12 +415,33 @@ function breachesSection(context: AssessmentContext | null): Markup[] {
         html`<article class="item">`,
         html`<h3>${code(breach.invariant_id)}${where}</h3>`,
         ...(breach.replay_command ? [commandBlock(breach.replay_command, `replay ${breach.invariant_id}${where}`)] : []),
+        ...anyPriceBeside(model, breach),
         // Headings inside the trace sit below this Breach's own.
         trusted(markdownToHtml(breach.causal_trace ?? "", 3)),
         html`</article>`
       ]);
     })
   ];
+}
+
+/** A Breach whose runs also landed a call no real caller may accept. */
+function anyPriceBeside(model: AssessmentModel, breach: AssessmentContext["breaches"][number]): Markup[] {
+  const found = model.scope.any_price?.breaks.find(
+    (entry) => entry.invariant === breach.invariant_id && sameCoordinate(entry.coordinate, breach.coordinate ?? {})
+  );
+  if (found === undefined) return [];
+  return [
+    html`<p class="note">${found.runs} of the ${plural(found.broke, "run")} that broke it here also sent ${joined(found.instructions.map(code), ", ")} at any price. This does not show that the Breach needs that call.</p>`
+  ];
+}
+
+/** The calls the run landed whose price limit the adapter sends as 0. */
+function anyPriceNote(model: AssessmentModel): Markup {
+  const calls = model.scope.any_price?.calls;
+  if (calls === undefined) return html`<p>Whether a call was sent at any price is not recorded.</p>`;
+  if (calls.length === 0) return html`<p>No mapped instruction the run landed is sent with a price limit of 0.</p>`;
+  const sent = calls.map((call) => html`${code(call.instruction)} is sent with ${joined(call.args.map(code), ", ")} 0`);
+  return html`<p>${joined(sent, ", ")}, so ${calls.length === 1 ? "it accepts" : "they accept"} any price. A caller who sets a limit may have ${calls.length === 1 ? "it" : "them"} refused.</p>`;
 }
 
 export function gapList(gaps: AssessmentContext["gaps"]): Markup {
@@ -482,7 +504,7 @@ export function assumptionList(assumptions: AssessmentContext["scope_declaration
   )}</ul>`;
 }
 
-function scopeSection(context: AssessmentContext | null): Markup[] {
+function scopeSection(model: AssessmentModel, context: AssessmentContext | null): Markup[] {
   if (context === null) return [];
   const names = (values: string[]) => (values.length > 0 ? joined(values.map(code), ", ") : "none");
   const { instructions, actors } = context.coverage;
@@ -490,6 +512,7 @@ function scopeSection(context: AssessmentContext | null): Markup[] {
     html`<h2>What was assumed and exercised</h2>`,
     html`<p>Instructions exercised: ${names(instructions.exercised)}. Not exercised: ${names(instructions.not_exercised)}.</p>`,
     html`<p>Actors exercised: ${names(actors.exercised)}. Not exercised: ${names(actors.not_exercised)}.</p>`,
+    anyPriceNote(model),
     ...(context.scope_declaration.length > 0
       ? [
           html`<details><summary>${plural(context.scope_declaration.length, "assumption")} made in place of asking (Depth: ${context.depth})</summary><div class="in">${assumptionList(context.scope_declaration)}</div></details>`

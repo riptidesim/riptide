@@ -136,6 +136,20 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
     const named = model.scope.actors_exercised.map((name) => `\`${name}\``).join(", ");
     lines.push(`Actors a successful transaction was sent as: ${named || "none"}.`, "");
   }
+  if (model.scope.any_price) {
+    const { calls, breaks } = model.scope.any_price;
+    lines.push(
+      calls.length === 0
+        ? "No mapped instruction the run landed is sent with a price limit of 0."
+        : `Sent at any price: ${calls.map((call) => `\`${call.instruction}\` (${call.args.map((arg) => `\`${arg}\` 0`).join(", ")})`).join(", ")}. A caller who sets a limit may have the call refused.`,
+      ""
+    );
+    for (const { invariant, coordinate, runs, broke, instructions } of breaks) {
+      const at = Object.entries(coordinate).map(([axis, value]) => `${axis} ${value}`).join(", ");
+      lines.push(`- \`${invariant}\`${at ? ` at ${at}` : ""}: ${runs} of the ${broke} runs that broke it also sent ${instructions.map((name) => `\`${name}\``).join(", ")}.`);
+    }
+    if (breaks.length > 0) lines.push("");
+  }
   if (model.scope.refusals) {
     const refusedBy: Record<string, string> = {
       account: "an account check",

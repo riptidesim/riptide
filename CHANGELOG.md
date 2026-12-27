@@ -52,6 +52,9 @@ its repair in `next`.
   was not judged at each tested value.
   Older Engine Output still validates and renders; what it does not record is
   shown as not judged.
+- The Assessment names the calls the simulation sends with a slippage limit of
+  0, which accept any price, and says beside a Breach when a run that broke the
+  invariant landed one (`scope.any_price`).
 - `riptide validate` lists the invariants reported as `held` that the run
   cannot confirm, as `data.invariants.not_judged`, and no longer counts them in
   `data.invariants.held`. It does not refuse them.

@@ -102,6 +102,46 @@ test("html report: hostile text in names, Gaps and traces stays text", async () 
   assertSelfContained(html);
 });
 
+test("html report: a call sent at any price is named, and named beside a Breach only when a run that broke it sent one", async () => {
+  const swap = { instruction: "swap", action: "swap", args: ["min_out"] };
+  const unsent = { instruction: "zap", action: "zap", args: ["min_shares_out"] };
+  const exercised = (names: string[]) => (context: Context) => {
+    context.coverage.instructions.exercised = names;
+  };
+  const spec: AssessmentSpec = {
+    breaks: { debt_below_max_borrow: [90, 80] },
+    anyPrice: [swap, unsent],
+    sends: (value, replica) => ({ ok: value === 90 && replica === 0 ? ["borrow", "swap"] : ["borrow"], refused: ["zap"] }),
+    claim: exercised(["borrow", "swap"])
+  };
+  const text = visible(await page(spec));
+  assert.match(text, /swap is sent with min_out 0, so it accepts any price\. A caller who sets a limit may have it refused\./);
+  assert.doesNotMatch(text, /zap is sent/, "a call the program refused every time changed nothing");
+  assert.match(text, /1 of the 2 runs that broke it here also sent swap at any price\. This does not show that the Breach needs that call\./);
+
+  const elsewhere = visible(
+    await page({ ...spec, sends: (value) => ({ ok: value === 100 ? ["borrow", "swap"] : ["borrow"], refused: value === 90 ? ["swap"] : undefined }) })
+  );
+  assert.match(elsewhere, /swap is sent with min_out 0/);
+  assert.doesNotMatch(elsewhere, /also sent/, "no run that broke it landed a swap");
+
+  const limited = visible(await page({ ...spec, anyPrice: [], claim: exercised(["borrow", "swap"]) }));
+  assert.match(limited, /No mapped instruction the run landed is sent with a price limit of 0\./);
+  assert.match(visible(await page()), /Whether a call was sent at any price is not recorded\./);
+
+  const hostile = '<img src=x onerror="alert(1)">';
+  const html = await page({
+    ...spec,
+    anyPrice: [{ instruction: hostile, action: hostile, args: [hostile] }],
+    sends: () => ({ ok: [hostile] }),
+    trace: `At **T0** the price fell; ${hostile} had landed before it.`,
+    claim: exercised([hostile])
+  });
+  assert.doesNotMatch(html, /<img/);
+  assert.match(html, /<code>&lt;img [^<]*<\/code> is sent with/);
+  assertSelfContained(html);
+});
+
 test("html report: a Blocker Report says nothing ran and what would unblock it", async () => {
   const cwd = await workspace();
   await mkdir(path.join(cwd, "blocked"));

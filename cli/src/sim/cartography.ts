@@ -32,7 +32,7 @@ import {
 import { compareCodePoints } from "../compare.js";
 import { sweepFailures, type SimManifestFinding } from "./manifest.js";
 import type { RunFile, RunProgram, SummaryProvenance } from "./provenance.js";
-import type { AnyPriceCall } from "./slippage-limits.js";
+import type { AnyPriceBreak, AnyPriceCall } from "./slippage-limits.js";
 
 /**
  * Bridge: turn a guided-sim parameter sweep into the three cartography
@@ -687,6 +687,32 @@ export function exercisedInstructions(runDoc: GuidedSimRunDocument): string[] | 
 }
 
 /**
+ * Where an invariant broke in runs that also landed a call sent at any price,
+ * in the order the values ran. `undefined` when the run could not name
+ * instructions.
+ */
+export function anyPriceBreaks(runDoc: GuidedSimRunDocument, calls: AnyPriceCall[]): AnyPriceBreak[] | undefined {
+  if (exercisedInstructions(runDoc) === undefined) return undefined;
+  const named = new Set(calls.map((call) => call.instruction));
+  const breaks = new Map<string, AnyPriceBreak>();
+  for (const iteration of runDoc.iterations) {
+    const coordinate = iteration.parameters ?? {};
+    const landed = (exercisedInstructions({ ...runDoc, iterations: [iteration] }) ?? []).filter((name) => named.has(name));
+    for (const invariant of new Set(iteration.invariant_fires ?? [])) {
+      const key = canonicalJson({ invariant, coordinate });
+      const entry = breaks.get(key) ?? { invariant, coordinate, runs: 0, broke: 0, instructions: [] };
+      breaks.set(key, {
+        ...entry,
+        broke: entry.broke + 1,
+        runs: entry.runs + (landed.length > 0 ? 1 : 0),
+        instructions: [...new Set([...entry.instructions, ...landed])].sort(compareCodePoints)
+      });
+    }
+  }
+  return [...breaks.values()].filter((entry) => entry.runs > 0);
+}
+
+/**
  * The actors the run exercised: those a successful transaction was sent as.
  * `undefined` when the run could not record actors (a run from before the
  * runtime recorded them), so actor claims go unchecked.
@@ -965,6 +991,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     ...withDefined("guided_sim_instructions", exercisedInstructions(input.runDoc)),
     ...withDefined("guided_sim_actors", exercisedActors(input.runDoc)),
     ...withDefined("guided_sim_any_price", input.anyPrice ?? undefined),
+    ...withDefined("guided_sim_any_price_breaks", input.anyPrice ? anyPriceBreaks(input.runDoc, input.anyPrice) : undefined),
     ...refusalsField(refusedTransactions(input.runDoc)),
     ...withNonEmpty("guided_sim_skips", skippedActions(input.runDoc)),
     ...withNonEmpty("guided_sim_step_checks", stepChecks(input.runDoc)),

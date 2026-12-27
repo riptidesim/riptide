@@ -310,7 +310,12 @@ Replace the Engine's `assessment.md` with the composed report, in this order:
    account that was gone and the persona that tried: an offer gone after
    another taker closed it is the program working; an account gone for every
    persona from the first step is a setup mistake. Fix that and rerun, or list
-   it as not exercised with a Gap saying why.
+   it as not exercised with a Gap saying why. When it lists calls sent at any
+   price and a Breach whose runs landed one, set that limit in the adapter to
+   what a real caller would accept, `riptide sim generate` and rerun: a Breach
+   that stays does not need the call. If you leave the limit at 0, say so in the
+   Causal Trace. The list covers what the adapter sends, not a transaction
+   `flows.rs` builds by hand.
 3. `## Gaps` — each Gap with its reason and unblock.
 4. `## Invariants` — every invariant by its ID, labelled Floor Invariant or
    agent-authored, with its Firing Check result and outcome.

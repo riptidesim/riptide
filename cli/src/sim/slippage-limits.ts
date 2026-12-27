@@ -33,6 +33,16 @@ export interface AnyPriceCall {
   args: string[];
 }
 
+/** The runs that broke one invariant at one tested value and also landed such a call. */
+export interface AnyPriceBreak {
+  invariant: string;
+  coordinate: Record<string, number>;
+  /** Of `broke` runs, how many landed at least one of `instructions`. */
+  runs: number;
+  broke: number;
+  instructions: string[];
+}
+
 /** The mapped instructions whose slippage limit the generated executor sends as 0 for some persona. */
 export function anyPriceCalls(adapter: Adapter, idl: GenericIdl): AnyPriceCall[] {
   return Object.entries(adapter.instructions).flatMap(([instruction, mapping]) => {
