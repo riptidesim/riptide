@@ -533,7 +533,8 @@ text output without it is a debugging aid for contributors.
   `end`), and the verbose `log`; a failing seed is a successful replay.
   With `--out`, `sim run` first writes `run-unfinished.json`, naming its
   process, and removes the directory's previous run and provenance. The runner
-  writes to a temporary folder in the crate's `target`; once it has ended, and
+  writes to a temporary folder in the crate's `target`, or in the directory
+  itself when the crate is read-only; once it has ended, and
   if it exited 0 the crate is seen unchanged, the command puts `guided-sim-run.json` and
   `run-provenance.json` in the directory and removes `run-unfinished.json`.
   Until then that file keeps a second run out, or says how the run ended, and

@@ -798,7 +798,7 @@ async function runCargoSim(
   options: RunOptions,
   io: ResolvedCommandIO
 ): Promise<number> {
-  const session: Session = { signal: null, children: new Set(), log: "", building: false, runDir: null, published: false, ended: "ended without writing its result" };
+  const session: Session = { signal: null, children: new Set(), log: "", building: false, runDir: null, took: false, published: false, ended: "ended without writing its result" };
   let work: string | null = null;
   const settle = (ended: string) => {
     if (session.runDir) releaseRunFolder(session.runDir, ended);
@@ -806,12 +806,13 @@ async function runCargoSim(
     if (work) rmSync(work, { recursive: true, force: true });
   };
   const stopListening = onInterrupt(session, (signal) => {
+    const left = session.took ? "holds no result" : "is as it was";
     settle(`was stopped by ${signal}`);
     io.stderr(
       session.published
         ? `riptide ${command}: stopped by ${signal} after the run finished, so it reports nothing, but ${options.out} holds the result\n` +
             "  next: rerun the command for its report, or go on with that result\n"
-        : `riptide ${command}: stopped by ${signal} ${progress(session)}, so it reports nothing${options.out ? ` and ${options.out} holds no result` : ""}\n` +
+        : `riptide ${command}: stopped by ${signal} ${progress(session)}, so it reports nothing${options.out ? ` and ${options.out} ${left}` : ""}\n` +
             "  next: rerun the command; if one iteration never ends, look for a loop with no bound in the flows and services it runs\n"
     );
   });
@@ -824,7 +825,7 @@ async function runCargoSim(
     // sim debug gets one too, so the runner never writes a [sim.metrics] file
     // from a replay, over a run that file names.
     if (options.firingCheck !== true && existsSync(path.resolve(io.cwd, simPath, "Cargo.toml"))) {
-      work = workFolder(path.resolve(io.cwd, simPath, "target"));
+      work = workFolder(path.resolve(io.cwd, simPath, "target"), options.out ? path.resolve(io.cwd, options.out) : null);
     }
     return await runCargoSimIn(command, simPath, options, io, work, session);
   } catch (error) {
@@ -854,6 +855,8 @@ interface Session extends Interrupt {
   building: boolean;
   /** The `--out` folder this run has taken and not yet settled. */
   runDir: string | null;
+  /** Whether this run ever took `--out`, and so removed the result that was there. */
+  took: boolean;
   /** Whether the run's result is in `--out`. */
   published: boolean;
   /** How the run ended, for a folder it leaves without a result. */
@@ -867,12 +870,14 @@ function progress(session: Session): string {
   return last ? `during iteration ${last[1]} (seed ${last[2]})` : "before its first iteration";
 }
 
-function workFolder(target: string): string {
-  makeFolder(target);
+/** In `target`, or when that cannot be written, as in a read-only crate that cargo builds elsewhere, inside `--out`. */
+function workFolder(target: string, out: string | null): string {
   try {
+    makeFolder(target);
     return temporaryFolder(target, "riptide-run-");
   } catch (error) {
-    throw new WriteFailure(path.join(target, "riptide-run"), error);
+    if (out !== null) return workFolder(out, null);
+    throw error instanceof WriteFailure ? error : new WriteFailure(path.join(target, "riptide-run"), error);
   }
 }
 
@@ -1017,6 +1022,7 @@ async function runCargoSimIn(
       return 2;
     }
     session.runDir = provenanceDir;
+    session.took = true;
   }
   if (options.out) {
     await writeGuidedSimRerunScript(simPath, options, io.cwd);
@@ -1226,7 +1232,7 @@ async function runCargoSimIn(
     const unwritten = /^(?:write|create) guided sim .*$/.exec(runnerError(run.log) ?? "");
     if (unwritten) {
       const next = `free space on that disk, or make the folder writable, then rerun \`riptide sim run ${simPath} --json\``;
-      return fail({ code: "sim_run_write_failed", message: `the run finished but its result could not be written: ${unwritten[0]}`, next }, run.code, data);
+      return fail({ code: "sim_run_write_failed", message: `the run finished but its result could not be written: ${work ? unwritten[0].replace(work, path.dirname(work)) : unwritten[0]}`, next }, run.code, data);
     }
     if (!failingSeed) return fail(runnerFailure(run, command, simPath), run.code, data);
     const setup = work ? await setupFailure(work, failingSeed, cwd, simPath, options.flows) : undefined;

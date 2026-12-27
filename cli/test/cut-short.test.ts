@@ -25,11 +25,12 @@ before(async () => {
     `#!/bin/sh
 if [ "$1" = build ]; then
   eval "$BUILD"
-  mkdir -p target/release
-  : > target/release/stand-in
-  echo "$PWD/target/release/stand-in: $PWD/src/main.rs" > target/release/stand-in.d
+  built=\${CARGO_TARGET_DIR:-$PWD/target}/release
+  mkdir -p "$built"
+  : > "$built/stand-in"
+  echo "$built/stand-in: $PWD/src/main.rs" > "$built/stand-in.d"
   case "$*" in *message-format=json*)
-    echo '{"reason":"compiler-artifact","executable":"'"$PWD"'/target/release/stand-in","target":{"kind":["bin"],"src_path":"'"$PWD"'/src/main.rs"}}';;
+    echo '{"reason":"compiler-artifact","executable":"'"$built"'/stand-in","target":{"kind":["bin"],"src_path":"'"$PWD"'/src/main.rs"}}';;
   esac
   exit 0
 fi
@@ -202,6 +203,50 @@ test("a failing run keeps its result, and one that fails without a result says s
   assert.equal(riptide(cwd, ["assess", ".riptide", "--json"]).status, 0);
   riptide(cwd, intoMain, { SIM: "exit 1" });
   assert.equal(riptide(cwd, ["assess", ".riptide", "--json"]).error.code, "assess_run_unfinished");
+});
+
+test("a run whose mark was deleted does not mark the result of the run that came after it", async () => {
+  const cwd = await crate();
+  const first = spawn(process.execPath, [CLI, ...intoMain], { cwd, env: env({ SIM: "while [ ! -e go ]; do sleep 0.05; done; exit 1" }), stdio: "ignore" });
+  const ended = new Promise((resolve) => first.once("close", resolve));
+  await until(started(cwd));
+  await rm(path.join(cwd, RUNS, "main", MARK));
+  assert.equal(riptide(cwd, intoMain, { SIM: correctness("2") }).status, 0);
+  await writeFile(path.join(cwd, ".riptide", "sim", "go"), "");
+  assert.equal(await ended, 1);
+  assert.deepEqual(readdirSync(path.join(cwd, RUNS, "main")).sort(), ["guided-sim-run.json", "rerun.sh", "run-provenance.json"]);
+  assert.equal(riptide(cwd, ["assess", ".riptide", "--json"]).status, 0);
+});
+
+test("a crate in a read-only folder runs when cargo builds elsewhere, and leaves nothing temporary", { skip: asUser }, async () => {
+  const cwd = await crate();
+  const sim = path.join(cwd, ".riptide", "sim");
+  await chmod(sim, 0o555);
+  try {
+    const run = riptide(cwd, ["sim", "run", ".riptide/sim", "--out", "out", "--json"], { SIM: "result 1", CARGO_TARGET_DIR: path.join(cwd, "built") });
+    assert.equal(run.status, 0, run.stdout);
+    assert.deepEqual(readdirSync(path.join(cwd, "out")).sort(), ["guided-sim-run.json", "rerun.sh", "run-provenance.json"]);
+    assert.deepEqual(temporary(cwd), []);
+  } finally {
+    await chmod(sim, 0o755);
+  }
+});
+
+test("a run stopped before it takes its folder says the earlier result is still there", async () => {
+  const cwd = await crate();
+  assert.equal(riptide(cwd, intoMain, { SIM: correctness("1") }).status, 0);
+  // Cargo.lock as a pipe holds the command where it reads the crate, before it takes the folder.
+  const lock = path.join(cwd, ".riptide", "sim", "Cargo.lock");
+  assert.equal(spawnSync("mkfifo", [lock]).status, 0);
+  const child = spawn(process.execPath, [CLI, ...intoMain], { cwd, env: env({ SIM: HANG }) });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+  const ended = new Promise((resolve) => child.once("close", (_status, signal) => resolve(signal)));
+  await until(() => temporary(cwd).length > 0);
+  child.kill("SIGTERM");
+  assert.equal(await ended, "SIGTERM");
+  assert.match(stderr, /main is as it was/);
+  assert.equal(existsSync(path.join(cwd, RUNS, "main", "guided-sim-run.json")), true);
 });
 
 test("a killed run's mark does not hold its folder once another process has its number", async () => {

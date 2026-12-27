@@ -73,9 +73,9 @@ export function claimRunFolder(runDir: string): UnfinishedRun | null {
 
 /** Give `runDir` up: with its result in place (null), or saying how the run ended without one. */
 export function releaseRunFolder(runDir: string, ended: string | null): void {
-  // Taken over from another container: the mark is that run's now.
-  const holder = unfinishedRun(runDir)?.process;
-  if (holder && holder !== thisProcess()) return;
+  // Its mark is gone when someone deleted it or a run in another container took
+  // the folder: what is there now is not this run's to mark.
+  if (unfinishedRun(runDir)?.process !== thisProcess()) return;
   const file = path.join(runDir, UNFINISHED_RUN_FILE);
   if (ended === null) rmSync(file, { force: true });
   else writeWhole(file, record(null, ended));
