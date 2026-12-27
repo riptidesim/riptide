@@ -180,12 +180,11 @@ export interface InitResultJson {
     gaps: number;
     mappings: {
       instruction: string;
-      evidence: string;
       amount: string | null;
       /** Args sent as a fixed value. */
       args: Record<string, number>;
       source_read: boolean;
-      accounts: { slot: string; how: string; evidence: string; basis: string }[];
+      accounts: { slot: string; how: string; entry?: string; guess: boolean; basis: string; at?: string }[];
     }[];
     unmapped_instructions: { instruction: string; accounts_resolved: boolean; reason: string; next: string }[];
     readiness: { status: string; findings: string[]; setup_gaps: number; next: string };
@@ -206,11 +205,10 @@ function initResultJson(result: ScaffoldResult): InitResultJson {
       gaps: adapter.gaps,
       mappings: adapter.mapped.map((entry) => ({
         instruction: entry.name,
-        evidence: entry.evidence,
         amount: entry.amount ?? null,
         args: Object.fromEntries(entry.floors.map((name) => [name, 0])),
         source_read: entry.sourceRead,
-        accounts: entry.accounts.map(({ slot, how, entry: account, evidence, basis, at }) => ({ slot, how, ...(account ? { entry: account } : {}), evidence, basis, ...(at ? { at } : {}) }))
+        accounts: entry.accounts.map(({ slot, how, entry: account, guess, basis, at }) => ({ slot, how, ...(account ? { entry: account } : {}), guess, basis, ...(at ? { at } : {}) }))
       })),
       unmapped_instructions: adapter.unmapped.map((entry) => ({
         instruction: entry.instruction,

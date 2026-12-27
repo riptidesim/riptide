@@ -168,7 +168,7 @@ export class IdentityReader {
   }
 
   /** Every key the source requires to equal `path`, through any number of ties, with the lines that say so. */
-  private reach(instruction: IdlInstructionFacts, path: string): Map<string, string[]> {
+  reach(instruction: IdlInstructionFacts, path: string): Map<string, string[]> {
     const reached = new Map<string, string[]>([[path, []]]);
     for (const [node, places] of reached) {
       for (const { other, at } of this.tiesOf(instruction, node)) if (!reached.has(other)) reached.set(other, [...places, at]);
@@ -187,7 +187,8 @@ export class IdentityReader {
       if ("unsettled" in part) return open(part.unsettled);
       const holder = base(part.key);
       if (holder === slot || !instruction.accounts.some(({ name }) => name === holder)) return open(part.key);
-      return part.key === holder ? this.which(instruction, holder, [...within, slot]) : this.stored(instruction, part.key, slot, [...within, slot]);
+      const found = part.key === holder ? this.which(instruction, holder, [...within, slot]) : this.stored(instruction, part.key, slot, [...within, slot]);
+      return found.length > 0 ? found : open(part.key);
     });
     const unsettled = parts.flat().find((value) => value.unsettled !== undefined)?.unsettled;
     // The IDL's seeds leave out what the call supplies, so they do not name the account.

@@ -27,6 +27,8 @@ export interface AnchorAccountField {
   creates: boolean;
   /** `init`, which fails when the account exists. */
   createsOnce: boolean;
+  /** `zero`: made by the caller beforehand, at any address, and filled here. */
+  zeroed?: true;
   token?: AnchorTokenFacts;
   /** The expressions inside `seeds = [...]`, as written. */
   seeds?: string;
@@ -67,7 +69,7 @@ export type AnchorHolds =
 // Every key constraint (`has_one`, `address`, `constraint = a == b`, a token's
 // `authority` and `mint`) becomes exactly one of the three below, each with the
 // line it is on. Nothing is dropped: a constraint this reader cannot follow is
-// what makes an account ambiguous, so losing it would make a guess look proven.
+// what makes an account ambiguous, so losing it would make a guess look declared.
 
 /**
  * Two keys the program requires to be equal, as dotted paths: an account's own
@@ -561,6 +563,7 @@ function structField(item: string, at: (offset: number) => string): StructField[
     field: {
       creates: createsOnce || texts.includes("init_if_needed"),
       createsOnce,
+      ...(texts.includes("zero") ? { zeroed: true as const } : {}),
       ...(token ? { token } : {}),
       ...(seeds ? { seeds: seeds.replace(/\s+/g, " ").replace(/,$/, "").trim() } : {}),
       holds: holdsOf(type),

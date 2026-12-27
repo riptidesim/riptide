@@ -1,10 +1,10 @@
 // What each account of an instruction is, and how init knows.
 //
-// `proven` means the IDL or the program source declares it: a fixed address,
-// PDA seeds, a relation, a constraint, a Rust type, and that whatever it rests
-// on is declared as well (`settled`). `guessed` means init read
-// it into a name or into the absence of a constraint, and says so wherever the
-// mapping is shown. A slot neither covers stays unresolved with its reason: a
+// Each account names the place that declares it, in the IDL or the program
+// source: a fixed address, PDA seeds, a relation, a constraint, a Rust type.
+// That says what the program declares, not that no other account would pass. One
+// read into a name or into the absence of a constraint, or resting on something
+// not declared (`settled`), is a guess, and says so wherever it is shown. A slot neither covers stays unresolved with its reason: a
 // missing mapping costs the agent a line, a wrong one costs it a run.
 //
 // Which account of its kind a slot takes is its identity (account-identity.ts):
@@ -24,16 +24,22 @@ import { unlistedPdas, type AnchorAccountField, type AnchorProgramFacts, type Se
 import { WELL_KNOWN_PUBKEYS, wellKnownPubkey } from "../sim/well-known.js";
 import { actorSlot, base, identity, IdentityReader, lookup, sameName, shownKey, unfixed, type AccountIdentity, type KeyValue, type SlotSeeds } from "./account-identity.js";
 
-export type Evidence = "proven" | "guessed";
-
 /** Where the IDL, not a line of source, declares it. */
 const IN_IDL = "the IDL";
 
-/** Why init says what it says of an account. Only what a named place declares is proven. */
-export type Grounds = { evidence: "proven"; basis: string; at: string } | { evidence: "guessed"; basis: string; at?: string };
+/**
+ * Why init says what it says of an account, and where that is declared. It is a
+ * guess when no place declares it, or when it rests on something none does.
+ */
+export type Grounds = { guess: false; basis: string; at: string } | { guess: true; basis: string; at?: string };
 
-function grounds(evidence: Evidence, basis: string, at: string | undefined): Grounds {
-  return evidence === "proven" && at !== undefined ? { evidence, basis, at } : { evidence: "guessed", basis, ...(at === undefined ? {} : { at }) };
+function grounds(guess: boolean, basis: string, at: string | undefined): Grounds {
+  return !guess && at !== undefined ? { guess, basis, at } : { guess: true, basis, ...(at === undefined ? {} : { at }) };
+}
+
+/** `from programs/bank/src/lib.rs:41: ...`, as every reader of an adapter sees it. */
+export function evidenceLine({ guess, basis, at }: Grounds): string {
+  return `${guess ? "a guess to check: " : ""}${at === undefined ? "" : `from ${at}: `}${basis}`;
 }
 
 /** What an `[accounts.<slot>]` entry must say for a slot to be filled by it. */
@@ -118,7 +124,7 @@ export class AccountEvidence {
     this.identities = new IdentityReader(source, (instruction, slot) => {
       const listed = instruction.accounts.find((account) => account.name === slot);
       const data = listed && this.dataType(instruction, listed);
-      const seeds = listed && (this.seeds(instruction, listed) ?? (data?.evidence === "proven" ? this.usage.get(data.type.name)?.only : undefined));
+      const seeds = listed && (this.seeds(instruction, listed) ?? (data?.guess === false ? this.usage.get(data.type.name)?.only : undefined));
       return { isToken: this.field(instruction, slot)?.token !== undefined, type: data?.type.name, address: listed?.address, seeds };
     });
     for (const account of facts.accounts) this.usage.set(account.name, this.typeUsage(account));
@@ -145,14 +151,14 @@ export class AccountEvidence {
   }
 
   /**
-   * The one place a reason becomes proof or not: it is only when everything it
-   * rests on is settled for this instruction, and the account has no check of
-   * its own that init does not read.
+   * The one place a declared account becomes a guess: when something it rests
+   * on is not settled for this instruction, or the account has a check of its
+   * own that init does not read.
    */
   private settled(instruction: IdlInstructionFacts, mapping: SlotMapping, ...rests: Array<KeyValue | undefined>): SlotMapping {
     const check = this.ownCheck(instruction, mapping.slot);
     const why = [...(check ? [`init does not read \`${check}\``] : []), ...rests.flatMap((value) => value?.unsettled ?? []).slice(0, 1)];
-    return why.length === 0 ? mapping : { ...mapping, evidence: "guessed", basis: `${mapping.basis}; ${why.join("; ")}` };
+    return why.length === 0 ? mapping : { ...mapping, guess: true, basis: `${mapping.basis}; ${why.join("; ")}` };
   }
 
   /** The seeds of the PDA in `slot`, whichever of the IDL and the source gives them. */
@@ -181,11 +187,11 @@ export class AccountEvidence {
     return { ...mapping, basis: `${mapping.basis}; ${where}, which the IDL leaves out` };
   }
 
-  /** Source that may be another program's proves nothing of this one. */
+  /** What source that may be another program's declares is a guess about this one. */
   private fromThisProgram(mapping: SlotMapping): SlotMapping {
-    return this.source.assumed === undefined || mapping.evidence === "guessed" || mapping.at === IN_IDL
+    return this.source.assumed === undefined || mapping.guess || mapping.at === IN_IDL
       ? mapping
-      : { ...mapping, evidence: "guessed", basis: `${mapping.basis}; ${this.source.assumed}` };
+      : { ...mapping, guess: true, basis: `${mapping.basis}; ${this.source.assumed}` };
   }
 
   /** A constraint that calls a method of the account itself: what it accepts is in that method. */
@@ -223,14 +229,14 @@ export class AccountEvidence {
   // ---------- one slot ----------
 
   private slot(slot: IdlAccountSlot, instruction: IdlInstructionFacts): SlotMapping | SlotProblem {
-    const by = (how: SlotMapping["how"], evidence: Evidence, basis: string): SlotMapping => ({ slot: slot.name, how, ...grounds(evidence, basis, IN_IDL) });
+    const by = (how: SlotMapping["how"], guess: boolean, basis: string): SlotMapping => ({ slot: slot.name, how, ...grounds(guess, basis, IN_IDL) });
 
-    if (slot.address !== undefined) return by("address", "proven", "the IDL fixes its address");
+    if (slot.address !== undefined) return by("address", false, "the IDL fixes its address");
     if (slot.signer && !(slot.optional && slot.name !== actorSlot(instruction))) return this.signer(slot, instruction);
     // The generated sim sends a program it knows by name, optional or not.
-    if (slot.optional && wellKnownPubkey(slot.name) === undefined) return by("left_out", "guessed", "the IDL makes it optional; the handler may still need it");
+    if (slot.optional && wellKnownPubkey(slot.name) === undefined) return by("left_out", true, "the IDL makes it optional; the handler may still need it");
     if (this.facts.derivedAccounts.get(instruction.name)?.has(slot.name)) {
-      return by("derived", "proven", slot.seeds ? "PDA seeds in the IDL" : slot.relations.length > 0 ? `\`has_one\` on \`${slot.relations[0]}\`` : "the program's own id");
+      return by("derived", false, slot.seeds ? "PDA seeds in the IDL" : slot.relations.length > 0 ? `\`has_one\` on \`${slot.relations[0]}\`` : "the program's own id");
     }
 
     const field = this.field(instruction, slot.name);
@@ -256,7 +262,7 @@ export class AccountEvidence {
     if (/(^|_)mint$/.test(slot.name)) return this.mint(slot, instruction, "its name");
     const signer = instruction.accounts.find((other) => other.signer && slot.name.startsWith(`${other.name}_`));
     if (signer && /_(token_account|ata)$/.test(slot.name)) {
-      return role(slot, { kind: "agent", holds: TOKEN_ACCOUNT, is: { open: { reason: UNNAMED_MINT, choices: [] } } }, { evidence: "guessed", basis: `its name: \`${signer.name}\`'s token account` });
+      return role(slot, { kind: "agent", holds: TOKEN_ACCOUNT, is: { open: { reason: UNNAMED_MINT, choices: [] } } }, { guess: true, basis: `its name: \`${signer.name}\`'s token account` });
     }
     return { slot: slot.name, reason: "has no seeds, relation, fixed address or type in the IDL that says what it is" };
   }
@@ -270,14 +276,14 @@ export class AccountEvidence {
     const own = this.tiesOf(instruction, slot.name).find(
       ({ other }) => other.includes(".") && !this.field(instruction, base(other))?.token
     );
-    if (own) return { slot: slot.name, how: "actor", evidence: "proven", basis: `it must be \`${own.other}\`, the actor's own record`, at: own.at };
+    if (own) return { slot: slot.name, how: "actor", guess: false, basis: `it must be \`${own.other}\`, the actor's own record`, at: own.at };
     if (instruction.accounts.some((other) => seedsNaming(other, slot.name))) {
-      return { slot: slot.name, how: "actor", evidence: "proven", basis: "a PDA of this instruction is seeded by it", at: IN_IDL };
+      return { slot: slot.name, how: "actor", guess: false, basis: "a PDA of this instruction is seeded by it", at: IN_IDL };
     }
     return {
       slot: slot.name,
       how: "actor",
-      evidence: "guessed",
+      guess: true,
       basis: "no constraint says who signs; a check inside the handler would not show"
     };
   }
@@ -288,7 +294,7 @@ export class AccountEvidence {
     const address = wellKnown ?? (declared && PROGRAM_ADDRESSES[declared.type]);
     if (address === undefined) return undefined;
     if (field && !declared && field.holds.kind !== "unchecked") return undefined;
-    const evidence: Evidence = declared && !declared.oneOf ? "proven" : "guessed";
+    const guess = !declared || declared.oneOf;
     const basis = !declared
       ? "its name"
       : declared.oneOf
@@ -296,17 +302,19 @@ export class AccountEvidence {
         : `\`Program<${declared.type}>\` in the source`;
     // A well-known name needs no `[accounts]` entry; another one carries the address.
     return wellKnown
-      ? { slot: slot.name, how: "program", ...grounds(evidence, basis, field?.at) }
-      : role(slot, { kind: "shared", holds: { address }, is: {} }, grounds(evidence, basis, field?.at));
+      ? { slot: slot.name, how: "program", ...grounds(guess, basis, field?.at) }
+      : role(slot, { kind: "shared", holds: { address }, is: {} }, grounds(guess, basis, field?.at));
   }
 
   /** A mint any caller may choose is still a guess: only its handler shows whether it takes another. */
-  private mint(slot: IdlAccountSlot, instruction: IdlInstructionFacts, basis: string): SlotMapping {
+  private mint(slot: IdlAccountSlot, instruction: IdlInstructionFacts, basis: string): SlotMapping | SlotProblem {
+    const per = this.actorsOwn(instruction, slot.name);
+    if (per) return { slot: slot.name, reason: `is a mint ${per}`, holds: { decoder: "spl_mint" } };
     const address = this.identities.of(instruction, slot.name);
     const why: Grounds =
       address.keys.length > 0
-        ? grounds("proven", `${basis}, and it must be ${address.shown}`, address.at)
-        : { evidence: "guessed", basis: `${basis}, which no constraint fixes: init uses one for every instruction that takes \`${slot.name}\`` };
+        ? grounds(false, `${basis}, and it must be ${address.shown}`, address.at)
+        : { guess: true, basis: `${basis}, which no constraint fixes: init uses one for every instruction that takes \`${slot.name}\`` };
     return this.settled(instruction, role(slot, { kind: "shared", holds: { decoder: "spl_mint" }, is: identity({ address }) }, why), address);
   }
 
@@ -316,7 +324,12 @@ export class AccountEvidence {
     const authority = this.identities.of(instruction, `${slot.name}.owner`);
     if (authority.open) return { slot: slot.name, reason: `is a token account whose authority ${authority.open.reason}`, holds: TOKEN_ACCOUNT };
 
-    const token = (whose: { kind: AccountRole["kind"]; evidence: Evidence }, basis: string, at?: string): SlotMapping => {
+    const token = (whose: { kind: AccountRole["kind"]; guess: boolean }, basis: string, at?: string): SlotMapping | SlotProblem => {
+      const per = this.actorsOwn(instruction, slot.name) ?? this.actorsOwn(instruction, `${slot.name}.mint`);
+      if (whose.kind === "shared" && per) return { slot: slot.name, reason: `is a token account the program's authority holds, ${per}`, holds: TOKEN_ACCOUNT };
+      if (whose.kind === "agent" && address.keys.length > 0 && !address.unsettled && !address.keys.some((key) => /(?:^| )actor(?:\.| |$)/.test(key))) {
+        return { slot: slot.name, reason: `is a token account of the actor at one address, ${address.shown}: it is not one per actor`, holds: TOKEN_ACCOUNT };
+      }
       const named = mint.keys.length > 0 ? ` and ${mint.shown} its mint` : "";
       // An address says which account it is by itself; else it takes a mint, whoever owns it.
       const nameless = address.keys.length === 0 && mint.keys.length === 0 && !mint.open;
@@ -324,9 +337,13 @@ export class AccountEvidence {
       const mapping = role(
         slot,
         { kind: whose.kind, holds: TOKEN_ACCOUNT, is: nameless && !is.open ? { ...is, open: { reason: UNNAMED_MINT, choices: [] } } : is },
-        grounds(whose.evidence, `${basis}${named}`, joined(at, address.at, mint.at))
+        grounds(whose.guess, `${basis}${named}`, joined(at, address.at, mint.at))
       );
-      return this.settled(instruction, mapping, ...(address.keys.length > 0 && address.unsettled === undefined ? [] : [address, mint, authority]));
+      if (address.keys.length > 0 && address.unsettled === undefined) return this.settled(instruction, mapping);
+      const settled = this.settled(instruction, mapping, address, mint, authority);
+      // The program can hold several of one mint: fees apart from deposits, say.
+      const several = whose.kind === "shared" && !settled.guess && field.token?.kind === "token_account" && !field.token.associated;
+      return several ? { ...settled, guess: true, basis: `${settled.basis}; any other token account of that mint and authority would pass` } : settled;
     };
 
     const owner = this.tiesOf(instruction, `${slot.name}.owner`)[0];
@@ -337,8 +354,8 @@ export class AccountEvidence {
       if (!whose) return { slot: slot.name, reason: `is a token account of \`${holder.other}\`, and whose that is is not declared`, holds: TOKEN_ACCOUNT };
       return token(whose, owner ? `the source makes \`${owner.other}\` its authority` : `it must be \`${holder.other}\``, holder.at);
     }
-    if (authority.keys.length > 0) return token({ kind: "shared", evidence: "proven" }, `the source makes ${authority.shown} its authority`, authority.at);
-    if (address.keys.length > 0) return token({ kind: "shared", evidence: "proven" }, `it must be ${address.shown}`, address.at);
+    if (authority.keys.length > 0) return token({ kind: "shared", guess: false }, `the source makes ${authority.shown} its authority`, authority.at);
+    if (address.keys.length > 0) return token({ kind: "shared", guess: false }, `it must be ${address.shown}`, address.at);
     const between = this.betweenHolders(instruction, address);
     if (between) return token(between, `it is one of ${address.open!.choices.map(shownKey).join(" or ")}`);
     if (field.token?.kind === "token_account" && field.token.authority) {
@@ -349,16 +366,16 @@ export class AccountEvidence {
       };
     }
     const actor = actorSlot(instruction);
-    if (actor && slot.name.startsWith(`${actor}_`)) return token({ kind: "agent", evidence: "guessed" }, `a \`TokenAccount\` in the source, \`${actor}\`'s by its name`);
-    if (SHARED_TOKEN_NAME.test(slot.name)) return token({ kind: "shared", evidence: "guessed" }, "a `TokenAccount` in the source, the program's by its name");
+    if (actor && slot.name.startsWith(`${actor}_`)) return token({ kind: "agent", guess: true }, `a \`TokenAccount\` in the source, \`${actor}\`'s by its name`);
+    if (SHARED_TOKEN_NAME.test(slot.name)) return token({ kind: "shared", guess: true }, "a `TokenAccount` in the source, the program's by its name");
     return { slot: slot.name, reason: "is a token account with no declared authority: whose is not known", holds: TOKEN_ACCOUNT };
   }
 
   /** Whose an account that may be one of several stored keys is, when all of them are held the same way. */
-  private betweenHolders(instruction: IdlInstructionFacts, address: KeyValue): { kind: AccountRole["kind"]; evidence: Evidence } | undefined {
+  private betweenHolders(instruction: IdlInstructionFacts, address: KeyValue): { kind: AccountRole["kind"]; guess: boolean } | undefined {
     const kinds = new Set((address.open?.choices ?? []).map((choice) => this.whose(base(choice), instruction)?.kind));
     const [kind] = kinds;
-    return kinds.size === 1 && kind ? { kind, evidence: "guessed" } : undefined;
+    return kinds.size === 1 && kind ? { kind, guess: true } : undefined;
   }
 
   // ---------- program data accounts ----------
@@ -379,7 +396,7 @@ export class AccountEvidence {
     const mapping = role(
       slot,
       { kind: whose.kind, holds: { idlType: data.type.name }, is: identity({ address }) },
-      grounds(data.evidence === "proven" ? whose.evidence : "guessed", `${data.basis}; ${whose.basis}${must}`, joined(data.at, whose.at, address.at))
+      grounds(data.guess || whose.guess, `${data.basis}; ${whose.basis}${must}`, joined(data.at, whose.at, address.at))
     );
     return this.settled(instruction, mapping, address);
   }
@@ -390,12 +407,12 @@ export class AccountEvidence {
     instruction: IdlInstructionFacts,
     type: IdlAccountFacts,
     depth = 0
-  ): { kind: AccountRole["kind"]; evidence: Evidence; basis: string; at?: string } | { reason: string } {
+  ): { kind: AccountRole["kind"]; guess: boolean; basis: string; at?: string } | { reason: string } {
     const usage = this.usage.get(type.name)!;
     if (usage.singleton) {
       return usage.only
-        ? { kind: "shared", evidence: "proven", basis: "its seeds are constants, so there is one", at: IN_IDL }
-        : { kind: "shared", evidence: "proven", basis: "its seeds are constants", at: IN_IDL };
+        ? { kind: "shared", guess: false, basis: "its seeds are constants, so there is one", at: IN_IDL }
+        : { kind: "shared", guess: false, basis: "its seeds are constants", at: IN_IDL };
     }
 
     const actor = actorSlot(instruction);
@@ -404,7 +421,7 @@ export class AccountEvidence {
       .flatMap((signer) => this.storedKeyTies(instruction, slot.name, signer.name))
       // An account its admin signs for is the program's, not one per signer.
       .find(({ field }) => !PRIVILEGED_NAME.test(lastName(field)));
-    if (tie) return { kind: "agent", evidence: this.ownsByField(type, tie.field) ?? "guessed", basis: `\`${slot.name}.${tie.field}\` must be the signer`, at: tie.at };
+    if (tie) return { kind: "agent", guess: this.ownsByField(type, tie.field)?.guess ?? true, basis: `\`${slot.name}.${tie.field}\` must be the signer`, at: tie.at };
 
     const keys = storedKeyNames(type.fields, this.facts);
     const owner = keys.find((field) => OWNER_FIELDS.has(field));
@@ -412,28 +429,30 @@ export class AccountEvidence {
     if (through) {
       const owns = OWNER_FIELDS.has(lastName(through.key));
       return owns || owner
-        ? { kind: "agent", evidence: owns ? through.evidence : "guessed", basis: `\`${through.key}\` must be \`${through.account}\`, the actor's own`, at: through.at }
+        ? { kind: "agent", guess: !owns || through.guess, basis: `\`${through.key}\` must be \`${through.account}\`, the actor's own`, at: through.at }
         : { reason: `is a \`${type.name}\` whose \`${through.key}\` must be \`${through.account}\`, the actor's own: whether each actor has one is not declared` };
     }
 
     const named = actor && keys.includes(actor) && (owner === actor || (actor === "authority" && !usage.usedUntied));
-    if (named) return { kind: "agent", evidence: "guessed", basis: `it stores \`${actor}\`, which is also the signer's name` };
+    if (named) return { kind: "agent", guess: true, basis: `it stores \`${actor}\`, which is also the signer's name` };
     if (owner) {
       const signers = instruction.accounts.filter((other) => other.signer);
       const readable = this.fields(instruction) !== undefined;
       if (!readable && signers.length === 1 && !SERVICE_NAME.test(actor!)) {
-        return { kind: "agent", evidence: "guessed", basis: `it stores an \`${owner}\` and one account signs` };
+        return { kind: "agent", guess: true, basis: `it stores an \`${owner}\` and one account signs` };
       }
       const delegate = actor === "authority" && usage.perUser ? this.storedDelegate(instruction) : undefined;
       if (delegate) {
-        return { kind: "agent", evidence: "guessed", basis: `it stores an \`${owner}\`, and \`authority\` is the owner or the key in \`${delegate}\`` };
+        return { kind: "agent", guess: true, basis: `it stores an \`${owner}\`, and \`authority\` is the owner or the key in \`${delegate}\`` };
       }
       return { reason: `is a \`${type.name}\` that stores its \`${owner}\`, and nothing ties it to a signer: whose is not declared` };
     }
     const seeded = usage.seeded && !usage.perUser && !usage.opaque;
+    const per = seeded ? undefined : this.actorsOwn(instruction, slot.name, depth);
+    if (per) return { reason: `is a \`${type.name}\` ${per}` };
     return {
       kind: "shared",
-      evidence: seeded ? "proven" : "guessed",
+      guess: !seeded,
       basis: seeded ? "no signer or owner is in its seeds" : `\`${type.name}\` stores no owner init recognizes`,
       ...(seeded ? { at: IN_IDL } : {})
     };
@@ -444,12 +463,12 @@ export class AccountEvidence {
     instruction: IdlInstructionFacts,
     slot: string,
     depth: number
-  ): { key: string; account: string; evidence: Evidence; at: string } | undefined {
+  ): { key: string; account: string; guess: boolean; at: string } | undefined {
     for (const account of instruction.accounts) {
       if (account.signer || account.name === slot) continue;
       const key = this.tiesOf(instruction, account.name).find(({ other }) => other.startsWith(`${slot}.`));
       const whose = key === undefined ? undefined : this.whose(account.name, instruction, depth + 1);
-      if (whose?.kind === "agent") return { key: key!.other, account: account.name, evidence: whose.evidence, at: key!.at };
+      if (whose?.kind === "agent") return { key: key!.other, account: account.name, guess: whose.guess, at: key!.at };
     }
     return undefined;
   }
@@ -465,11 +484,39 @@ export class AccountEvidence {
     return undefined;
   }
 
+  /**
+   * Why the account at `path` may be one of each actor's: its seeds or the key
+   * it must equal rest on an account that is. Undefined when they do not, or
+   * when something all actors share fixes it as well.
+   */
+  private actorsOwn(instruction: IdlInstructionFacts, path: string, depth = 0): string | undefined {
+    if (depth > 8) return undefined;
+    const reached = this.identities.reach(instruction, path);
+    if (lookup(this.source.fixed, instruction.name)?.some((fixed) => fixed.address !== undefined && reached.has(fixed.path))) return undefined;
+    let own: string | undefined;
+    for (const node of reached.keys()) {
+      const holder = base(node);
+      const slot = instruction.accounts.find(({ name }) => name === holder);
+      if (!slot || slot.signer || (node !== holder && (holder === base(path) || this.field(instruction, holder)?.token))) continue;
+      if (node !== holder) {
+        const kind = this.whose(holder, instruction, depth + 1)?.kind;
+        if (kind === "shared") return undefined;
+        own ??= kind === "agent" ? `at \`${node}\`, and \`${holder}\` is the actor's own: whether each actor has one is not declared` : `at \`${node}\`, and nothing declares whose \`${holder}\` is`;
+        continue;
+      }
+      if (slot.address !== undefined) return undefined;
+      const named = this.seeds(instruction, slot)?.parts.flatMap((part) => ("key" in part && base(part.key) !== holder ? [base(part.key)] : [])) ?? [];
+      const theirs = named.find((name) => this.whose(name, instruction, depth + 1)?.kind === "agent");
+      if (theirs) own ??= `seeded by \`${theirs}\`, the actor's own: whether each actor has one is not declared`;
+    }
+    return own;
+  }
+
   /** Whose the account in `slot` is, following it to the signer or to shared state. */
-  private whose(name: string, instruction: IdlInstructionFacts, depth = 0): { kind: AccountRole["kind"]; evidence: Evidence } | undefined {
+  private whose(name: string, instruction: IdlInstructionFacts, depth = 0): { kind: AccountRole["kind"]; guess: boolean } | undefined {
     const slot = instruction.accounts.find((candidate) => candidate.name === name);
     if (!slot || depth > 8) return undefined;
-    if (slot.signer) return { kind: "agent", evidence: slot.name === actorSlot(instruction) ? "proven" : "guessed" };
+    if (slot.signer) return { kind: "agent", guess: slot.name !== actorSlot(instruction) };
     const data = this.dataType(instruction, slot);
     const selfSeeded = slot.seeds?.some((seed) => seed.kind === "account" && base(seed.path) === slot.name) ?? false;
     if (slot.seeds && !selfSeeded) {
@@ -477,12 +524,12 @@ export class AccountEvidence {
       if (parts.some((part) => part === undefined)) return undefined;
       return {
         kind: parts.some((part) => part!.kind === "agent") ? "agent" : "shared",
-        evidence: parts.every((part) => part!.evidence === "proven") ? "proven" : "guessed"
+        guess: parts.some((part) => part!.guess)
       };
     }
-    if (!data) return slot.address !== undefined || this.field(instruction, name)?.token?.kind === "mint" ? { kind: "shared", evidence: "proven" } : undefined;
+    if (!data) return slot.address !== undefined || this.field(instruction, name)?.token?.kind === "mint" ? { kind: "shared", guess: false } : undefined;
     const whose = this.whoseData(slot, instruction, data.type, depth);
-    return "reason" in whose ? undefined : { kind: whose.kind, evidence: data.evidence === "proven" ? whose.evidence : "guessed" };
+    return "reason" in whose ? undefined : { kind: whose.kind, guess: data.guess || whose.guess };
   }
 
   private dataType(
@@ -492,18 +539,18 @@ export class AccountEvidence {
     const field = this.field(instruction, slot.name);
     if (field && field.holds.kind !== "unchecked") {
       const type = field.holds.kind === "data" ? this.type(field.holds.type) : undefined;
-      return type && { type, evidence: "proven", basis: `\`Account<${type.name}>\` in the source`, at: field.at };
+      return type && { type, guess: false, basis: `\`Account<${type.name}>\` in the source`, at: field.at };
     }
     for (const other of instruction.accounts) {
       for (const seed of other.seeds ?? []) {
         if (seed.kind !== "account" || seed.type === undefined || !seed.path.startsWith(`${slot.name}.`)) continue;
         const type = this.type(seed.type);
-        if (type) return { type, evidence: "proven", basis: `a PDA seed in the IDL reads \`${seed.path}\` of a \`${type.name}\``, at: IN_IDL };
+        if (type) return { type, guess: false, basis: `a PDA seed in the IDL reads \`${seed.path}\` of a \`${type.name}\``, at: IN_IDL };
       }
     }
     if (field) return undefined;
     const type = this.type(slot.name);
-    return type && { type, evidence: "guessed", basis: `named like the IDL type \`${type.name}\`` };
+    return type && { type, guess: true, basis: `named like the IDL type \`${type.name}\`` };
   }
 
   /** What the source requires of this signer in a constraint init cannot follow. */
@@ -524,7 +571,7 @@ export class AccountEvidence {
         if (this.dataType(instruction, slot)?.type !== type) continue;
         const seeds = this.seeds(instruction, slot);
         if (seeds?.parts.every((part) => "bytes" in part)) places.set(JSON.stringify(seeds.parts), seeds);
-        else if (seeds !== undefined || slot.signer || this.field(instruction, slot.name)?.creates) elsewhere = true;
+        else if (seeds !== undefined || slot.signer || this.field(instruction, slot.name)?.creates || this.field(instruction, slot.name)?.zeroed) elsewhere = true;
         const signers = instruction.accounts.filter((other) => other.signer && other.name !== slot.name);
         const bySigner = signers.some((signer) => seedsNaming(slot, signer.name));
         if (slot.seeds) {
@@ -554,11 +601,11 @@ export class AccountEvidence {
   }
 
   /** How well a tie through `field` shows the account is the signer's own; undefined when it shows a trusted key. */
-  private ownsByField(type: IdlAccountFacts, field: string): Evidence | undefined {
+  private ownsByField(type: IdlAccountFacts, field: string): { guess: boolean } | undefined {
     const usage = this.usage.get(type.name)!;
-    if (usage.singleton) return undefined;
-    if (OWNER_FIELDS.has(lastName(field))) return usage.perUser ? "proven" : usage.usedUntied ? undefined : "guessed";
-    return field === "authority" && !usage.usedUntied ? "guessed" : undefined;
+    if (usage.singleton || (!usage.perUser && usage.usedUntied)) return undefined;
+    if (OWNER_FIELDS.has(lastName(field))) return { guess: !usage.perUser };
+    return field === "authority" && !usage.usedUntied ? { guess: true } : undefined;
   }
 
   // ---------- instructions no persona may send ----------

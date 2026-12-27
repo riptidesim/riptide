@@ -20,7 +20,7 @@ import {
   type IdlFacts,
   type IdlInstructionFacts
 } from "./idl-facts.js";
-import { AccountEvidence, signsForItself, type AccountRole, type Evidence, type Grounds, type InstructionAccounts, type SlotMapping } from "./account-evidence.js";
+import { AccountEvidence, evidenceLine, signsForItself, type AccountRole, type Grounds, type InstructionAccounts, type SlotMapping } from "./account-evidence.js";
 import { knownApart, mayBe, sameAccount, type AccountIdentity, type KeyValue } from "./account-identity.js";
 import { ADAPTER_LINEAGE_TEXT_MAX_LEN } from "../schemas/adapter.js";
 import type { ArgLeaf } from "../sim/arg-leaves.js";
@@ -51,8 +51,6 @@ export interface DefaultedInstruction {
   amount?: string;
   /** Slippage floors, sent as 0: the persona accepts any result. */
   floors: string[];
-  /** `guessed` when any slot, the amount or a floor is. */
-  evidence: Evidence;
   /** False when only the IDL was read: it does not list every signer rule or account a handler needs. */
   sourceRead: boolean;
   accounts: SlotMapping[];
@@ -151,7 +149,6 @@ export function planDefaultAdapter(facts: IdlFacts, source: AnchorProgramFacts =
       amount: args.amount,
       floors: args.floors,
       sourceRead,
-      evidence: !sourceRead || args.amount !== undefined || args.floors.length > 0 || mappings.some((mapping) => mapping.evidence === "guessed") ? "guessed" : "proven",
       accounts: mappings
     });
   }
@@ -220,7 +217,7 @@ function whatToDeclare(
   ];
   const unknown = open.some(({ holds }) => holds === undefined) && facts.accounts.length > 0;
   const undecided = undecidedAccounts(instruction, mappings, declared, evidence);
-  const chosen = choices.map(({ slot, fits }): SlotMapping => ({ slot, how: "account", evidence: "guessed", basis: "the developer's choice", entry: `<${fits.length === 1 ? `${fits[0]!.entry} or another entry` : fits.map((fit) => fit.entry).join(" or ")}>` }));
+  const chosen = choices.map(({ slot, fits }): SlotMapping => ({ slot, how: "account", guess: true, basis: "the developer's choice", entry: `<${fits.length === 1 ? `${fits[0]!.entry} or another entry` : fits.map((fit) => fit.entry).join(" or ")}>` }));
   return (
     [
       ...already.map(({ name, kind }) => `\`${name}\` is declared as \`${kind}\`, for the instructions where that is known: check it is the one this instruction should take, or declare another and name it in \`account_entries\``),
@@ -247,7 +244,7 @@ function assumptions(accounts: DefaultedAccount[], instructions: DefaultedInstru
     );
   }
   for (const account of accounts) {
-    if (account.evidence === "guessed") lines.push(`GUESSED \`[accounts.${account.name}]\` is ${account.kind}: ${account.basis}.`);
+    if (account.guess) lines.push(`\`[accounts.${account.name}]\` is ${account.kind}, ${evidenceLine(account)}.`);
   }
   const unlisted = accounts.filter((account) => pdas.has(account.slot));
   if (unlisted.length > 0) {
@@ -267,16 +264,16 @@ function assumptions(accounts: DefaultedAccount[], instructions: DefaultedInstru
     }
   }
   for (const instruction of instructions) {
-    // A guessed entry has a line of its own above; one another instruction proves does not.
-    const provenElsewhere = (mapping: SlotMapping) => accounts.some(({ name, evidence }) => name === mapping.entry && evidence === "proven");
-    const guesses = instruction.accounts.filter((mapping) => mapping.evidence === "guessed" && (mapping.how !== "account" || provenElsewhere(mapping)));
+    // A guessed entry has a line of its own above; one another instruction declares does not.
+    const declaredElsewhere = (mapping: SlotMapping) => accounts.some(({ name, guess }) => name === mapping.entry && !guess);
+    const guesses = instruction.accounts.filter((mapping) => mapping.guess && (mapping.how !== "account" || declaredElsewhere(mapping)));
     const said = guesses.map((mapping) => `\`${mapping.slot}\` ${GUESS_WORDING[mapping.how]} (${mapping.basis})`);
     if (instruction.amount !== undefined) said.push(`\`${instruction.amount}\` is the amount a persona sizes (its name)`);
     if (instruction.floors.length > 0) {
       said.push(`${instruction.floors.map((name) => `\`${name}\``).join(", ")} is a slippage floor (its name), sent as 0: a persona takes any price, so a run says nothing about slippage protection`);
     }
     if (!instruction.sourceRead) said.push("only the IDL was read, and its handler may need a signer or an account the IDL does not declare");
-    if (said.length > 0) lines.push(`GUESSED \`${instruction.name}\`: ${said.join("; ")}.`);
+    if (said.length > 0) lines.push(`\`${instruction.name}\` rests on guesses to check: ${said.join("; ")}.`);
   }
   lines.push(
     "No invariants or `[semantics]` are declared: those need protocol meaning the IDL does not carry. The `/riptide-assess` Skill authors them."
@@ -344,8 +341,8 @@ function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: stri
         );
         return;
       }
-      // They are one account whatever each instruction shows of it, so the one that proves it speaks for it.
-      const { mapping } = reading.uses.find((use) => use.mapping.evidence === "proven") ?? reading.uses[0]!;
+      // They are one account whatever each instruction shows of it, so the one that declares it speaks for it.
+      const { mapping } = reading.uses.find((use) => !use.mapping.guess) ?? reading.uses[0]!;
       accounts.push({
         name: entry,
         slot,
@@ -353,7 +350,7 @@ function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: stri
         space,
         holds,
         is: role.is,
-        ...(mapping.evidence === "proven" ? { evidence: mapping.evidence, basis: mapping.basis, at: mapping.at } : { evidence: mapping.evidence, basis: mapping.basis, ...(mapping.at ? { at: mapping.at } : {}) }),
+        ...(mapping.guess ? { guess: mapping.guess, basis: mapping.basis, ...(mapping.at ? { at: mapping.at } : {}) } : { guess: mapping.guess, basis: mapping.basis, at: mapping.at }),
         usedBy: reading.uses.map((use) => use.instruction),
         observations:
           "decoder" in holds
@@ -653,7 +650,7 @@ export function renderDefaultAdapter(input: RenderDefaultAdapterInput): string {
 
   const accountBlocks = plan.accounts
     .map(
-      (account) => `# ${account.evidence}: ${account.basis}${account.at === undefined ? "" : ` (${account.at})`}
+      (account) => `# ${evidenceLine(account)}
 [accounts.${tomlKey(account.name)}]
 kind = "${account.kind}"
 ${[`space = ${account.space}`, ...holdsLines(account)].join("\n")}`
@@ -667,7 +664,7 @@ ${[`space = ${account.space}`, ...holdsLines(account)].join("\n")}`
       const floors = instruction.floors.length === 0 ? "" : `, args = { ${instruction.floors.map((name) => `${argKey(name)} = 0`).join(", ")} }`;
       const renamed = renamedSlots(instruction.accounts);
       const accounts = renamed === undefined ? "" : `, ${renamed}`;
-      return `# ${instruction.evidence}\n${tomlKey(instruction.name)} = { action = ${tomlString(instruction.action)}${amount}${floors}${accounts} }`;
+      return `${tomlKey(instruction.name)} = { action = ${tomlString(instruction.action)}${amount}${floors}${accounts} }`;
     })
     .join("\n");
 
@@ -716,8 +713,8 @@ triggers = []`
   return `# Riptide adapter for ${programName}.
 #
 # Generated by \`riptide init\` from ${idlRelPath} and, when it is there, the
-# program's source. An entry marked "proven" is declared by one of them; one
-# marked "guessed" was read into a name, so check it before relying on a run.
+# program's source. The line above an entry names the place that declares it;
+# "a guess to check" is one the source does not settle: check it before a run.
 # [lineage] records every guess, and everything left out with its next step.
 #
 # What a run over this adapter produces is simulation evidence over the

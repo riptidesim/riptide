@@ -1,5 +1,5 @@
 // How `riptide init` decides what each account of an instruction is: from the
-// IDL and the program's source, marked proven or guessed, and left out rather
+// IDL and the program's source, with where it is declared or that it is a guess, and left out rather
 // than mapped wrong.
 
 import test from "node:test";
@@ -19,11 +19,10 @@ import { GenericIdlSchema } from "../src/sim/idl.js";
 
 interface Mapping {
   instruction: string;
-  evidence: string;
   amount: string | null;
   args: Record<string, number>;
   source_read: boolean;
-  accounts: Array<{ slot: string; how: string; entry?: string; evidence: string; basis: string; at?: string }>;
+  accounts: Array<{ slot: string; how: string; entry?: string; guess: boolean; basis: string; at?: string }>;
 }
 interface AdapterJson {
   mapped_instructions: string[];
@@ -244,7 +243,7 @@ test("a vault's deposit maps from its source types and constraints, not its slot
   assert.deepEqual(toml.accounts.user_tokens, { kind: "agent", space: 165, decoder: "spl_token_account" });
   assert.deepEqual(toml.accounts.deposit_mint, { kind: "shared", space: 82, decoder: "spl_mint" });
   // Its authority is declared, but any vault may be passed.
-  assert.equal(slotOf(json, "deposit", "vault_tokens")?.evidence, "guessed");
+  assert.equal(slotOf(json, "deposit", "vault_tokens")?.guess, true);
   assert.match(slotOf(json, "deposit", "vault_tokens")!.basis, /`vault_state` its authority.*no constraint fixes which account/);
   assert.match(slotOf(json, "deposit", "user_tokens")!.basis, /`user`/);
   assert.notEqual(json.readiness.status, "rejected", json.readiness.findings.join("\n"));
@@ -253,12 +252,11 @@ test("a vault's deposit maps from its source types and constraints, not its slot
 test("a guess is marked wherever the mapping is shown", async () => {
   const { json, toml, body } = await init(BANK_IDL, BANK_RS);
   const program = slotOf(json, "deposit", "token_program")!;
-  assert.equal(program.evidence, "guessed");
+  assert.equal(program?.guess, true);
   assert.match(program.basis, /Token-2022/);
-  assert.equal(json.mappings.find((entry) => entry.instruction === "deposit")!.evidence, "guessed");
-  assert.match(toml.lineage.inferred_assumptions.join("\n"), /GUESSED `deposit`: .*`token_program`.*`amount` is the amount/);
-  assert.match(body, /# guessed\ndeposit = /);
-  assert.match(body, /# guessed: [^\n]*no constraint fixes which account `[^\n]*\n\[accounts\.vault_tokens\]/);
+  assert.match(toml.lineage.inferred_assumptions.join("\n"), /`deposit` rests on guesses to check: .*`token_program`.*`amount` is the amount/);
+  assert.doesNotMatch(body, /proven|guessed/i);
+  assert.match(body, /# a guess to check: from programs\/bank\/src\/lib\.rs:\d+[^\n]*no constraint fixes which account `[^\n]*\n\[accounts\.vault_tokens\]/);
 });
 
 test("an instruction only a stored key may sign is not a persona action", async () => {
@@ -299,8 +297,8 @@ test("a slippage floor is sent as 0, marked as a guess and said when init runs",
   assert.match(unmapped(json, "swap").next, /`min_amount_out` is sent as 0: check whether this is your slippage limit/);
   assert.deepEqual(toml.instructions.redeem, { action: "redeem", amount: "shares", args: { min_assets_out: 0 } });
   const redeem = json.mappings.find((entry) => entry.instruction === "redeem")!;
-  assert.deepEqual([redeem.evidence, redeem.args], ["guessed", { min_assets_out: 0 }]);
-  assert.match(toml.lineage.inferred_assumptions.join("\n"), /GUESSED `redeem`: .*`min_assets_out` is a slippage floor \(its name\), sent as 0/);
+  assert.deepEqual(redeem.args, { min_assets_out: 0 });
+  assert.match(toml.lineage.inferred_assumptions.join("\n"), /`redeem` rests on guesses to check: .*`min_assets_out` is a slippage floor \(its name\), sent as 0/);
   assert.notEqual(json.readiness.status, "rejected", json.readiness.findings.join("\n"));
 });
 
@@ -582,7 +580,7 @@ pub struct OpenRound<'info> {
   assert.equal(toml.instructions?.open_round, undefined);
 });
 
-test("a shared account is only proven shared when every seed can be read", async () => {
+test("a shared account is a guess unless every seed can be read", async () => {
   const { json } = await init({
     instructions: [
       {
@@ -598,7 +596,7 @@ test("a shared account is only proven shared when every seed can be read", async
     accounts: [{ name: "Ledger", discriminator: DISCRIMINATOR }],
     types: [{ name: "Ledger", type: { kind: "struct", fields: [u64("total")] } }]
   });
-  assert.equal(slotOf(json, "poke", "ledger")?.evidence, "guessed");
+  assert.equal(slotOf(json, "poke", "ledger")?.guess, true);
 });
 
 test("an instruction too large to explain in one lineage entry does not get the adapter rejected", async () => {
@@ -625,7 +623,7 @@ test("an instruction too large to explain in one lineage entry does not get the 
 test("holding a token account does not prove who may sign", async () => {
   const { json } = await init(BANK_IDL, BANK_RS);
   const user = slotOf(json, "deposit", "user")!;
-  assert.equal(user.evidence, "guessed");
+  assert.equal(user?.guess, true);
   assert.match(user.basis, /a check inside the handler would not show/);
 });
 
@@ -685,7 +683,7 @@ test("an `authority` is guessed to act for an owner whose account stores a sessi
   const { json, toml } = await init(DELEGATE_IDL, DELEGATE_RS);
   assert.equal(toml.accounts.ledger?.kind, "agent");
   const ledger = slotOf(json, "spend", "ledger")!;
-  assert.equal(ledger.evidence, "guessed");
+  assert.equal(ledger?.guess, true);
   assert.match(ledger.basis, /`ledger\.session_key`/);
   assert.match(unmapped(json, "collect").reason, /`ledger` is a `Ledger` that stores its `owner`/);
 
@@ -695,12 +693,11 @@ test("an `authority` is guessed to act for an owner whose account stores a sessi
   assert.match(unmapped((await init(keyless, DELEGATE_RS)).json, "spend").reason, /`ledger` is a `Ledger` that stores its `owner`/);
 });
 
-test("nothing read from the IDL alone is called proven for the whole instruction", async () => {
+test("an instruction read from the IDL alone says so", async () => {
   const { json, toml } = await init({ ...DELEGATE_IDL, instructions: DELEGATE_IDL.instructions.slice(0, 1) });
   const [opened] = json.mappings;
-  assert.equal(opened!.evidence, "guessed");
   assert.equal(opened!.source_read, false);
-  assert.match(toml.lineage.inferred_assumptions.join("\n"), /GUESSED `open_ledger`: only the IDL was read/);
+  assert.match(toml.lineage.inferred_assumptions.join("\n"), /`open_ledger` rests on guesses to check: only the IDL was read/);
   const withSource = await init(DELEGATE_IDL, DELEGATE_RS);
   assert.equal(withSource.json.mappings[0]!.source_read, true);
 });
@@ -1111,7 +1108,7 @@ test("`a || b` is neither a nor b: the account is left to the developer with bot
 
 test("`a && b` requires both", async () => {
   const { json } = await initMoves([{ name: "deposit", account: "constraint = (owner_tokens.mint == USDC_MINT) && owner_tokens.owner == owner.key()" }]);
-  assert.equal(slotOf(json, "deposit", "owner_tokens")?.evidence, "proven");
+  assert.equal(slotOf(json, "deposit", "owner_tokens")?.guess, false);
 });
 
 test("an instruction that names no mint does not join the only one named elsewhere", async () => {
@@ -1155,24 +1152,24 @@ test("a signer under `||` is not the actor", async () => {
   }
 });
 
-test("proven names the line that proves it", async () => {
+test("an account that is no guess names the lines that declare it", async () => {
   const { json, body } = await initMoves([{ name: "deposit", account: `token::mint = USDC_MINT,\n        ${OWNED}` }]);
-  const { evidence, at } = slotOf(json, "deposit", "owner_tokens")!;
-  assert.equal(evidence, "proven");
+  const { guess, at } = slotOf(json, "deposit", "owner_tokens")!;
+  assert.equal(guess, false);
   // The source opens with an empty line: `token::mint` is on line 9, `token::authority` on 10.
   assert.equal(at, "programs/bank/src/lib.rs:10, programs/bank/src/lib.rs:9");
-  assert.ok(body.includes(`(${at})\n[accounts.owner_tokens]`), body);
+  assert.ok(body.includes(`# from ${at}: the source makes`), body);
   const vault = await init(BANK_IDL, BANK_RS);
   for (const { instruction, accounts } of vault.json.mappings) {
-    for (const account of accounts) assert.ok(account.evidence !== "proven" || account.at, `${instruction}.${account.slot}`);
+    for (const account of accounts) assert.ok(account.guess || account.at, `${instruction}.${account.slot}`);
   }
 });
 
-test("a check of an account's own state does not leave open which account it is, but it is not proof either", async () => {
+test("a check of an account's own state does not leave open which account it is, but it makes it a guess", async () => {
   const checked = (rule: string) => ({ accounts: [{ name: "pool" }], fields: `#[account(constraint = ${rule})]\n    pub pool: Account<'info, Pool>,` });
   const move = { name: "deposit", account: `token::mint = USDC_MINT, ${OWNED}` };
   const own = (await initMoves([{ ...move, ...checked("pool.is_open()") }])).json;
-  assert.equal(slotOf(own, "deposit", "pool")?.evidence, "guessed");
+  assert.equal(slotOf(own, "deposit", "pool")?.guess, true);
   assert.match(slotOf(own, "deposit", "pool")!.basis, /`pool\.is_open\(\)`/);
   const other = (await initMoves([{ ...move, ...checked("is_ours(&pool)") }])).json;
   assert.match(unmapped(other, "deposit").reason, /`pool` is limited by a constraint init cannot follow \(`is_ours\(&pool\)`/);
@@ -1232,24 +1229,27 @@ test("an account reached through a PDA is another one where the seeds are others
   for (const [what, run] of Object.entries(cases)) {
     const { of, body } = await run();
     assert.notEqual(of[0]!.entry, of[1]!.entry, what);
-    if (what === "mint, seeds in the source alone") assert.match(body, /at a PDA of `b"reward"`, which the IDL leaves out [^\n]*\n\[accounts\.mint_in_stake\]/);
+    if (what === "mint, seeds in the source alone") assert.match(body, /at a PDA of `b"reward"`, which the IDL leaves out[^\n]*\n\[accounts\.mint_in_stake\]/);
   }
   for (const same of [
     await twice("owner_tokens", [mint("share"), mint("share")], listed("mint", ["share", "share"])),
     await twice("owner_tokens", [pool("senior"), pool("senior")], listed("pool", ["senior", "senior"]))
   ]) {
     assert.equal(same.of[0]!.entry, same.of[1]!.entry);
-    assert.deepEqual(same.of.map(({ evidence }) => evidence), ["proven", "proven"]);
+    assert.deepEqual(same.of.map(({ guess }) => guess), [false, false]);
   }
 });
 
-test("nothing is proven that rests on an account the instruction does not fix", async () => {
+test("what rests on an account the instruction does not fix is a guess", async () => {
   const vault = (constraints: string, pool = MAIN_POOL_FIELD) => `${pool}\n    #[account(mut, ${constraints})]\n    ${VAULT_FIELD}`;
   const OF_POOL = "token::mint = pool.usdc, token::authority = pool";
   const constant = pda("pool", seed("pool"));
   const market = (seeds: string) => seededBy(seeds, "pub pool: Account<'info, Pool>,");
   const cases: Array<[string, string, unknown, RegExp | undefined]> = [
-    ["a pool at constant seeds", vault(OF_POOL), constant, undefined],
+    ["the pool's associated account", vault(OF_POOL.replaceAll("token::", "associated_token::")), constant, undefined],
+    ["the address the pool stores", vault("address = pool.usdc"), constant, undefined],
+    ["any account of the pool's in that mint", vault(OF_POOL), constant, /any other token account of that mint and authority would pass/],
+    ["a mint another token account stores", `${token(`token::mint = pool.usdc, ${OWNED}`)}\n    ${vault('seeds = [b"vault", owner_tokens.mint.as_ref()], bump, token::mint = pool.usdc, token::authority = pool')}`, constant, /the seeds of `vault` take `owner_tokens\.mint`/],
     ["an arg in the vault's seeds", vault(`seeds = [b"vault", &amount.to_le_bytes()], bump, ${OF_POOL}`), constant, /the seeds of `vault` take `&amount\.to_le_bytes\(\)`/],
     ["an arg in the pool's seeds", vault(OF_POOL, market('b"pool", id.as_ref()')), pda("pool", seed("pool"), { kind: "arg", path: "id" }), /the seeds of `pool` take `id`/],
     ["a pool any caller chooses", vault(OF_POOL, "#[account(mut)]\n    pub pool: Account<'info, Pool>,"), { name: "pool", writable: true }, /no constraint fixes which account `pool` is/],
@@ -1257,7 +1257,7 @@ test("nothing is proven that rests on an account the instruction does not fix", 
   ];
   for (const [what, fields, pool, why] of cases) {
     const [deposit] = (await twice("vault", [fields, fields], [[pool], [pool]])).of;
-    assert.equal(deposit!.evidence, why ? "guessed" : "proven", `${what}: ${deposit!.basis}`);
+    assert.equal(deposit!.guess, why !== undefined, `${what}: ${deposit!.basis}`);
     if (why) assert.match(deposit!.basis, why, what);
   }
 });
@@ -1278,7 +1278,7 @@ pub struct Deposit<'info> {
   }
 });
 
-test("source that may be another program's proves nothing", async () => {
+test("what source that may be another program's declares is a guess", async () => {
   const source = `pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> { Ok(()) }
 #[derive(Accounts)]
 pub struct Deposit<'info> {
@@ -1290,8 +1290,8 @@ pub struct Deposit<'info> {
   for (const folder of ["bank", "other"]) {
     const { json } = await init(idl, source, { "constants.rs": USDC_CONST }, folder);
     for (const slot of ["owner_tokens", "token_program"]) {
-      const { evidence, basis } = slotOf(json, "deposit", slot)!;
-      assert.equal(evidence, folder === "bank" ? "proven" : "guessed", `${folder} ${slot}`);
+      const { guess, basis } = slotOf(json, "deposit", slot)!;
+      assert.equal(guess, folder !== "bank", `${folder} ${slot}`);
       if (folder === "other") assert.match(basis, /the source is that of `other`, the only program here, whose name is not the IDL's/);
     }
   }
@@ -1325,4 +1325,40 @@ test("setup is told where a mint must be, and which entries may be one account",
   ]);
   assert.match(open.gap("mint"), /at a fresh address.*`mint_in_stake` fills the same slot in other instructions: if the program means one account, create it once/);
   assert.match(open.notes, /does not say whether `mint` .* and `mint_in_stake` .* are one account/);
+});
+
+test("an account each actor may have one of is not mapped as one all share", async () => {
+  const position = seededBy('b"position", owner.key().as_ref()', "pub position: Account<'info, Pool>,");
+  const seeds = 'seeds = [b"vault", owner.key().as_ref()], bump';
+  const OF_POOL = "token::mint = pool.usdc, token::authority = pool";
+  const cases: Array<[string, string, string, RegExp]> = [
+    ["an address the actor's own account stores", "vault", `${position}\n    #[account(mut, address = position.mint, ${OF_POOL})]\n    ${VAULT_FIELD}`, /at `position\.mint`, and `position` is the actor's own: whether each actor has one is not declared/],
+    ["a mint the actor's own account stores", "vault", `${position}\n    #[account(mut, token::mint = position.mint, token::authority = pool)]\n    ${VAULT_FIELD}`, /at `position\.mint`/],
+    ["a vault seeded by the actor", "vault", `#[account(mut, ${seeds}, ${OF_POOL})]\n    ${VAULT_FIELD}`, /seeded by `owner`, the actor's own/],
+    ["a mint seeded by the actor", "vault", `#[account(mut, ${seeds})]\n    pub vault: Account<'info, Mint>,`, /is a mint seeded by `owner`/],
+    ["a data account seeded by the actor", "vault", `#[account(mut, ${seeds})]\n    pub vault: Account<'info, Ledger>,`, /is a `Ledger` seeded by `owner`/],
+    ["one address for every actor's own", "vault", `#[account(mut, address = pool.usdc, ${OWNED})]\n    ${VAULT_FIELD}`, /is a token account of the actor at one address, `pool\.usdc`/]
+  ];
+  for (const [what, slot, fields, why] of cases) {
+    const { json, toml } = await init(
+      {
+        instructions: [
+          {
+            name: "deposit",
+            discriminator: [1],
+            accounts: [{ name: "owner", signer: true }, pda("pool", seed("pool")), ...(fields.includes("position") ? [pda("position", seed("position"), key("owner"))] : []), { name: slot, writable: true }, { name: "token_program" }],
+            args: [u64("amount")]
+          }
+        ],
+        accounts: ["Pool", "Ledger"].map((name) => ({ name, discriminator: DISCRIMINATOR })),
+        types: [
+          { name: "Pool", type: { kind: "struct", fields: [{ name: "mint", type: "pubkey" }, { name: "usdc", type: "pubkey" }] } },
+          { name: "Ledger", type: { kind: "struct", fields: [u64("total")] } }
+        ]
+      },
+      `pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> { Ok(()) }\n#[derive(Accounts)]\npub struct Deposit<'info> {\n    pub owner: Signer<'info>,\n    ${MAIN_POOL_FIELD}\n    ${fields}\n    pub token_program: Program<'info, Token>,\n}`
+    );
+    assert.match(unmapped(json, "deposit").reason, why, what);
+    assert.equal(toml.accounts?.[slot], undefined, what);
+  }
 });

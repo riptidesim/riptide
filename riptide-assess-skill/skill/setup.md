@@ -33,10 +33,10 @@ Declaration.
 `riptide init --json` returns, per adapter, what it mapped and what it did not:
 
 - `mappings`: each mapped instruction with what fills each account slot.
-  `evidence = "proven"` means the IDL or the program's source declares it, at
-  the lines in `at`, down to constants or the actor. It says nothing of checks
-  inside the handler. For every `guessed` one, `basis` names what is not fixed:
-  read the handler and confirm or correct it before a run relies on it;
+  `at` names the lines, or the IDL, that declare it, and `basis` what they say:
+  what the program declares, not that no other account would pass, and nothing
+  of checks inside the handler. For every one with `guess: true`, read the
+  handler and confirm or correct it before a run relies on it;
   `[lineage].inferred_assumptions` lists the same guesses.
 - `unmapped_instructions`: every other instruction with its `reason` and
   `next`. When `accounts_resolved` is true, `next` holds the `[instructions]`

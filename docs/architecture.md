@@ -332,18 +332,17 @@ text output without it is a debugging aid for contributors.
   mapped instruction, what fills each account slot (`how`, and in `entry`
   the `[accounts]` entry when one does), the `amount` arg, the `args`
   sent as a fixed value (a slippage floor such as `min_shares_out`, sent
-  as 0), and whether each is `proven` (the IDL or the program's source
-  declares it) or `guessed` (read into a name), with its `basis`. A proven
-  account has `at`, the `file:line` places (or `the IDL`) that declare it,
-  and everything it rests on is fixed in that instruction: a token account of
-  `pool.mint` is `proven` only where constants or the actor fix which `pool`,
-  otherwise it is `guessed` and `basis` names what is not fixed. Checks inside
-  a handler are not read. Two slots share an entry only when the source gives
+  as 0). Each account has its `basis` and `at`, the `file:line` places (or
+  `the IDL`) that declare it. `guess: true` marks one to check: no place
+  declares it, or it rests on something the instruction does not fix, which
+  `basis` names. `at` says what the program declares, not that no other
+  account would pass, and checks inside a handler are not read. An account
+  each actor may have one of is not mapped unless the program declares whose
+  it is. Two slots share an entry only when the source gives
   them the same mint and authority, or the same address; a slot whose account the source leaves open
   (no mint named, `||`, a constant with no single address, an accounts struct
   defined twice) is not mapped, and its `reason` names the choices. An
-  instruction whose source was not found has `source_read: false` and is
-  never `proven` as a whole. Its
+  instruction whose source was not found has `source_read: false`. Its
   `unmapped_instructions` covers every other instruction: `reason`,
   `next`, and `accounts_resolved` when only its args or a decision are
   missing. Its `readiness` is the verdict `riptide readiness` gives that
