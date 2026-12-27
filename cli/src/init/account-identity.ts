@@ -106,7 +106,7 @@ interface Value {
 
 /** More accounts than this between a key and what fixes it: init stops following. */
 const MAX_STEPS = 6;
-/** An account that must equal several keys gives each PDA under it several names. */
+/** An account that must equal several keys gives each one under it several names: the shortest are kept. */
 const MAX_NAMES = 8;
 
 interface Tie {
@@ -115,13 +115,27 @@ interface Tie {
 }
 
 export class IdentityReader {
+  private readonly known = new Map<string, KeyValue>();
+
   constructor(
     private readonly source: AnchorProgramFacts,
-    private readonly slotFacts: (instruction: IdlInstructionFacts, slot: string) => SlotFacts
+    private readonly slotFacts: (instruction: IdlInstructionFacts, slot: string) => SlotFacts,
+    /** Called for every key read; it throws to stop a search that grew too long. */
+    private readonly spend: () => void
   ) {}
 
   /** What the source requires the key at `path` (`vault`, `vault.mint`) to be. `within` are the accounts whose own value waits on this one. */
   of(instruction: IdlInstructionFacts, path: string, within: readonly string[] = []): KeyValue {
+    const key = [instruction.name, path, ...within].join(" ");
+    const known = this.known.get(key);
+    if (known) return known;
+    this.spend();
+    const value = this.read(instruction, path, within);
+    this.known.set(key, value);
+    return value;
+  }
+
+  private read(instruction: IdlInstructionFacts, path: string, within: readonly string[]): KeyValue {
     const reached = this.reach(instruction, path);
     // Whatever its seat is called and wherever its key is stored, the actor is one key.
     const actor = actorSlot(instruction);
@@ -149,7 +163,7 @@ export class IdentityReader {
     }
     // One settled value says which key it is; the others say nothing more.
     const settled = values.filter((value) => value.unsettled === undefined);
-    const names = new Map((settled.length > 0 ? settled : values).map(({ key, shown }) => [key, shown]));
+    const names = shortest(new Map((settled.length > 0 ? settled : values).map(({ key, shown }) => [key, shown])));
     const rests = settled.length > 0 ? undefined : (values[0]?.unsettled ?? unsettled);
     return {
       keys: [...names.keys()].sort(),
@@ -181,13 +195,14 @@ export class IdentityReader {
     const { address, seeds } = this.slotFacts(instruction, slot);
     if (address !== undefined) return { values: [{ key: `=${address}`, shown: shownKey(address) }] };
     if (seeds === undefined) return { values: [] };
+    const waiting = within.includes(slot) ? within : [...within, slot];
     const parts = seeds.parts.map((part): Value[] => {
       if ("bytes" in part) return [{ key: part.bytes, shown: "" }];
       const open = (what: string): Value[] => [{ key: `?${what}`, shown: "", unsettled: `the seeds of \`${slot}\` take \`${what}\`, which can differ from call to call` }];
       if ("unsettled" in part) return open(part.unsettled);
       const holder = base(part.key);
       if (holder === slot || !instruction.accounts.some(({ name }) => name === holder)) return open(part.key);
-      const found = part.key === holder ? this.which(instruction, holder, [...within, slot]) : this.stored(instruction, part.key, slot, [...within, slot]);
+      const found = part.key === holder ? this.which(instruction, holder, waiting) : this.stored(instruction, part.key, slot, waiting);
       return found.length > 0 ? found : open(part.key);
     });
     const unsettled = parts.flat().find((value) => value.unsettled !== undefined)?.unsettled;
@@ -203,10 +218,17 @@ export class IdentityReader {
     if (slot === actorSlot(instruction)) return [{ key: "actor", shown: shownKey(slot) }];
     const { type } = this.slotFacts(instruction, slot);
     const byName = (unsettled: string): Value[] => [{ key: `${slot}:${type ?? ""}`, shown: shownKey(slot), unsettled }];
-    if (within.includes(slot) || within.length >= MAX_STEPS) return byName(unfixed(slot));
-    const { keys, shown, unsettled } = this.of(instruction, slot, within);
+    if (within.includes(slot)) return byName(unfixed(this.namedOf(instruction, within.slice(within.indexOf(slot)))));
+    if (within.length >= MAX_STEPS) return byName(unfixed(slot));
+    const { keys, shown, unsettled } = this.of(instruction, slot, [...within, slot]);
     if (keys.length === 0) return byName(unsettled ?? unfixed(slot));
     return keys.map((key) => ({ key, shown, ...(unsettled === undefined ? {} : { unsettled }) }));
+  }
+
+  /** The account of a ring to name, the same one wherever the reading began: a PDA when there is one. */
+  private namedOf(instruction: IdlInstructionFacts, ring: readonly string[]): string {
+    const seeded = ring.filter((slot) => this.slotFacts(instruction, slot).seeds !== undefined);
+    return [...(seeded.length > 0 ? seeded : ring)].sort()[0]!;
   }
 
   /** A stored key, by the account that stores it. */
@@ -234,6 +256,12 @@ export class IdentityReader {
   private choiceKeys(instruction: IdlInstructionFacts, choice: string, within: readonly string[]): string[] {
     return choice.includes(".") ? this.stored(instruction, choice, "", within).map(({ key }) => key) : [`slot ${choice}`];
   }
+}
+
+function shortest(names: Map<string, string>): Map<string, string> {
+  if (names.size <= MAX_NAMES) return names;
+  const kept = [...names.keys()].sort((a, b) => a.length - b.length || (a < b ? -1 : 1)).slice(0, MAX_NAMES);
+  return new Map([...names].filter(([key]) => kept.includes(key)));
 }
 
 export function unfixed(slot: string): string {

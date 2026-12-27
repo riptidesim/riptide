@@ -1463,3 +1463,88 @@ test("an account is declared only if everything it rests on is", async () => {
     }
   }
 });
+
+/** What init says of each account, by slot, whatever order they are listed in. */
+const said = (json: AdapterJson, instruction: string) =>
+  Object.fromEntries((json.mappings.find((entry) => entry.instruction === instruction)?.accounts ?? []).map(({ slot, guess, entry, basis }) => [slot, { guess, entry, basis }]).sort());
+
+/** Data accounts of one instruction, each with the accounts its `has_one` names. */
+type Links = Array<[string, string[]]>;
+async function crank(order: Links) {
+  const cap = (name: string) => name[0]!.toUpperCase() + name.slice(1);
+  const started = Date.now();
+  const { json, toml } = await init(
+    {
+      instructions: [
+        { name: "crank", discriminator: [1], accounts: [{ name: "owner", signer: true }, ...order.map(([name]) => ({ name, writable: true }))], args: [u64("amount")] },
+        { name: "deposit", discriminator: [2], accounts: [{ name: "owner", signer: true }, pda("pool", seed("pool"))], args: [u64("amount")] }
+      ],
+      accounts: ["Pool", ...order.map(([name]) => cap(name))].map((name) => ({ name, discriminator: DISCRIMINATOR })),
+      types: [["pool", []] as [string, string[]], ...order].map(([name, stores]) => ({ name: cap(name), type: { kind: "struct", fields: [...stores.map((other) => ({ name: other, type: "pubkey" })), u64("total")] } }))
+    },
+    `pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> { Ok(()) }\n#[derive(Accounts)]\npub struct Deposit<'info> {\n    pub owner: Signer<'info>,\n    ${MAIN_POOL_FIELD}\n}\npub fn crank(ctx: Context<Crank>, amount: u64) -> Result<()> { Ok(()) }\n#[derive(Accounts)]\npub struct Crank<'info> {\n    pub owner: Signer<'info>,\n${order
+      .map(([name, stores]) => `    #[account(${["mut", ...stores.map((other) => `has_one = ${other}`)].join(", ")})]\n    pub ${name}: Account<'info, ${cap(name)}>,`)
+      .join("\n")}\n}`
+  );
+  // A second on an idle machine is plenty; tests share theirs.
+  assert.ok(Date.now() - started < 5_000, `took ${Date.now() - started} ms`);
+  return { json, toml };
+}
+const linked = (count: number, stores: (at: number, other: number) => boolean): Links => {
+  const names = Array.from({ length: count }, (_, at) => `part${at}`);
+  return names.map((name, at) => [name, names.filter((_, other) => stores(at, other))]);
+};
+const LINKED: Array<[string, Links]> = [
+  ["an account that names itself", linked(1, () => true)],
+  ["two accounts that name each other", linked(2, (at, other) => at !== other)],
+  ["a ring of three", linked(3, (at, other) => other === (at + 1) % 3)],
+  ["one account and six that name it back", linked(7, (at, other) => at !== other && (at === 0 || other === 0))],
+  ["a chain of eighteen", linked(18, (at, other) => other === at + 1)],
+  ["nine accounts, each naming all after it", linked(9, (at, other) => other > at)]
+];
+for (const [what, links] of LINKED) {
+  test(`${what}: init maps them as guesses, in any order`, async () => {
+    const found = said((await crank(links)).json, "crank");
+    for (const [name] of links) assert.equal(found[name]?.guess, true, name);
+    const mapped = (accounts: typeof found) => Object.entries(accounts).map(([slot, { guess, entry }]) => [slot, guess, entry]);
+    assert.deepEqual(mapped(said((await crank([...links].reverse())).json, "crank")), mapped(found));
+  });
+}
+
+test("init gives up on accounts linked in too many ways, and still writes the adapter", async () => {
+  const { json, toml } = await crank(linked(14, (at, other) => at !== other));
+  assert.match(unmapped(json, "crank").reason, /name each other in more ways than init follows/);
+  assert.deepEqual(json.mapped_instructions, ["deposit"]);
+  assert.match(toml.lineage.unsupported_fields.join("\n"), /instruction `crank` — its accounts name each other in more ways than init follows: add its `\[instructions\]` entry by hand/);
+});
+
+test("what an account is in one instruction says nothing about its name in another", async () => {
+  const BOOK = "pub book: Account<'info, Book>,";
+  const books = { sweep: `#[account(mut, address = pool.book)]\n    ${BOOK}`, stake: seededBy('b"book", owner.key().as_ref()', BOOK) };
+  const struct = (name: string) => name[0]!.toUpperCase() + name.slice(1);
+  for (const names of [["sweep", "stake"], ["stake", "sweep"]] as Array<Array<keyof typeof books>>) {
+    const { json } = await init(
+      {
+        instructions: names.map((name, at) => ({
+          name,
+          discriminator: [at + 1],
+          accounts: [{ name: "owner", signer: true }, pda("pool", seed("pool")), { name: "book", writable: true }, { name: "vault", writable: true }, { name: "token_program" }],
+          args: [u64("amount")]
+        })),
+        accounts: ["Pool", "Book"].map((name) => ({ name, discriminator: DISCRIMINATOR })),
+        types: [
+          { name: "Pool", type: { kind: "struct", fields: ["usdc", "book"].map((name) => ({ name, type: "pubkey" })) } },
+          { name: "Book", type: { kind: "struct", fields: [{ name: "vault", type: "pubkey" }, u64("total")] } }
+        ]
+      },
+      names
+        .map(
+          (name) =>
+            `pub fn ${name}(ctx: Context<${struct(name)}>, amount: u64) -> Result<()> { Ok(()) }\n#[derive(Accounts)]\npub struct ${struct(name)}<'info> {\n    pub owner: Signer<'info>,\n    ${MAIN_POOL_FIELD}\n    ${books[name]}\n    #[account(mut, address = book.vault, token::mint = pool.usdc, token::authority = pool)]\n    ${VAULT_FIELD}\n    pub token_program: Program<'info, Token>,\n}`
+        )
+        .join("\n")
+    );
+    assert.deepEqual(json.mapped_instructions, ["sweep"], names.join());
+    assert.match(unmapped(json, "stake").reason, /`book`/, names.join());
+  }
+});
