@@ -313,9 +313,10 @@ Replace the Engine's `assessment.md` with the composed report, in this order:
    it as not exercised with a Gap saying why. When it lists calls sent at any
    price and a Breach whose runs landed one, set that limit in the adapter to
    what a real caller would accept, `riptide sim generate` and rerun: a Breach
-   that stays does not need the call. If you leave the limit at 0, say so in the
-   Causal Trace. The list covers what the adapter sends, not a transaction
-   `flows.rs` builds by hand.
+   that stays does not need a call without a limit. If you leave the limit at
+   0, say so in the Causal Trace. The list covers what the adapter sends under a
+   name such as `min_amount_out`, not a limit with another name and not a
+   transaction `flows.rs` builds by hand; check those yourself.
 3. `## Gaps` — each Gap with its reason and unblock.
 4. `## Invariants` — every invariant by its ID, labelled Floor Invariant or
    agent-authored, with its Firing Check result and outcome.

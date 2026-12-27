@@ -26,41 +26,63 @@ export function argWords(arg: ArgLeaf): string[] {
   return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split("_");
 }
 
-/** An instruction the adapter sends with no limit on its price, and the args that would set one. */
+/** An instruction the adapter sends with no limit on its price, the args that would set one, and the personas that send it so. */
 export interface AnyPriceCall {
   instruction: string;
   action: string;
   args: string[];
+  personas: string[];
 }
 
-/** The runs that broke one invariant at one tested value and also landed such a call. */
+/** What a run shows of such calls: only a successful transaction counts, and only from a persona that sends it so. */
+export interface AnyPriceLanded {
+  /** The calls landed at any price, each with the personas that landed it. */
+  calls: AnyPriceCall[];
+  /** Those that may have been: their instruction landed only in transactions that do not say who sent them. */
+  unclear: AnyPriceCall[];
+  breaks: AnyPriceBreak[];
+}
+
+/** The runs that broke one invariant at one tested value, when any of them landed or may have landed such a call. */
 export interface AnyPriceBreak {
   invariant: string;
   coordinate: Record<string, number>;
-  /** Of `broke` runs, how many landed at least one of `instructions`. */
-  runs: number;
   broke: number;
-  instructions: string[];
+  /** The runs that landed at least one of `sent`, by seed. */
+  seeds: string[];
+  sent: string[];
+  /** How many of the other runs may have landed one of `unclear`. */
+  unclear_runs: number;
+  unclear: string[];
 }
 
-/** The mapped instructions whose slippage limit the generated executor sends as 0 for some persona. */
+/**
+ * The mapped instructions whose slippage limit the generated executor sends as
+ * 0, and for which personas. Personas that leave out different limits of one
+ * instruction are separate entries.
+ */
 export function anyPriceCalls(adapter: Adapter, idl: GenericIdl): AnyPriceCall[] {
   return Object.entries(adapter.instructions).flatMap(([instruction, mapping]) => {
     const definition = idl.instructions.find((candidate) => candidate.name === instruction);
     if (!definition) return [];
-    const senders = Object.values(adapter.personas).filter((persona) => sends(persona, mapping.action));
-    const args = argLeaves(definition.args, idl)
-      .filter((arg) => arg.path !== mapping.amount && isSlippageLimit(arg) && isZero(mapping.args?.[arg.path], senders))
-      .map((arg) => arg.path);
-    return args.length > 0 ? [{ instruction, action: mapping.action, args }] : [];
+    const limits = argLeaves(definition.args, idl).filter((arg) => arg.path !== mapping.amount && isSlippageLimit(arg));
+    const calls = new Map<string, AnyPriceCall>();
+    for (const [id, persona] of Object.entries(adapter.personas)) {
+      if (!sends(persona, mapping.action)) continue;
+      const args = limits.filter((arg) => isZero(mapping.args?.[arg.path], persona)).map((arg) => arg.path);
+      if (args.length === 0) continue;
+      const call = calls.get(args.join()) ?? { instruction, action: mapping.action, args, personas: [] };
+      calls.set(args.join(), { ...call, personas: [...call.personas, id] });
+    }
+    return [...calls.values()];
   });
 }
 
 /** An arg the adapter leaves out is sent as 0. */
-function isZero(value: unknown, senders: PersonaDefinition[]): boolean {
+function isZero(value: unknown, sender: PersonaDefinition): boolean {
   if (typeof value === "string" && value.startsWith("@persona.")) {
-    const key = value.slice("@persona.".length);
-    return senders.some((persona) => isZero(persona.persona_args?.[key], []));
+    const own = sender.persona_args?.[value.slice("@persona.".length)];
+    return own === undefined || Number(own) === 0;
   }
   return value === undefined || value === false || Number(value) === 0;
 }

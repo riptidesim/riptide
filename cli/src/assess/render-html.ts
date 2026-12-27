@@ -430,18 +430,35 @@ function anyPriceBeside(model: AssessmentModel, breach: AssessmentContext["breac
     (entry) => entry.invariant === breach.invariant_id && sameCoordinate(entry.coordinate, breach.coordinate ?? {})
   );
   if (found === undefined) return [];
+  const { broke, seeds, sent, unclear, unclear_runs } = found;
+  const names = (values: string[]) => joined(values.map(code), ", ");
+  const replayed = seeds.includes(breach.seed) ? ", the one this command replays among them," : ", but not the one this command replays,";
+  const sure = html`${seeds.length} of the ${plural(broke, "run")} that broke it here${replayed} also sent ${names(sent)} at any price.`;
+  const maybe = html`${unclear_runs} of the ${plural(broke, "run")} that broke it here may also have sent ${names(unclear)} at any price.`;
   return [
-    html`<p class="note">${found.runs} of the ${plural(found.broke, "run")} that broke it here also sent ${joined(found.instructions.map(code), ", ")} at any price. This does not show that the Breach needs that call.</p>`
+    html`<p class="note">${joined([...(seeds.length > 0 ? [sure] : []), ...(unclear_runs > 0 ? [maybe] : [])], " ")} This does not show that the Breach needs that call.</p>`
   ];
 }
 
 /** The calls the run landed whose price limit the adapter sends as 0. */
 function anyPriceNote(model: AssessmentModel): Markup {
-  const calls = model.scope.any_price?.calls;
-  if (calls === undefined) return html`<p>Whether a call was sent at any price is not recorded.</p>`;
-  if (calls.length === 0) return html`<p>No mapped instruction the run landed is sent with a price limit of 0.</p>`;
-  const sent = calls.map((call) => html`${code(call.instruction)} is sent with ${joined(call.args.map(code), ", ")} 0`);
-  return html`<p>${joined(sent, ", ")}, so ${calls.length === 1 ? "it accepts" : "they accept"} any price. A caller who sets a limit may have ${calls.length === 1 ? "it" : "them"} refused.</p>`;
+  const landed = model.scope.any_price;
+  if (landed === undefined) return html`<p>Whether a call was sent at any price is not recorded.</p>`;
+  const names = (values: string[]) => joined(values.map(code), ", ");
+  const zero = (args: string[]) => html`${names(args)} 0`;
+  const sentences = [
+    ...(landed.calls.length > 0
+      ? [html`Sent at any price: ${joined(landed.calls.map((call) => html`${code(call.instruction)} by ${names(call.personas)} (${zero(call.args)})`), ", ")}. A caller who sets a limit may have that call refused.`]
+      : []),
+    ...(landed.unclear.length > 0
+      ? [html`May have been sent at any price: ${joined(landed.unclear.map((call) => html`${code(call.instruction)} (${zero(call.args)} when sent by ${names(call.personas)})`), ", ")}; the run does not record who sent it.`]
+      : []),
+    ...(landed.calls.length + landed.unclear.length === 0
+      ? [html`No call that landed had a limit the Engine knows by name (${code("min_…_out")} and the like) set to 0.`]
+      : []),
+    html`A limit under another name, or one set in ${code("flows.rs")}, is not checked.`
+  ];
+  return html`<p>${joined(sentences, " ")}</p>`;
 }
 
 export function gapList(gaps: AssessmentContext["gaps"]): Markup {

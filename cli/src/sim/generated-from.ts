@@ -181,13 +181,14 @@ export async function generatedActingPersonas(crateDir: string): Promise<string[
 /**
  * The instructions the crate at `crateDir` sends at any price, or null when its
  * record does not say. The list describes the crate as generated, so it stands
- * when the adapter or the IDL has changed since.
+ * when the adapter or the IDL has changed since. One that does not name the
+ * personas cannot be matched to what a run sent, so it does not say either.
  */
 export async function generatedAnyPrice(crateDir: string): Promise<AnyPriceCall[] | null> {
   const file = path.join(crateDir, GENERATED_FROM_FILE);
   if (!existsSync(file)) return null;
   const record = JSON.parse(await readFile(file, "utf8")) as Partial<GeneratedFrom>;
-  return Array.isArray(record.any_price) ? record.any_price : null;
+  return Array.isArray(record.any_price) && record.any_price.every((call) => Array.isArray(call.personas)) ? record.any_price : null;
 }
 
 function canonicalJson(value: unknown): string {

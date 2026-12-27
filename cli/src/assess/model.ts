@@ -38,7 +38,7 @@ import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js"
 import { compareCodePoints } from "../compare.js";
 import { valueOutcomes, type ValueOutcomes } from "../campaign/value-outcomes.js";
 import { changedGenerationInputs } from "../sim/generated-from.js";
-import type { AnyPriceBreak, AnyPriceCall } from "../sim/slippage-limits.js";
+import type { AnyPriceLanded } from "../sim/slippage-limits.js";
 import { changedRunFile, crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
 
 /**
@@ -332,10 +332,11 @@ export interface AssessmentScope {
   actors_exercised?: string[];
   /**
    * The calls the run landed that the adapter sends with a slippage limit of 0,
-   * and where an invariant broke in runs that landed one. Absent when the
-   * Engine Output does not record it.
+   * those it may have landed (`unclear`: the transaction does not say who sent
+   * it), and where an invariant broke in runs that landed one. Absent when the
+   * Engine Output does not record it, as for a run without a sweep.
    */
-  any_price?: { calls: AnyPriceCall[]; breaks: AnyPriceBreak[] };
+  any_price?: AnyPriceLanded;
   /** Transactions the program refused that the sim did not declare as expected; absent when none. */
   refusals?: GuidedSimRefusal[];
   /** Persona actions skipped before sending because an account they read was gone; absent when none. */
@@ -2762,14 +2763,7 @@ function resolveScope(
     ...(isGuidedSimDerived(summary) && summary.guided_sim_actors
       ? { actors_exercised: [...summary.guided_sim_actors].sort((a, b) => compareCodePoints(a, b)) }
       : {}),
-    ...(isGuidedSimDerived(summary) && summary.guided_sim_any_price && summary.guided_sim_any_price_breaks
-      ? {
-          any_price: {
-            calls: summary.guided_sim_any_price.filter((call) => summary.guided_sim_instructions?.includes(call.instruction)),
-            breaks: summary.guided_sim_any_price_breaks
-          }
-        }
-      : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_any_price_landed ? { any_price: summary.guided_sim_any_price_landed } : {}),
     ...(isGuidedSimDerived(summary) && summary.guided_sim_refusals?.length
       ? { refusals: summary.guided_sim_refusals }
       : {}),

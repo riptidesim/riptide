@@ -48,9 +48,9 @@ export interface SweepSpec {
   /** Every invariant the runtime recorded the simulation declares; left out, it recorded none, as before runtimes did. */
   declared?: string[];
   /** The calls `sim generate` recorded that the adapter sends at any price; left out, the crate's record does not say. */
-  anyPrice?: Array<{ instruction: string; action: string; args: string[] }>;
-  /** The instructions each run names as sent, in one successful transaction and one refused one. */
-  sends?: (value: number, replica: number) => { ok: string[]; refused?: string[] };
+  anyPrice?: Array<{ instruction: string; action: string; args: string[]; personas: string[] }>;
+  /** The instructions each run names as sent, in one successful transaction and one refused one, and who sent them; null records no sender. */
+  sends?: (value: number, replica: number) => { ok: string[]; refused?: string[]; actor?: string | null };
   flows?: number;
   /** Judge every invariant that breaks after each flow step too. */
   stepChecked?: boolean;
@@ -201,10 +201,11 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
   assert.equal(surfaced.exitCode, 0, surfaced.stdout);
 }
 
-function sent({ ok, refused }: { ok: string[]; refused?: string[] }): object[] {
+function sent({ ok, refused, actor = "borrower" }: ReturnType<NonNullable<SweepSpec["sends"]>>): object[] {
+  const by = actor === null ? {} : { actor };
   return [
-    { label: "borrow", ok: true, instructions: ok },
-    ...(refused ? [{ label: "borrow", ok: false, error: "custom program error", instructions: refused }] : [])
+    { label: "borrow", ok: true, instructions: ok, ...by },
+    ...(refused ? [{ label: "borrow", ok: false, error: "custom program error", instructions: refused, ...by }] : [])
   ];
 }
 

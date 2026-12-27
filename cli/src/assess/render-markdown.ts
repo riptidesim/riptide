@@ -137,16 +137,28 @@ function renderScope(model: AssessmentModel, lines: string[]): void {
     lines.push(`Actors a successful transaction was sent as: ${named || "none"}.`, "");
   }
   if (model.scope.any_price) {
-    const { calls, breaks } = model.scope.any_price;
+    const { calls, unclear, breaks } = model.scope.any_price;
+    const names = (values: string[]) => values.map((value) => `\`${value}\``).join(", ");
     lines.push(
-      calls.length === 0
-        ? "No mapped instruction the run landed is sent with a price limit of 0."
-        : `Sent at any price: ${calls.map((call) => `\`${call.instruction}\` (${call.args.map((arg) => `\`${arg}\` 0`).join(", ")})`).join(", ")}. A caller who sets a limit may have the call refused.`,
+      [
+        ...(calls.length > 0
+          ? [`Sent at any price: ${calls.map((call) => `\`${call.instruction}\` by ${names(call.personas)} (${names(call.args)} 0)`).join(", ")}. A caller who sets a limit may have that call refused.`]
+          : []),
+        ...(unclear.length > 0
+          ? [`May have been sent at any price: ${unclear.map((call) => `\`${call.instruction}\` (${names(call.args)} 0 when sent by ${names(call.personas)})`).join(", ")}; the run does not record who sent it.`]
+          : []),
+        ...(calls.length + unclear.length === 0 ? ["No call that landed had a limit the Engine knows by name (`min_…_out` and the like) set to 0."] : []),
+        "A limit under another name, or one set in `flows.rs`, is not checked."
+      ].join(" "),
       ""
     );
-    for (const { invariant, coordinate, runs, broke, instructions } of breaks) {
+    for (const { invariant, coordinate, broke, seeds, sent, unclear_runs, unclear: maybe } of breaks) {
       const at = Object.entries(coordinate).map(([axis, value]) => `${axis} ${value}`).join(", ");
-      lines.push(`- \`${invariant}\`${at ? ` at ${at}` : ""}: ${runs} of the ${broke} runs that broke it also sent ${instructions.map((name) => `\`${name}\``).join(", ")}.`);
+      const runs = [
+        ...(seeds.length > 0 ? [`${seeds.length} of the ${broke} runs that broke it also sent ${names(sent)}`] : []),
+        ...(unclear_runs > 0 ? [`${unclear_runs} of the ${broke} runs that broke it may also have sent ${names(maybe)}`] : [])
+      ];
+      lines.push(`- \`${invariant}\`${at ? ` at ${at}` : ""}: ${runs.join("; ")}.`);
     }
     if (breaks.length > 0) lines.push("");
   }

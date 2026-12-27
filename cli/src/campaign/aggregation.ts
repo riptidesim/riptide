@@ -1,5 +1,5 @@
 import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
-import type { AnyPriceBreak, AnyPriceCall } from "../sim/slippage-limits.js";
+import type { AnyPriceCall, AnyPriceLanded } from "../sim/slippage-limits.js";
 import type { JsonValue } from "../state-pack/json.js";
 
 import type { JsonScalar, RetentionLabel } from "./schema.js";
@@ -171,11 +171,12 @@ export interface CampaignSummaryJson {
    */
   guided_sim_any_price?: AnyPriceCall[];
   /**
-   * Additive, optional: at each value where an invariant broke, how many of the
-   * runs that broke it also landed one of those instructions. Present with
-   * `guided_sim_any_price` when the run names the instructions it sent.
+   * Additive, optional: which of those calls the run landed, and at each value
+   * where an invariant broke, which of the runs that broke it landed one.
+   * Present with `guided_sim_any_price` when the run names the instructions it
+   * sent.
    */
-  guided_sim_any_price_breaks?: AnyPriceBreak[];
+  guided_sim_any_price_landed?: AnyPriceLanded;
   /**
    * Additive, optional: the transactions the program refused that the sim did
    * not declare as expected, grouped by instruction and error. Absent when
