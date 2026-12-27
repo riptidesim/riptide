@@ -1362,3 +1362,30 @@ test("an account each actor may have one of is not mapped as one all share", asy
     assert.equal(toml.accounts?.[slot], undefined, what);
   }
 });
+
+test("a data account only another account's field names is a guess, and its vault with it", async () => {
+  const { json, toml } = await init(
+    {
+      instructions: [
+        {
+          name: "close",
+          discriminator: [1],
+          accounts: [{ name: "owner", signer: true }, { name: "market" }, pda("position", seed("position"), key("owner")), { name: "vault", writable: true }, { name: "token_program" }],
+          args: [u64("amount")]
+        }
+      ],
+      accounts: ["Market", "Position"].map((name) => ({ name, discriminator: DISCRIMINATOR })),
+      types: [
+        { name: "Market", type: { kind: "struct", fields: [{ name: "mint", type: "pubkey" }, { name: "vault", type: "pubkey" }, u64("total")] } },
+        { name: "Position", type: { kind: "struct", fields: [{ name: "owner", type: "pubkey" }, { name: "market", type: "pubkey" }] } }
+      ]
+    },
+    `pub fn close(ctx: Context<Close>, amount: u64) -> Result<()> { Ok(()) }\n#[derive(Accounts)]\npub struct Close<'info> {\n    pub owner: Signer<'info>,\n    #[account(address = position.market)]\n    pub market: Account<'info, Market>,\n    ${seededBy('b"position", owner.key().as_ref()', "pub position: Account<'info, Position>,")}\n    #[account(mut, address = market.vault, token::mint = market.mint, token::authority = market)]\n    ${VAULT_FIELD}\n    pub token_program: Program<'info, Token>,\n}`
+  );
+  const market = slotOf(json, "close", "market")!;
+  assert.equal(market.guess, true);
+  assert.match(market.basis, /whether each actor has one is not declared: init uses one for every actor; it must be `position\.market`/);
+  assert.match(market.at!, /lib\.rs:\d+/);
+  assert.equal(slotOf(json, "close", "vault")!.guess, true);
+  assert.equal(toml.accounts!.market!.kind, "shared");
+});

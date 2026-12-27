@@ -309,7 +309,7 @@ export class AccountEvidence {
   /** A mint any caller may choose is still a guess: only its handler shows whether it takes another. */
   private mint(slot: IdlAccountSlot, instruction: IdlInstructionFacts, basis: string): SlotMapping | SlotProblem {
     const per = this.actorsOwn(instruction, slot.name);
-    if (per) return { slot: slot.name, reason: `is a mint ${per}`, holds: { decoder: "spl_mint" } };
+    if (per) return { slot: slot.name, reason: `is a mint ${per.reason}`, holds: { decoder: "spl_mint" } };
     const address = this.identities.of(instruction, slot.name);
     const why: Grounds =
       address.keys.length > 0
@@ -326,7 +326,7 @@ export class AccountEvidence {
 
     const token = (whose: { kind: AccountRole["kind"]; guess: boolean }, basis: string, at?: string): SlotMapping | SlotProblem => {
       const per = this.actorsOwn(instruction, slot.name) ?? this.actorsOwn(instruction, `${slot.name}.mint`);
-      if (whose.kind === "shared" && per) return { slot: slot.name, reason: `is a token account the program's authority holds, ${per}`, holds: TOKEN_ACCOUNT };
+      if (whose.kind === "shared" && per) return { slot: slot.name, reason: `is a token account the program's authority holds, ${per.reason}`, holds: TOKEN_ACCOUNT };
       if (whose.kind === "agent" && address.keys.length > 0 && !address.unsettled && !address.keys.some((key) => /(?:^| )actor(?:\.| |$)/.test(key))) {
         return { slot: slot.name, reason: `is a token account of the actor at one address, ${address.shown}: it is not one per actor`, holds: TOKEN_ACCOUNT };
       }
@@ -448,8 +448,10 @@ export class AccountEvidence {
       return { reason: `is a \`${type.name}\` that stores its \`${owner}\`, and nothing ties it to a signer: whose is not declared` };
     }
     const seeded = usage.seeded && !usage.perUser && !usage.opaque;
-    const per = seeded ? undefined : this.actorsOwn(instruction, slot.name, depth);
-    if (per) return { reason: `is a \`${type.name}\` ${per}` };
+    const own = seeded ? undefined : this.actorsOwn(instruction, slot.name, depth);
+    if (own?.seeded) return { reason: `is a \`${type.name}\` ${own.reason}` };
+    // One market for everyone is the normal case, and the program refuses any other than the one its holder names.
+    if (own) return { kind: "shared", guess: true, basis: "whether each actor has one is not declared: init uses one for every actor" };
     return {
       kind: "shared",
       guess: !seeded,
@@ -489,11 +491,12 @@ export class AccountEvidence {
    * it must equal rest on an account that is. Undefined when they do not, or
    * when something all actors share fixes it as well.
    */
-  private actorsOwn(instruction: IdlInstructionFacts, path: string, depth = 0): string | undefined {
+  private actorsOwn(instruction: IdlInstructionFacts, path: string, depth = 0): { seeded: boolean; reason: string } | undefined {
     if (depth > 8) return undefined;
     const reached = this.identities.reach(instruction, path);
     if (lookup(this.source.fixed, instruction.name)?.some((fixed) => fixed.address !== undefined && reached.has(fixed.path))) return undefined;
-    let own: string | undefined;
+    let stored: string | undefined;
+    let seeded: string | undefined;
     for (const node of reached.keys()) {
       const holder = base(node);
       const slot = instruction.accounts.find(({ name }) => name === holder);
@@ -501,15 +504,16 @@ export class AccountEvidence {
       if (node !== holder) {
         const kind = this.whose(holder, instruction, depth + 1)?.kind;
         if (kind === "shared") return undefined;
-        own ??= kind === "agent" ? `at \`${node}\`, and \`${holder}\` is the actor's own: whether each actor has one is not declared` : `at \`${node}\`, and nothing declares whose \`${holder}\` is`;
+        stored ??= kind === "agent" ? `at \`${node}\`, and \`${holder}\` is the actor's own: whether each actor has one is not declared` : `at \`${node}\`, and nothing declares whose \`${holder}\` is`;
         continue;
       }
       if (slot.address !== undefined) return undefined;
       const named = this.seeds(instruction, slot)?.parts.flatMap((part) => ("key" in part && base(part.key) !== holder ? [base(part.key)] : [])) ?? [];
       const theirs = named.find((name) => this.whose(name, instruction, depth + 1)?.kind === "agent");
-      if (theirs) own ??= `seeded by \`${theirs}\`, the actor's own: whether each actor has one is not declared`;
+      if (theirs) seeded ??= `seeded by \`${theirs}\`, the actor's own: whether each actor has one is not declared`;
     }
-    return own;
+    const reason = seeded ?? stored;
+    return reason === undefined ? undefined : { seeded: seeded !== undefined, reason };
   }
 
   /** Whose the account in `slot` is, following it to the signer or to shared state. */

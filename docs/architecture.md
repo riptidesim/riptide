@@ -336,9 +336,10 @@ text output without it is a debugging aid for contributors.
   `the IDL`) that declare it. `guess: true` marks one to check: no place
   declares it, or it rests on something the instruction does not fix, which
   `basis` names. `at` says what the program declares, not that no other
-  account would pass, and checks inside a handler are not read. An account
-  each actor may have one of is not mapped unless the program declares whose
-  it is. Two slots share an entry only when the source gives
+  account would pass, and checks inside a handler are not read. A token
+  account, a mint or an account seeded by the actor that each actor may have
+  one of is not mapped unless the program declares whose it is; a data account
+  only named by another's field (`position.market`) is mapped as a guess. Two slots share an entry only when the source gives
   them the same mint and authority, or the same address; a slot whose account the source leaves open
   (no mint named, `||`, a constant with no single address, an accounts struct
   defined twice) is not mapped, and its `reason` names the choices. An
