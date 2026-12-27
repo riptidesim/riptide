@@ -150,6 +150,15 @@ function headline(model: AssessmentModel, context: AssessmentContext | null, tab
     );
   }
 
+  if (table.unreadable !== null) {
+    return opening(
+      "warn",
+      "Not readable",
+      `This Assessment's record of ${table.unreadable} could not be read`,
+      "So this page cannot say whether any invariant broke. Assess the run again to write a whole record."
+    );
+  }
+
   const run = model.correctness?.guided_sim;
   const unexpected = run ? run.unexpected_errors : 0;
   const failures = unexpected > 0 ? `${plural(unexpected, "transaction")} failed unexpectedly; the Engine Output at the end of this page names the flows.` : "";

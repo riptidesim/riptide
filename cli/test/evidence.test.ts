@@ -10,7 +10,9 @@ import path from "node:path";
 import { breachTable, compareBreaches, type BreachTable } from "../src/assess/breach-table.js";
 import { AssessmentContextSchema, type AssessmentContext } from "../src/assess/context.js";
 import type { AssessmentModel } from "../src/assess/model.js";
+import { generateAssessmentNarrative } from "../src/assess/narrative.js";
 import { renderAssessmentHtml } from "../src/assess/render-html.js";
+import { renderAssessmentMarkdown } from "../src/assess/render-markdown.js";
 import { runDelta } from "../src/commands/delta.js";
 import { runValidate } from "../src/commands/validate.js";
 import { crateInvariants } from "../src/sim/generated-from.js";
@@ -59,9 +61,10 @@ async function judged(
   const html = renderAssessmentHtml("", current.model, { context: current.context });
   return {
     exitCode: compared.exitCode,
+    compared: compared.stdout,
     summary: JSON.parse(compared.stdout).data.breaches.summary,
     gate: JSON.parse(gate.stdout),
-    title: /<h1>(.*?)<\/h1>/.exec(html)![1]!,
+    title: /<h1>(.*?)<\/h1>/.exec(html)![1]!.replaceAll("&#39;", "'"),
     state: /<p class="state \w+">(.*?)<\/p>/.exec(html)![1]!,
     current
   };
@@ -170,7 +173,7 @@ test("evidence: a break the totals count is shown and refused by the gate though
     }
   };
   for (const [what, edit] of Object.entries(damage)) {
-    const { title, state, exitCode, gate } = await judged({}, silent, {
+    const { title, state, exitCode, gate, current } = await judged({}, silent, {
       after: (facts) => {
         edit(facts);
         return facts;
@@ -181,7 +184,25 @@ test("evidence: a break the totals count is shown and refused by the gate though
     assert.equal(exitCode, 3, what);
     assert.equal(gate.ok, false, what);
     assert.match(gate.error.message, /reports no Breach, but the run shows an invariant broke in 2 of \d+ runs/, what);
+    const page = renderAssessmentHtml("", current.model);
+    assert.match(page, /<h1>An invariant fired in 2 of \d+ runs<\/h1>/, `${what}, before its Assessment Context is written`);
+    const markdown = renderAssessmentMarkdown(current.model, generateAssessmentNarrative(current.model));
+    assert.match(markdown, /A declared invariant fired in/, what);
+    assert.doesNotMatch(markdown, /not judged|No declared invariant fired across/i, what);
   }
+});
+
+test("evidence: a sweep that cannot be read says so, on the page and in the comparison, not that nothing is judged yet", async () => {
+  const after = (facts: any) => {
+    delete facts.surface.axes[0].bins[1].label;
+    return facts;
+  };
+  const { title, state, exitCode, compared, current } = await judged({}, {}, { after });
+  assert.equal(state, "Not readable");
+  assert.equal(title, "This Assessment's record of the sweep could not be read");
+  assert.match(renderAssessmentHtml("", current.model), /<h1>This Assessment&#39;s record of the sweep could not be read<\/h1>/);
+  assert.equal(exitCode, 3);
+  assert.match(compared, /not judged: the Engine Output's record of the sweep could not be read/);
 });
 
 test("evidence: a record that lost a field or a value is not held", async () => {
