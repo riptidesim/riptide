@@ -96,6 +96,9 @@ const TotalsSchema = z.object({
   invariant_failed_runs: count
 });
 
+/** The count of broken runs on its own, so it is read when nothing beside it can be. */
+const BrokenTotalSchema = z.object({ invariant_failed_runs: count });
+
 const SingleRunSchema = z.object({ iterations: count, tx_success: count, errors: count, panics: count });
 
 const StepChecksSchema = z.array(z.object({ invariant: z.string(), runs: count, breached_runs: count, unjudged_runs: count }));
@@ -150,7 +153,7 @@ function sweep(model: AssessmentModel): EngineEvidence {
   const parsed = SurfaceSchema.safeParse(model.surface);
   const grid = parsed.success ? gridOf(parsed.data) : null;
   if (!parsed.success || grid === null) {
-    return unreadable("the sweep");
+    return unreadable("the sweep", model);
   }
   const surface = parsed.data;
   const axes = surface.axes.map((axis) => axis.name);
@@ -158,7 +161,7 @@ function sweep(model: AssessmentModel): EngineEvidence {
   const steps = StepChecksSchema.safeParse(model.scope.step_checks ?? []);
   const placed = sum(surface.cells.map((cell) => cell.run_count));
   const failed = sum(surface.cells.map(failedRuns));
-  const shown = totals.success ? totals.data.invariant_failed_runs : 0;
+  const shown = brokenTotal(model);
   const cells = grid.map((bins, index) => ({ bins, cell: surface.cells[index]!, ...placeOf(surface, bins) }));
   const base = {
     axes,
@@ -307,7 +310,7 @@ function failedRuns(cell: Surface["cells"][number]): number {
 function singleRun(model: AssessmentModel): EngineEvidence {
   const run = SingleRunSchema.safeParse(model.correctness?.guided_sim);
   const steps = StepChecksSchema.safeParse(model.scope.step_checks ?? []);
-  if (!run.success || !steps.success) return unreadable(WHOLE_RUN);
+  if (!run.success || !steps.success) return unreadable(WHOLE_RUN, model);
   const { iterations, tx_success, errors, panics } = run.data;
   const stopped = errors + panics;
   const recorded = model.correctness?.guided_sim?.value_outcomes;
@@ -448,17 +451,29 @@ function quiet(label: string, coordinate: Record<string, number> | null, runs: n
   return { label, coordinate, runs, unfinished: 0, broken: 0, blocked: null, results: new Map(), checked: runs };
 }
 
-function unreadable(label: string): EngineEvidence {
+/** A record that cannot be read places no break, but the counts beside it still say whether there was one. */
+function unreadable(label: string, model: AssessmentModel): EngineEvidence {
+  const totals = TotalsSchema.safeParse(model.totals);
+  const steps = StepChecksSchema.safeParse(model.scope.step_checks ?? []);
+  const unplaced = unplacedBreaks(steps);
+  const runs = Math.max(brokenTotal(model), ...[...unplaced.values()].map((entry) => entry.runs));
+  const of = Math.max(runs, totals.success ? totals.data.completed_runs : 0, ...[...unplaced.values()].map((entry) => entry.of));
   return {
     axes: [],
     named: false,
     invariants: [],
     complete: false,
     missing: null,
-    broken: { runs: 0, of: 0 },
-    unplaced: new Map(),
-    values: [{ ...quiet(label, null, 0), unfinished: null, broken: null, blocked: NOT_WHOLE }]
+    broken: { runs, of },
+    unplaced,
+    values: [{ ...quiet(label, null, of), unfinished: null, broken: runs > 0 ? runs : null, blocked: runs > 0 ? UNNAMED : NOT_WHOLE }]
   };
+}
+
+/** Runs the totals count as broken; 0 when they do not say. */
+function brokenTotal(model: AssessmentModel): number {
+  const total = BrokenTotalSchema.safeParse(model.totals);
+  return total.success ? total.data.invariant_failed_runs : 0;
 }
 
 function blockAll(evidence: EngineEvidence, why: string): EngineEvidence {
