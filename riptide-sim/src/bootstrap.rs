@@ -423,7 +423,7 @@ fn write_account_snapshot_hashed(
         });
     }
     let bytes = serde_json::to_vec_pretty(&value).expect("account snapshot serializes");
-    fs::write(path, &bytes)
+    crate::files::write_whole(path, &bytes)
         .with_context(|| format!("write account snapshot {}", path.display()))?;
     Ok(sha256_hex(&bytes))
 }
