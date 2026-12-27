@@ -77,7 +77,7 @@ function checkUnreported(
     code: "validate_breach_unreported",
     message: `${ASSESSMENT_CONTEXT_FILE} reports no Breach, but the run shows an invariant broke ${list(breaks)}`,
     next:
-      "find the iterations in guided-sim-run.json whose invariant_fires is not empty, report each invariant they name " +
+      "find the iterations in guided-sim-run.json whose invariant_fires is not empty or whose error says one was violated, report each invariant they name " +
       `as "breached" and add its Breach, ${rerun}`
   });
 }

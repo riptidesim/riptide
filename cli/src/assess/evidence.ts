@@ -158,12 +158,14 @@ function sweep(model: AssessmentModel): EngineEvidence {
   const placed = sum(surface.cells.map((cell) => cell.run_count));
   const failed = sum(surface.cells.map(failedRuns));
   const shown = totals.success ? totals.data.invariant_failed_runs : 0;
+  const cells = grid.map((bins, index) => ({ bins, cell: surface.cells[index]!, ...placeOf(surface, bins) }));
   const base = {
     axes,
     broken: { runs: Math.max(failed, shown), of: totals.success ? totals.data.completed_runs : placed },
     unplaced: unplacedBreaks(steps)
   };
-  const cells = grid.map((bins, index) => ({ bins, cell: surface.cells[index]!, ...placeOf(surface, bins) }));
+  const stepped = steps.success ? steps.data : [];
+  const mostStepped = Math.max(0, ...stepped.map((check) => check.breached_runs));
 
   // The totals, the surface and the step checks count the same runs.
   const agrees =
@@ -200,10 +202,15 @@ function sweep(model: AssessmentModel): EngineEvidence {
     const whole =
       agrees &&
       runs <= totals.data.requested_runs &&
-      (recorded.missing_runs !== 0 || runs === totals.data.requested_runs) &&
-      steps.data.every((check) => check.breached_runs <= Math.max(shown - sum(recorded.values.map((value) => value.broken_runs)), 0) + brokeIn(recorded, check.invariant));
+      (recorded.missing_runs !== 0 || runs === totals.data.requested_runs);
+    const placedBreaks = sum(recorded.values.map((value) => value.broken_runs));
+    const stray = strayBreaks(
+      Math.max(shown, failed, mostStepped) - placedBreaks,
+      ...stepped.map((check) => check.breached_runs - brokeIn(recorded, check.invariant))
+    );
     return {
       ...base,
+      broken: { runs: Math.max(shown, failed, placedBreaks + stray), of: Math.max(base.broken.of, runs) },
       named: true,
       invariants: recorded.invariants,
       complete: recorded.invariants_complete,
@@ -215,7 +222,7 @@ function sweep(model: AssessmentModel): EngineEvidence {
           failedRuns(cell) === value.broken_runs &&
           cell.run_count <= value.runs &&
           value.runs - cell.run_count <= value.unfinished_runs + value.check_error_runs;
-        return recordedValue(label, coordinate, recorded, value, failedRuns(cell), whole && same);
+        return recordedValue(label, coordinate, recorded, value, failedRuns(cell), whole && same, stray);
       })
     };
   }
@@ -223,11 +230,13 @@ function sweep(model: AssessmentModel): EngineEvidence {
   // Before Engines recorded it, only the surface and the totals say anything.
   const allFinished = totals.success && totals.data.completed_runs === totals.data.requested_runs;
   // A completed run that no cell holds may be the one that broke something.
+  const stray = strayBreaks(Math.max(shown, mostStepped) - failed);
   const offGrid = totals.success ? totals.data.completed_runs - placed : 0;
   const fullest = Math.max(...surface.cells.map((cell) => cell.run_count));
   const unread = steps.success ? steps.data.filter((check) => check.unjudged_runs > 0) : [];
   return {
     ...base,
+    broken: { runs: failed + stray, of: base.broken.of },
     named: false,
     invariants: steps.success ? steps.data.map((check) => check.invariant) : [],
     complete: false,
@@ -242,17 +251,19 @@ function sweep(model: AssessmentModel): EngineEvidence {
         blocked:
           broken > 0
             ? UNNAMED
-            : !agrees
-              ? NOT_WHOLE
-              : offGrid > 0
-                ? `${offGrid} of ${totals.data.completed_runs} runs are recorded at no tested value`
-                : runs === 0
-                  ? "no run is recorded here"
-                  : !allFinished
-                    ? "some runs of the sweep did not finish"
-                    : runs < fullest
-                      ? `only ${runs} runs are recorded here, and ${fullest} at other values`
-                      : null,
+            : stray > 0
+              ? strayReason(stray)
+              : !agrees
+                ? NOT_WHOLE
+                : offGrid > 0
+                  ? `${offGrid} of ${totals.data.completed_runs} runs are recorded at no tested value`
+                  : runs === 0
+                    ? "no run is recorded here"
+                    : !allFinished
+                      ? "some runs of the sweep did not finish"
+                      : runs < fullest
+                        ? `only ${runs} runs are recorded here, and ${fullest} at other values`
+                        : null,
         // Where in the sweep it could not be read is not recorded, so it was judged for certain in none of these.
         results: new Map(unread.map((check) => [check.invariant, { broke: 0, held: Math.max(runs - check.unjudged_runs, 0), seed: null }]))
       };
@@ -305,14 +316,15 @@ function singleRun(model: AssessmentModel): EngineEvidence {
   if (recorded !== undefined && record.success && fits(record.data, [], [null])) {
     const value = record.data.values[0]!;
     const whole = value.runs === iterations && value.unfinished_runs + value.check_error_runs === stopped;
-    const read = recordedValue(WHOLE_RUN, null, record.data, value, value.broken_runs, whole);
+    const stray = strayBreaks(...steps.data.map((check) => check.breached_runs - brokeIn(record.data, check.invariant)));
+    const read = recordedValue(WHOLE_RUN, null, record.data, value, value.broken_runs, whole, stray);
     return {
       axes: [],
       named: true,
       invariants: record.data.invariants,
       complete: record.data.invariants_complete,
       missing: record.data.missing_runs,
-      broken: { runs: value.broken_runs, of: value.runs },
+      broken: { runs: value.broken_runs + stray, of: value.runs },
       unplaced: new Map(),
       values: [{ ...read, blocked: read.blocked ?? idle }]
     };
@@ -356,13 +368,27 @@ function fits(record: ValueOutcomes, axes: string[], coordinates: Array<Record<s
   );
 }
 
+/**
+ * Broken runs that no tested value accounts for, from how far each part of the
+ * file that counts breaks goes beyond the values. They could have run at any
+ * value, so any one of them leaves every invariant at every value not judged.
+ */
+function strayBreaks(...beyond: number[]): number {
+  return Math.max(0, ...beyond);
+}
+
+function strayReason(runs: number): string {
+  return `an invariant broke in ${runs} ${runs === 1 ? "run" : "runs"} that no tested value accounts for`;
+}
+
 /** Whether every count at one value is part of its sum. */
 function addsUp(value: ValueOutcomes["values"][number]): boolean {
-  const { runs, checked_runs, check_error_runs, unfinished_runs, broken_runs, results } = value;
+  const { runs, checked_runs, check_error_runs, unfinished_runs, broken_runs, unnamed_break_runs, results } = value;
   return (
     checked_runs + check_error_runs + unfinished_runs === runs &&
     broken_runs <= runs &&
-    broken_runs <= sum(results.map((result) => result.broke)) &&
+    unnamed_break_runs <= broken_runs &&
+    broken_runs <= sum(results.map((result) => result.broke)) + unnamed_break_runs &&
     results.every(
       (result) =>
         result.broke + result.held + result.not_judged === runs &&
@@ -378,13 +404,14 @@ function recordedValue(
   record: ValueOutcomes,
   value: ValueOutcomes["values"][number],
   shown: number,
-  agrees: boolean
+  agrees: boolean,
+  stray: number
 ): RecordedValue {
   const { runs, unfinished_runs } = value;
   const missing = record.missing_runs;
   const broken = Math.max(value.broken_runs, shown);
   const whole = agrees && addsUp(value);
-  const named = whole && value.results.some((result) => result.broke > 0);
+  const named = whole && value.unnamed_break_runs === 0 && value.results.some((result) => result.broke > 0);
   return {
     label,
     coordinate,
@@ -394,17 +421,19 @@ function recordedValue(
     blocked:
       broken > 0 && !named
         ? UNNAMED
-        : !whole
-          ? NOT_WHOLE
-          : runs === 0
-            ? "no run is recorded here"
-            : unfinished_runs > 0
-              ? `${unfinished_runs} of ${runs} runs did not finish`
-              : missing === null
-                ? "how many runs were planned is not recorded"
-                : missing > 0
-                  ? `${missing} planned ${missing === 1 ? "run is" : "runs are"} missing`
-                  : null,
+        : stray > 0
+          ? strayReason(stray)
+          : !whole
+            ? NOT_WHOLE
+            : runs === 0
+              ? "no run is recorded here"
+              : unfinished_runs > 0
+                ? `${unfinished_runs} of ${runs} runs did not finish`
+                : missing === null
+                  ? "how many runs were planned is not recorded"
+                  : missing > 0
+                    ? `${missing} planned ${missing === 1 ? "run is" : "runs are"} missing`
+                    : null,
     // Counts that do not add up show neither a hold nor which invariant broke.
     results: new Map(
       whole ? value.results.map((result) => [result.invariant, { broke: result.broke, held: result.held, seed: result.seed }]) : []

@@ -336,10 +336,18 @@ export function valueOutcomeRuns(
       seed: iteration.seed,
       end,
       broke,
+      unnamedBreak: signsOfBreak(iteration).some((invariant) => !broke.includes(invariant)),
       held: judged.filter((invariant) => !broke.includes(invariant) && !neverJudged(iteration, invariant))
     };
   });
   return { runs, invariants, complete: runDoc.declared_invariants !== undefined };
+}
+
+/** The invariants a run says broke anywhere but in its fires: its error, and what the checks after flow steps found. */
+function signsOfBreak(iteration: GuidedSimIteration): string[] {
+  const violated = (iteration.error ?? "").matchAll(/invariant `([^`]+)` violated at tick \d+/g);
+  const breached = (iteration.invariant_steps ?? []).filter((entry) => entry.outcome === "breached");
+  return [...[...violated].map((match) => match[1]!), ...breached.map((entry) => entry.invariant)];
 }
 
 /** Whether every flow ran and the end-of-run check is what returned the error. */

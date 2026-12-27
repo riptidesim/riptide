@@ -381,7 +381,10 @@ text output without it is a debugging aid for contributors.
   loaded binaries and the sim crate's inputs differ (`null` when not
   recorded). It reads the Engine Output's `value_outcomes`, which `sim
   surface` records in the campaign summary as `guided_sim_value_outcomes`: per
-  value and invariant, the runs it broke, held and was not judged in. A run the
+  value and invariant, the runs it broke, held and was not judged in. Any sign of a
+  break counts: one that only a run's error or the totals show, and that no
+  named break explains, leaves every invariant at that value, or at every value
+  when none is known, not judged. A run the
   end-of-run check stopped still counts for the invariants of the generated
   check that its error does not name as unjudged. An
   Assessment without `value_outcomes` falls back to the Breaches its Assessment Context

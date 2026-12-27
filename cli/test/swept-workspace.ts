@@ -39,8 +39,8 @@ export interface SweepSpec {
   short?: number;
   /** Break at severity `error`, so the end-of-run check of every run that breaks returns an error too; the crate then names its adapter. */
   endErrors?: boolean;
-  /** Break with an error, as `endErrors` does, that the run file records in no `invariant_fires`. */
-  unrecorded?: boolean;
+  /** Invariants that break with an error, as under `endErrors`, and that no `invariant_fires` names. */
+  unrecorded?: string[];
   /** Runs, by position, that recorded a value the sweep does not declare. */
   offGrid?: number[];
   /** An invariant the end-of-run check could not judge at any value but the first, which is the positive control. */
@@ -143,6 +143,7 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
     [0, 1].map((replica) => {
       const index = at * 2 + replica;
       const fires = Object.entries(spec.breaks ?? {}).flatMap(([invariant, where]) => (where.includes(value) && !(spec.breaksOnce && replica > 0) ? [invariant] : []));
+      const recorded = fires.filter((invariant) => !spec.unrecorded?.includes(invariant));
       const stopped = replica === 1 && (spec.stops ?? []).includes(value);
       const endError = [
         ...(spec.endErrors ? fires.map((invariant) => `invariant \`${invariant}\` violated at tick 0`) : []),
@@ -158,7 +159,7 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
         parameters: { [AXIS]: (spec.offGrid ?? []).includes(index) ? value + 1 : value },
         metrics: { bad_debt: 0 },
         tx_outcomes: [{ label: "borrow", ok: true }],
-        ...(fires.length > 0 && !spec.unrecorded ? { invariant_fires: fires } : {}),
+        ...(recorded.length > 0 ? { invariant_fires: recorded } : {}),
         ...(spec.stepChecked
           ? {
               step_checked_invariants: Object.keys(spec.breaks ?? {}),

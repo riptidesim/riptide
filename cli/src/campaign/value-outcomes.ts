@@ -34,8 +34,10 @@ const ValueOutcomeSchema = z
     check_error_runs: count,
     /** Runs that stopped before the end-of-run check. These three are every run at this value. */
     unfinished_runs: count,
-    /** Runs in which some invariant broke. */
+    /** Runs that show any sign that some invariant broke. */
     broken_runs: count,
+    /** Of those, the runs with a sign that no result here names, such as an error that says an invariant was violated. */
+    unnamed_break_runs: count,
     /** One entry per name in `invariants`, in the same order. */
     results: z.array(InvariantResultSchema)
   })
@@ -70,6 +72,8 @@ export interface ValueOutcomeRun {
   end: "checked" | "check-error" | "unfinished";
   broke: string[];
   held: string[];
+  /** The run shows a break that `broke` does not name. */
+  unnamedBreak: boolean;
 }
 
 export interface ValueOutcomesInput {
@@ -112,7 +116,8 @@ export function valueOutcomes({ axes, runs, planned, invariants, complete }: Val
         checked_runs: ended("checked"),
         check_error_runs: ended("check-error"),
         unfinished_runs: ended("unfinished"),
-        broken_runs: at.filter((run) => run.broke.length > 0).length,
+        broken_runs: at.filter((run) => run.broke.length > 0 || run.unnamedBreak).length,
+        unnamed_break_runs: at.filter((run) => run.unnamedBreak).length,
         results: names.map((invariant) => {
           const broke = at.filter((run) => run.broke.includes(invariant));
           const held = at.filter((run) => run.held.includes(invariant)).length;

@@ -393,6 +393,7 @@ test("sim cartography: the summary names which invariant broke at which tested v
         check_error_runs: 0,
         unfinished_runs: 0,
         broken_runs: 2,
+        unnamed_break_runs: 0,
         results: [
           { invariant: "floor", broke: 1, held: 1, not_judged: 0, seed: "c" },
           { invariant: "price", ...none, held: 1, not_judged: 1 },
@@ -406,6 +407,7 @@ test("sim cartography: the summary names which invariant broke at which tested v
         check_error_runs: 0,
         unfinished_runs: 1,
         broken_runs: 0,
+        unnamed_break_runs: 0,
         results: ["floor", "price", "solvency"].map((invariant) => ({ invariant, ...none, held: 1, not_judged: 1 }))
       }
     ]

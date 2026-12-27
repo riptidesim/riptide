@@ -203,12 +203,23 @@ test("evidence: a run the surface places at no value leaves an older Engine's As
   }
 });
 
-test("evidence: an invariant the end-of-run error says was violated is not held when no fire records it", async () => {
-  const breaks = { [LTV]: [80] };
-  const { summary, current } = await judged({ breaks, extra: ["no_bad_debt"], endErrors: true }, { breaks, extra: ["no_bad_debt"], endErrors: true, unrecorded: true });
-  assert.equal(summary.fixed, 0);
-  assert.deepEqual(results(current, LTV).slice(0, 2), ["held", "held"]);
-  assert.match(results(current, LTV)[2]!, /could not be judged in 2 of 2 runs/);
+test("evidence: a break only the end-of-run error names leaves every other invariant there not judged", async () => {
+  const unnamed = "an invariant broke here, and the Engine Output does not say which";
+  const alone: AssessmentSpec = { breaks: { [LTV]: [80] }, extra: ["no_bad_debt"], endErrors: true };
+  const both: AssessmentSpec = { ...alone, breaks: { [LTV]: [80], [COLLATERAL]: [80] } };
+  for (const spec of [alone, both]) {
+    const { summary, current } = await judged(spec, { ...spec, unrecorded: [LTV] });
+    assert.equal(summary.fixed, 0);
+    assert.deepEqual(results(current, LTV), ["held", "held", unnamed]);
+    assert.deepEqual(results(current, "no_bad_debt"), ["held", "held", unnamed]);
+    assert.deepEqual(results(current, COLLATERAL), ["held", "held", spec === both ? "broke" : unnamed]);
+  }
+  const claim: AssessmentSpec["claim"] = (context) => {
+    context.breaches = [];
+    for (const entry of context.invariants) entry.outcome = "held";
+  };
+  const { gate } = await judged(alone, { ...alone, unrecorded: [LTV], claim });
+  assert.equal(gate.error?.code, "validate_breach_unreported", JSON.stringify(gate));
 });
 
 test("evidence: a sweep of one value is judged like any other", async () => {
@@ -330,6 +341,11 @@ test("evidence: removing or changing any one field never makes a result more fav
     unread: { unread: COLLATERAL },
     gap: { unfired: [LTV] },
     "own invariants": { breaks: { [LTV]: [80] }, extra: ["vault_covers_deposits"], declared: [LTV, COLLATERAL, "vault_covers_deposits"] },
+    "one value": { values: [80] },
+    "error text": { breaks: { [LTV]: [80], [COLLATERAL]: [80] }, extra: ["no_bad_debt"], endErrors: true, unrecorded: [LTV] },
+    "off the grid": { breaks: { [LTV]: [80] }, breaksOnce: true, offGrid: [4] },
+    "older Engine, one value": { values: [80], unnamed: true },
+    "older Engine, off the grid": { breaks: { [LTV]: [80] }, breaksOnce: true, offGrid: [4], unnamed: true },
     "older Engine": { breaks: { [LTV]: [80] }, unnamed: true },
     "older Engine, short": { short: 1, unnamed: true }
   };
@@ -341,6 +357,7 @@ test("evidence: removing or changing any one field never makes a result more fav
     valid[name] = await read(path.join(cwd, await deliver(cwd, String(index + 1).padStart(3, "0"), spec)));
   }
   valid["no sweep"] = await single(valid.breaks!.context);
+  valid["one run"] = await single(valid.breaks!.context, { iterations: [{ tx_outcomes: [{ label: "borrow", ok: true, instructions: ["borrow"] }] }] });
   valid["no sweep, one stopped"] = await single(valid.breaks!.context, {
     iterations: [{}, { status: "failed", error: "boom" }],
     totals: { errors: 1 }
@@ -354,10 +371,10 @@ test("evidence: removing or changing any one field never makes a result more fav
     const record = assessment.model.value_outcomes ?? assessment.model.correctness?.guided_sim?.value_outcomes;
     const lists = record?.invariants_complete === true;
     const known = whole.rows.map((row) => row.invariant);
-    const against = Object.values(valid)
-      .map(table)
-      .filter((other) => other.axes.join() === whole.axes.join())
-      .map((other) => ({ other, asCurrent: compareBreaches(other, whole), asPrevious: compareBreaches(whole, other) }));
+    const against = Object.entries(valid)
+      .map(([beside, entry]) => ({ beside, other: table(entry) }))
+      .filter(({ other }) => other.axes.join() === whole.axes.join())
+      .map(({ beside, other }) => ({ beside, other, asCurrent: compareBreaches(other, whole), asPrevious: compareBreaches(whole, other) }));
     for (const part of ["model", "context"] as const) {
       for (const at of places(assessment[part])) {
         const under = `${at.join(".")}.`;
@@ -372,12 +389,15 @@ test("evidence: removing or changing any one field never makes a result more fav
           tried += 1;
           for (const cell of held) assert.ok(base.held.has(cell) || (!lists && !known.includes(cell.split(" #")[0]!)), `${where} makes ${cell} held`);
           assert.ok(base.clear || !clear, `${where} makes the whole Assessment held`);
-          for (const { other, asCurrent, asPrevious } of against) {
+          for (const { beside, other, asCurrent, asPrevious } of against) {
             const current = compareBreaches(other, now);
-            assert.ok(current.summary.fixed <= asCurrent.summary.fixed, `${where} adds a fix`);
-            assert.ok(current.verdict !== "clear" || asCurrent.verdict === "clear", `${where} makes the comparison pass`);
+            assert.ok(current.summary.fixed <= asCurrent.summary.fixed, `${where} adds a fix since ${beside}`);
+            assert.ok(current.verdict !== "clear" || asCurrent.verdict === "clear", `${where} makes the comparison with ${beside} pass`);
             const previous = compareBreaches(now, other);
-            assert.ok(previous.verdict !== "clear" || asPrevious.verdict === "clear", `${where}, in the previous Assessment, makes the comparison pass`);
+            // An invariant the current Assessment lacks leaves no trace once the previous one, the only file to name it, loses the name.
+            const named = new Set([...now.rows, ...other.rows].map((row) => row.invariant));
+            if (whole.rows.some((row) => !named.has(row.invariant))) continue;
+            assert.ok(previous.verdict !== "clear" || asPrevious.verdict === "clear", `${where}, in the previous Assessment, makes the comparison with ${beside} pass`);
           }
         }
       }
