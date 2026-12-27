@@ -4,18 +4,19 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cp, readFile, writeFile } from "node:fs/promises";
+import { cp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { breachTable, compareBreaches, type BreachTable } from "../src/assess/breach-table.js";
 import { AssessmentContextSchema, type AssessmentContext } from "../src/assess/context.js";
-import type { AssessmentModel } from "../src/assess/model.js";
+import { ingestAssessmentWorkspace, type AssessmentModel } from "../src/assess/model.js";
 import { generateAssessmentNarrative } from "../src/assess/narrative.js";
 import { renderAssessmentHtml } from "../src/assess/render-html.js";
 import { renderAssessmentMarkdown } from "../src/assess/render-markdown.js";
 import { runDelta } from "../src/commands/delta.js";
 import { runValidate } from "../src/commands/validate.js";
 import { crateInvariants } from "../src/sim/generated-from.js";
+import { writeCorrectnessWorkspace } from "./assess-fixture.js";
 import { deliver, drive, rewriteEngineOutput, singleRunModel, workspace, type AssessmentSpec } from "./swept-workspace.js";
 
 const REPO = path.resolve(process.cwd(), "..");
@@ -203,6 +204,29 @@ test("evidence: a sweep that cannot be read says so, on the page and in the comp
   assert.match(renderAssessmentHtml("", current.model), /<h1>This Assessment&#39;s record of the sweep could not be read<\/h1>/);
   assert.equal(exitCode, 3);
   assert.match(compared, /not judged: the Engine Output's record of the sweep could not be read/);
+});
+
+test("evidence: an Assessment without a guided-sim run is not judged, and not called unreadable", async () => {
+  const { root, cleanupRoot } = await writeCorrectnessWorkspace();
+  try {
+    await rm(path.join(root, "sim"), { recursive: true });
+    const model = await ingestAssessmentWorkspace({ campaignRoot: root });
+    assert.equal(model.correctness?.guided_sim, null);
+    const { context } = await read(path.join(EXAMPLE, "assessments/001"));
+    const claimed = { ...context, breaches: [] };
+
+    assert.match(renderAssessmentHtml("", model), /<h1>No invariant is judged yet<\/h1>/);
+    const page = renderAssessmentHtml("", model, { context: claimed });
+    assert.match(page, /<h1>No invariant could be judged<\/h1>/);
+    assert.match(page, /no guided-sim run was assessed/);
+    assert.doesNotMatch(page, /could not be read|Not readable/);
+
+    const { guided_sim: _lost, ...correctness } = model.correctness!;
+    const damaged = { ...model, correctness: correctness as typeof model.correctness };
+    assert.match(renderAssessmentHtml("", damaged), /<h1>This Assessment&#39;s record of the run could not be read<\/h1>/);
+  } finally {
+    await rm(cleanupRoot, { recursive: true, force: true });
+  }
 });
 
 test("evidence: a record that lost a field or a value is not held", async () => {
