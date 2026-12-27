@@ -1,7 +1,8 @@
 // What each account of an instruction is, and how init knows.
 //
 // `proven` means the IDL or the program source declares it: a fixed address,
-// PDA seeds, a relation, a constraint, a Rust type. `guessed` means init read
+// PDA seeds, a relation, a constraint, a Rust type, and that whatever it rests
+// on is declared as well (`settled`). `guessed` means init read
 // it into a name or into the absence of a constraint, and says so wherever the
 // mapping is shown. A slot neither covers stays unresolved with its reason: a
 // missing mapping costs the agent a line, a wrong one costs it a run.
@@ -16,11 +17,12 @@ import {
   type IdlAccountFacts,
   type IdlAccountSlot,
   type IdlFacts,
-  type IdlInstructionFacts
+  type IdlInstructionFacts,
+  type IdlSeed
 } from "./idl-facts.js";
-import { unlistedPdas, type AnchorAccountField, type AnchorProgramFacts, type UnlistedPda } from "../sim/anchor-source.js";
+import { unlistedPdas, type AnchorAccountField, type AnchorProgramFacts, type SeedPart, type UnlistedPda } from "../sim/anchor-source.js";
 import { WELL_KNOWN_PUBKEYS, wellKnownPubkey } from "../sim/well-known.js";
-import { identity, IdentityReader, lookup, sameName, shownKey, type AccountIdentity, type KeyValue } from "./account-identity.js";
+import { actorSlot, base, identity, IdentityReader, lookup, sameName, shownKey, unfixed, type AccountIdentity, type KeyValue, type SlotSeeds } from "./account-identity.js";
 
 export type Evidence = "proven" | "guessed";
 
@@ -86,9 +88,20 @@ const PROGRAM_ADDRESSES: Record<string, string> = {
   AssociatedToken: WELL_KNOWN_PUBKEYS.associated_token!
 };
 
+interface TypeUsage {
+  seeded: boolean;
+  /** Every one the IDL seeds is seeded by constants. */
+  singleton: boolean;
+  /** The seeds of the only one there is: no instruction takes or creates one anywhere else. */
+  only?: SlotSeeds;
+  perUser: boolean;
+  opaque: boolean;
+  usedUntied: boolean;
+}
+
 export class AccountEvidence {
   /** Per IDL type name, what every instruction's seeds and ties say about whose it is. */
-  private readonly usage = new Map<string, { seeded: boolean; singleton: boolean; perUser: boolean; opaque: boolean; usedUntied: boolean }>();
+  private readonly usage = new Map<string, TypeUsage>();
 
   /** PDAs the source seeds and the IDL leaves out, by slot name. */
   readonly pdas: ReadonlyMap<string, UnlistedPda>;
@@ -103,9 +116,10 @@ export class AccountEvidence {
       facts.instructions.some((entry) => sameName(entry.name, instruction) && entry.accounts.some((slot) => sameName(slot.name, account) && slot.seeds !== undefined))
     );
     this.identities = new IdentityReader(source, (instruction, slot) => {
-      const field = this.field(instruction, slot);
       const listed = instruction.accounts.find((account) => account.name === slot);
-      return { isToken: field?.token !== undefined, type: listed && this.dataType(instruction, listed)?.type.name, seeds: listed?.seeds ? undefined : field?.seeds };
+      const data = listed && this.dataType(instruction, listed);
+      const seeds = listed && (this.seeds(instruction, listed) ?? (data?.evidence === "proven" ? this.usage.get(data.type.name)?.only : undefined));
+      return { isToken: this.field(instruction, slot)?.token !== undefined, type: data?.type.name, address: listed?.address, seeds };
     });
     for (const account of facts.accounts) this.usage.set(account.name, this.typeUsage(account));
   }
@@ -125,14 +139,53 @@ export class AccountEvidence {
     for (const slot of instruction.accounts) {
       const found = this.slot(slot, instruction);
       if ("reason" in found) problems.push(found);
-      else mappings.push(this.withUnlistedSeeds(found));
+      else mappings.push(this.fromThisProgram(this.withUnlistedSeeds(instruction, found)));
     }
     return { mappings, problems, ...(withheld ? { withheld } : {}) };
   }
 
-  private withUnlistedSeeds(mapping: SlotMapping): SlotMapping {
+  /**
+   * The one place a reason becomes proof or not: it is only when everything it
+   * rests on is settled for this instruction, and the account has no check of
+   * its own that init does not read.
+   */
+  private settled(instruction: IdlInstructionFacts, mapping: SlotMapping, ...rests: Array<KeyValue | undefined>): SlotMapping {
+    const check = this.ownCheck(instruction, mapping.slot);
+    const why = [...(check ? [`init does not read \`${check}\``] : []), ...rests.flatMap((value) => value?.unsettled ?? []).slice(0, 1)];
+    return why.length === 0 ? mapping : { ...mapping, evidence: "guessed", basis: `${mapping.basis}; ${why.join("; ")}` };
+  }
+
+  /** The seeds of the PDA in `slot`, whichever of the IDL and the source gives them. */
+  private seeds(instruction: IdlInstructionFacts, slot: IdlAccountSlot): SlotSeeds | undefined {
+    if (slot.seeds) return { parts: [...slot.seeds, ...(slot.seedsProgram ? [slot.seedsProgram] : [])].map((seed) => this.seedPart(seed)), at: IN_IDL };
+    const field = this.field(instruction, slot.name);
+    return field?.seedParts && { parts: field.seedParts, text: field.seeds, at: field.at };
+  }
+
+  private seedPart(seed: IdlSeed): SeedPart {
+    if (seed.kind === "const") return seed.bytes === undefined ? { unsettled: "a constant" } : { bytes: seed.bytes };
+    if (seed.kind !== "account") return { unsettled: (seed.kind === "arg" && seed.path) || "an expression" };
+    const [holder, ...field] = seed.path.split(".");
+    if (field.length === 0) return { key: seed.path };
+    // A stored key names an account; a stored number, such as a counter, changes.
+    const type = seed.type === undefined ? undefined : this.type(seed.type);
+    const stored = type ? pubkeyFields(type).includes(field.join(".").toLowerCase()) : false;
+    return stored ? { key: `${holder}.${field.join(".")}` } : { unsettled: seed.path };
+  }
+
+  private withUnlistedSeeds(instruction: IdlInstructionFacts, mapping: SlotMapping): SlotMapping {
     const pda = mapping.how === "account" ? this.pdas.get(mapping.slot) : undefined;
-    return pda ? { ...mapping, basis: `${mapping.basis}; at a PDA of \`${pda.seeds}\`, which the IDL leaves out` } : mapping;
+    if (!pda) return mapping;
+    const here = this.field(instruction, mapping.slot)?.seeds;
+    const where = here === undefined ? `at a PDA of \`${pda.seeds}\` where another instruction seeds it` : `at a PDA of \`${here}\``;
+    return { ...mapping, basis: `${mapping.basis}; ${where}, which the IDL leaves out` };
+  }
+
+  /** Source that may be another program's proves nothing of this one. */
+  private fromThisProgram(mapping: SlotMapping): SlotMapping {
+    return this.source.assumed === undefined || mapping.evidence === "guessed" || mapping.at === IN_IDL
+      ? mapping
+      : { ...mapping, evidence: "guessed", basis: `${mapping.basis}; ${this.source.assumed}` };
   }
 
   /** A constraint that calls a method of the account itself: what it accepts is in that method. */
@@ -250,13 +303,11 @@ export class AccountEvidence {
   /** A mint any caller may choose is still a guess: only its handler shows whether it takes another. */
   private mint(slot: IdlAccountSlot, instruction: IdlInstructionFacts, basis: string): SlotMapping {
     const address = this.identities.of(instruction, slot.name);
-    return role(
-      slot,
-      { kind: "shared", holds: { decoder: "spl_mint" }, is: identity({ address }) },
+    const why: Grounds =
       address.keys.length > 0
         ? grounds("proven", `${basis}, and it must be ${address.shown}`, address.at)
-        : { evidence: "guessed", basis: `${basis}, which no constraint fixes: init uses one for every instruction that takes \`${slot.name}\`` }
-    );
+        : { evidence: "guessed", basis: `${basis}, which no constraint fixes: init uses one for every instruction that takes \`${slot.name}\`` };
+    return this.settled(instruction, role(slot, { kind: "shared", holds: { decoder: "spl_mint" }, is: identity({ address }) }, why), address);
   }
 
   private tokenAccount(slot: IdlAccountSlot, instruction: IdlInstructionFacts, field: AnchorAccountField): SlotMapping | SlotProblem {
@@ -270,11 +321,12 @@ export class AccountEvidence {
       // An address says which account it is by itself; else it takes a mint, whoever owns it.
       const nameless = address.keys.length === 0 && mint.keys.length === 0 && !mint.open;
       const is = identity({ address, mint, authority });
-      return role(
+      const mapping = role(
         slot,
         { kind: whose.kind, holds: TOKEN_ACCOUNT, is: nameless && !is.open ? { ...is, open: { reason: UNNAMED_MINT, choices: [] } } : is },
         grounds(whose.evidence, `${basis}${named}`, joined(at, address.at, mint.at))
       );
+      return this.settled(instruction, mapping, ...(address.keys.length > 0 && address.unsettled === undefined ? [] : [address, mint, authority]));
     };
 
     const owner = this.tiesOf(instruction, `${slot.name}.owner`)[0];
@@ -319,14 +371,17 @@ export class AccountEvidence {
     if (slot.foreignPda) return { slot: slot.name, reason: `holds a \`${data.type.name}\` that another program owns` };
     const whose = this.whoseData(slot, instruction, data.type);
     if ("reason" in whose) return { slot: slot.name, reason: whose.reason, holds: { idlType: data.type.name } };
-    const address = this.identities.of(instruction, slot.name);
-    const check = this.ownCheck(instruction, slot.name);
-    const must = `${address.keys.length > 0 ? `; it must be ${address.shown}` : ""}${check ? `; init does not read \`${check}\`` : ""}`;
-    return role(
+    const found = this.identities.of(instruction, slot.name);
+    // The actor's own is any of theirs; of what all share, there may be several.
+    const free = whose.kind === "shared" && found.keys.length === 0 && found.unsettled === undefined;
+    const address = free ? { ...found, unsettled: unfixed(slot.name) } : found;
+    const must = address.keys.length > 0 ? `; it must be ${address.shown}` : "";
+    const mapping = role(
       slot,
       { kind: whose.kind, holds: { idlType: data.type.name }, is: identity({ address }) },
-      grounds(data.evidence === "proven" && !check ? whose.evidence : "guessed", `${data.basis}; ${whose.basis}${must}`, joined(data.at, whose.at, address.at))
+      grounds(data.evidence === "proven" ? whose.evidence : "guessed", `${data.basis}; ${whose.basis}${must}`, joined(data.at, whose.at, address.at))
     );
+    return this.settled(instruction, mapping, address);
   }
 
   /** The actor's own account, the program's shared one, or neither shown. */
@@ -337,7 +392,11 @@ export class AccountEvidence {
     depth = 0
   ): { kind: AccountRole["kind"]; evidence: Evidence; basis: string; at?: string } | { reason: string } {
     const usage = this.usage.get(type.name)!;
-    if (usage.singleton) return { kind: "shared", evidence: "proven", basis: "its seeds are constants, so there is one", at: IN_IDL };
+    if (usage.singleton) {
+      return usage.only
+        ? { kind: "shared", evidence: "proven", basis: "its seeds are constants, so there is one", at: IN_IDL }
+        : { kind: "shared", evidence: "proven", basis: "its seeds are constants", at: IN_IDL };
+    }
 
     const actor = actorSlot(instruction);
     const tie = instruction.accounts
@@ -455,12 +514,17 @@ export class AccountEvidence {
     );
   }
 
-  private typeUsage(type: IdlAccountFacts): { seeded: boolean; singleton: boolean; perUser: boolean; opaque: boolean; usedUntied: boolean } {
+  private typeUsage(type: IdlAccountFacts): TypeUsage {
     const usage = { seeded: false, singleton: true, perUser: false, opaque: false, usedUntied: false };
     const hasSource = this.source.instructions.size > 0;
+    const places = new Map<string, SlotSeeds>();
+    let elsewhere = false;
     for (const instruction of this.facts.instructions) {
       for (const slot of instruction.accounts) {
         if (this.dataType(instruction, slot)?.type !== type) continue;
+        const seeds = this.seeds(instruction, slot);
+        if (seeds?.parts.every((part) => "bytes" in part)) places.set(JSON.stringify(seeds.parts), seeds);
+        else if (seeds !== undefined || slot.signer || this.field(instruction, slot.name)?.creates) elsewhere = true;
         const signers = instruction.accounts.filter((other) => other.signer && other.name !== slot.name);
         const bySigner = signers.some((signer) => seedsNaming(slot, signer.name));
         if (slot.seeds) {
@@ -485,7 +549,8 @@ export class AccountEvidence {
         }
       }
     }
-    return { ...usage, singleton: usage.seeded && usage.singleton };
+    const [only, another] = places.values();
+    return { ...usage, singleton: usage.seeded && usage.singleton, ...(only && !another && !elsewhere ? { only } : {}) };
   }
 
   /** How well a tie through `field` shows the account is the signer's own; undefined when it shows a trusted key. */
@@ -630,11 +695,6 @@ export class AccountEvidence {
   }
 }
 
-/** The seat the persona actor signs in. */
-function actorSlot(instruction: IdlInstructionFacts): string | undefined {
-  return instruction.accounts.find((slot) => slot.signer)?.name;
-}
-
 /** A wallet signs alone or read-only; a new account signs written, beside its payer. */
 export function signsForItself(slot: IdlAccountSlot, instruction: IdlInstructionFacts): boolean {
   return slot.signer && slot.writable && instruction.accounts.some((other) => other.signer && other.name !== slot.name);
@@ -661,8 +721,4 @@ function joined(...places: Array<string | undefined>): string | undefined {
 /** `usdc_mint` for `config.usdc_mint`: the key an account stores under the name another passes it by. */
 function lastName(path: string): string {
   return path.split(".").at(-1)!;
-}
-
-function base(path: string): string {
-  return path.split(".")[0]!;
 }

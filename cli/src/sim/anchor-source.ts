@@ -30,11 +30,22 @@ export interface AnchorAccountField {
   token?: AnchorTokenFacts;
   /** The expressions inside `seeds = [...]`, as written. */
   seeds?: string;
+  /** What each of them is, and last the program of `seeds::program` when the PDA is another program's. */
+  seedParts?: SeedPart[];
   /** What the field's Rust type says the account is. */
   holds: AnchorHolds;
   /** Where it is declared, as `file:line`. */
   at: string;
 }
+
+/** One value a PDA is derived from. */
+export type SeedPart =
+  /** Hex. */
+  | { bytes: string }
+  /** An account, or a key one stores, as a dotted path. */
+  | { key: string }
+  /** An arg, a number an account stores, a call: the address differs from call to call, or may. */
+  | { unsettled: string };
 
 /** One Rust file, by the name a reader of init's output would open it under. */
 export interface AnchorSource {
@@ -91,6 +102,8 @@ export interface UnreadConstraint {
 }
 
 export interface AnchorProgramFacts {
+  /** Why the source may be another program's: its name is not the IDL's. */
+  assumed?: string;
   /** Per instruction name, its accounts struct's fields. */
   instructions: ReadonlyMap<string, readonly AnchorAccountField[]>;
   /** Per instruction name, the keys its constraints tie together. */
@@ -123,7 +136,9 @@ export const NO_ANCHOR_FACTS: AnchorProgramFacts = {
 /** A field as its struct declares it, before nested structs are flattened. */
 interface StructField {
   name: string;
-  field: Omit<AnchorAccountField, "name">;
+  field: Omit<AnchorAccountField, "name" | "seedParts">;
+  seedTerms: SeedTerm[];
+  file: string;
   ties: AnchorTie[];
   fixed: Array<Omit<FixedKey, "address">>;
   unread: UnreadConstraint[];
@@ -150,7 +165,7 @@ export function readAnchorFacts(sources: readonly AnchorSource[], instructions: 
       if (declared.has(instructionKey(name))) taken.set(name, (taken.get(name) ?? new Set()).add(struct));
     }
   }
-  const constants = pubkeyConstants(code);
+  const constants = new Constants(code);
   const read = new Map<string, AnchorAccountField[]>();
   const ties = new Map<string, AnchorTie[]>();
   const fixed = new Map<string, FixedKey[]>();
@@ -162,8 +177,8 @@ export function readAnchorFacts(sources: readonly AnchorSource[], instructions: 
     if (known.length === 0) continue;
     // Which of two the program compiles is for its modules to say, and they are not read.
     const unsure =
-      known.length > 1
-        ? `functions named \`${name}\` take ${known.map((struct) => `\`${struct}\` (${definitions.get(struct)![0]!.at})`).join(" and ")}`
+      structs.size > 1
+        ? `functions named \`${name}\` take ${[...structs].map((struct) => `\`${struct}\` (${definitions.get(struct)?.[0]!.at ?? "not in this source"})`).join(" and ")}`
         : definedTwice(known[0]!, definitions, 0);
     if (unsure !== undefined) {
       ambiguous.set(name, unsure);
@@ -175,7 +190,13 @@ export function readAnchorFacts(sources: readonly AnchorSource[], instructions: 
       name,
       flat.map((account): AnchorAccountField => {
         const { token, ...field } = account.item.field;
-        return { name: account.name, ...field, ...(token ? { token: flatToken(token, flatIn(account)) } : {}) };
+        const seedParts = account.item.seedTerms.map((term): SeedPart => {
+          if ("path" in term) return { key: flatIn(account)(term.path) };
+          if (!("constant" in term)) return term;
+          const bytes = bytesOf(constants.value(term.constant, account.item.file));
+          return bytes === undefined ? { unsettled: term.constant } : { bytes };
+        });
+        return { name: account.name, ...field, ...(seedParts.length > 0 ? { seedParts } : {}), ...(token ? { token: flatToken(token, flatIn(account)) } : {}) };
       })
     );
     ties.set(
@@ -186,7 +207,7 @@ export function readAnchorFacts(sources: readonly AnchorSource[], instructions: 
       name,
       flat.flatMap((account) =>
         account.item.fixed.map((key): FixedKey => {
-          const address = constants.get(key.constant.split("::").at(-1)!);
+          const address = addressOf(constants.value(key.constant, account.item.file));
           return { ...key, path: flatIn(account)(key.path), ...(address ? { address } : {}) };
         })
       )
@@ -233,16 +254,59 @@ function definedTwice(struct: string, definitions: ReadonlyMap<string, StructDef
   return undefined;
 }
 
-/** `const USDC_MINT: Pubkey = pubkey!("...")`, by name; a name with two values (one per cluster, say) has none. */
-function pubkeyConstants(sources: readonly AnchorSource[]): ReadonlyMap<string, string | undefined> {
-  const values = new Map<string, string | undefined>();
-  for (const { text } of sources) {
-    for (const [, name, value] of text.matchAll(/\b(?:const|static)\s+([A-Z]\w*)\s*:\s*(?:\w+\s*::\s*)*Pubkey\s*=\s*([^;]*);/g)) {
-      const address = /^(?:\w+\s*::\s*)*(?:pubkey!|from_str_const)\s*\(\s*"([1-9A-HJ-NP-Za-km-z]{32,44})"\s*,?\s*\)$/.exec(value!.trim())?.[1];
-      values.set(name!, values.has(name!) && values.get(name!) !== address ? undefined : address);
+/**
+ * The constants the program's source defines, by what a use of one in some file
+ * must mean. A name with two values (one per cluster, say) has none, and neither
+ * has one that comes from another crate: `ext::MINT` is not this source's `MINT`.
+ */
+class Constants {
+  private readonly values = new Map<string, Set<string>>();
+  private readonly definedIn = new Map<string, Set<string>>();
+  private readonly modules = new Set(["crate", "self", "super"]);
+  private readonly text = new Map<string, string>();
+
+  constructor(sources: readonly AnchorSource[]) {
+    for (const { file, text } of sources) {
+      this.text.set(file, text);
+      // `constants.rs` and `constants/mod.rs` are the module `constants`.
+      for (const segment of file.replace(/\.rs$/, "").split("/").slice(-2)) this.modules.add(segment);
+      for (const [, name] of text.matchAll(/\bmod\s+(\w+)/g)) this.modules.add(name!);
+      for (const [, name, value] of text.matchAll(/\b(?:const|static)\s+([A-Z]\w*)\s*:[^=;]*(?:;[^=;]*)?=\s*([^;]*);/g)) {
+        this.values.set(name!, (this.values.get(name!) ?? new Set()).add(value!.trim()));
+        this.definedIn.set(name!, (this.definedIn.get(name!) ?? new Set()).add(file));
+      }
     }
   }
-  return values;
+
+  value(constant: string, file: string): string | undefined {
+    const modules = constant.split("::");
+    const name = modules.pop()!;
+    const [value, another] = this.values.get(name) ?? [];
+    if (value === undefined || another !== undefined) return undefined;
+    const own = modules.length > 0 ? modules.every((module) => this.modules.has(module)) : this.isOwn(name, file);
+    return own ? value : undefined;
+  }
+
+  /** Whether a bare `name` in `file` is the source's own: defined there, or not imported from elsewhere. */
+  private isOwn(name: string, file: string): boolean {
+    if (this.definedIn.get(name)!.has(file)) return true;
+    const imports = [...(this.text.get(file) ?? "").matchAll(/\buse\s+(?:::)?([^;]+);/g)].map(([, path]) => path!);
+    const naming = imports.filter((path) => new RegExp(`\\b${name}\\b`).test(path));
+    if (naming.some((path) => new RegExp(`\\bas\\s+${name}\\b`).test(path))) return false;
+    const fromHere = (path: string) => this.modules.has(/^\w*/.exec(path)![0]);
+    if (naming.length > 0) return naming.every(fromHere);
+    return imports.filter((path) => path.includes("*")).every((path) => fromHere(path) || /^(?:anchor_|solana_|spl_)/.test(path));
+  }
+}
+
+function addressOf(value: string | undefined): string | undefined {
+  return /^(?:\w+\s*::\s*)*(?:pubkey!|from_str_const)\s*\(\s*"([1-9A-HJ-NP-Za-km-z]{32,44})"\s*,?\s*\)$/.exec(value ?? "")?.[1];
+}
+
+/** The bytes of `b"pool"`, `"pool".as_bytes()` and the like, in hex; an escape in it is not read. */
+function bytesOf(value: string | undefined): string | undefined {
+  const text = /^[&*]*b?"([^"\\]*)"(?:\.as_(?:ref|bytes|slice)\(\)|\[\.\.\])?$/.exec((value ?? "").trim())?.[1];
+  return text === undefined ? undefined : Buffer.from(text).toString("hex");
 }
 
 /** `require!(ticket.round == current_round)` and `require_eq!`: `current_round` is `ticket.round`, whichever side it is on. */
@@ -326,13 +390,14 @@ export async function readAnchorProgramFacts(idlPath: string): Promise<AnchorPro
   if (instructions.length === 0) return NO_ANCHOR_FACTS;
   const program = await targetProgramDir(root, await idlProgramName(idlPath));
   if (!program) return NO_ANCHOR_FACTS;
-  const files = await rustFiles(program);
-  return readAnchorFacts(
+  const files = await rustFiles(program.dir);
+  const facts = readAnchorFacts(
     await Promise.all(
       files.map(async (file) => ({ file: path.relative(root, file).replaceAll(path.sep, "/"), text: await readFile(file, "utf8").catch(() => "") }))
     ),
     instructions
   );
+  return program.named ? facts : { ...facts, assumed: `the source is that of \`${path.basename(program.dir)}\`, the only program here, whose name is not the IDL's` };
 }
 
 async function idlProgramName(idlPath: string): Promise<string | undefined> {
@@ -352,7 +417,7 @@ async function idlProgramName(idlPath: string): Promise<string | undefined> {
  * `undefined`: two programs can each declare an `Initialize` struct, and facts
  * read from the wrong one would name the wrong creator.
  */
-async function targetProgramDir(root: string, programName: string | undefined): Promise<string | undefined> {
+async function targetProgramDir(root: string, programName: string | undefined): Promise<{ dir: string; named: boolean } | undefined> {
   const programsDir = path.join(root, "programs");
   let entries;
   try {
@@ -368,10 +433,10 @@ async function targetProgramDir(root: string, programName: string | undefined): 
       const names = (await crateNames(path.join(dir, "Cargo.toml"))) ?? [path.basename(dir)];
       if (names.some((name) => crateKey(name) === wanted)) matches.push(dir);
     }
-    if (matches.length === 1) return matches[0];
+    if (matches.length === 1) return { dir: matches[0]!, named: true };
     if (matches.length > 1) return undefined;
   }
-  return dirs.length === 1 ? dirs[0] : undefined;
+  return dirs.length === 1 ? { dir: dirs[0]!, named: false } : undefined;
 }
 
 /**
@@ -484,6 +549,7 @@ function structField(item: string, at: (offset: number) => string): StructField[
   const createsOnce = texts.includes("init");
   const token = tokenFacts(type, texts);
   const seeds = texts.flatMap((constraint) => /^seeds\s*=\s*\[([\s\S]*)\]$/.exec(constraint)?.[1]?.trim() ?? [])[0];
+  const seedsProgram = texts.flatMap((constraint) => /^seeds\s*::\s*program\s*=\s*([\s\S]+)$/.exec(constraint)?.[1] ?? [])[0];
   return [{
     name,
     field: {
@@ -494,6 +560,8 @@ function structField(item: string, at: (offset: number) => string): StructField[
       holds: holdsOf(type),
       at: at(item.search(new RegExp(`\\b${name}\\s*:(?!:)[^:]`)))
     },
+    seedTerms: seeds ? [...topLevelItems(seeds, false), ...(seedsProgram ? [seedsProgram] : [])].map(seedTerm) : [],
+    file: at(0).replace(/:\d+$/, ""),
     ...keyConstraints(name, constraints, token !== undefined && token.kind === "token_account"),
     group: type.replace(/<[\s\S]*$/, "").trim()
   }];
@@ -656,6 +724,14 @@ function keyPathsIn(text: string): string[] {
     const keys = called === "()" ? "" : called ? path!.split(".").slice(0, -1).join(".") : path!;
     return keys === "" ? [] : [keys];
   });
+}
+
+type SeedTerm = KeyTerm | { bytes: string } | { unsettled: string };
+
+function seedTerm(expression: string): SeedTerm {
+  const bytes = bytesOf(expression);
+  if (bytes !== undefined) return { bytes };
+  return keyTerm(expression.replace(/\.as_(?:bytes|slice)\(\)\s*$/, "")) ?? { unsettled: expression.replace(/\s+/g, " ").trim() };
 }
 
 /** `*vault.key().as_ref()` is the path `vault`; an expression that is neither a plain path nor a constant is undefined. */

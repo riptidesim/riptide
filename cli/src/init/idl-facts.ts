@@ -25,13 +25,16 @@ export interface IdlAccountSlot {
   relations: string[];
   /** PDA seeds, when the IDL declares them. */
   seeds?: IdlSeed[];
+  /** The program the PDA belongs to, when it is another one. */
+  seedsProgram?: IdlSeed;
   /** The PDA belongs to another program. */
   foreignPda: boolean;
 }
 
 export type IdlSeed =
-  | { kind: "const" }
-  | { kind: "arg" }
+  /** `bytes` in hex, when the IDL's form of them is one this reader knows. */
+  | { kind: "const"; bytes?: string }
+  | { kind: "arg"; path?: string }
   /** `path` is an account, or a field one stores; `type` is that account's type. */
   | { kind: "account"; path: string; type?: string }
   | { kind: "unknown" };
@@ -149,17 +152,28 @@ function accountSlots(entries: unknown[]): IdlAccountSlot[] {
     address: nonEmptyString(entry.address) ?? undefined,
     relations: array(entry.relations).filter((name): name is string => typeof name === "string"),
     seeds: Array.isArray(record(entry.pda)?.seeds) ? array(record(entry.pda)!.seeds).map(seedFacts) : undefined,
+    ...(record(entry.pda)?.program !== undefined ? { seedsProgram: seedFacts(record(entry.pda)!.program) } : {}),
     foreignPda: record(entry.pda)?.program !== undefined
   }));
 }
 
 function seedFacts(raw: unknown): IdlSeed {
   const seed = record(raw);
-  if (seed?.kind === "const" || seed?.kind === "arg") return { kind: seed.kind };
+  if (seed?.kind === "const") {
+    const bytes = constBytes(seed.value);
+    return { kind: "const", ...(bytes === undefined ? {} : { bytes }) };
+  }
   const path = nonEmptyString(seed?.path);
+  if (seed?.kind === "arg") return { kind: "arg", ...(path ? { path } : {}) };
   if (seed?.kind !== "account" || !path) return { kind: "unknown" };
   const type = nonEmptyString(seed.account);
   return { kind: "account", path, ...(type ? { type } : {}) };
+}
+
+/** Anchor writes a constant seed as its bytes, or before 0.30 as text. */
+function constBytes(value: unknown): string | undefined {
+  if (typeof value === "string") return Buffer.from(value).toString("hex");
+  return Array.isArray(value) && value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte < 256) ? Buffer.from(value as number[]).toString("hex") : undefined;
 }
 
 /** Deeper than any real layout: only a type that contains itself reaches it. */

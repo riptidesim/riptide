@@ -334,9 +334,12 @@ text output without it is a debugging aid for contributors.
   sent as a fixed value (a slippage floor such as `min_shares_out`, sent
   as 0), and whether each is `proven` (the IDL or the program's source
   declares it) or `guessed` (read into a name), with its `basis`. A proven
-  account has `at`, the `file:line` places (or `the IDL`) that declare it.
-  Two slots share an entry only when the source gives them the same mint and
-  authority, or the same address; a slot whose account the source leaves open
+  account has `at`, the `file:line` places (or `the IDL`) that declare it,
+  and everything it rests on is fixed in that instruction: a token account of
+  `pool.mint` is `proven` only where constants or the actor fix which `pool`,
+  otherwise it is `guessed` and `basis` names what is not fixed. Checks inside
+  a handler are not read. Two slots share an entry only when the source gives
+  them the same mint and authority, or the same address; a slot whose account the source leaves open
   (no mint named, `||`, a constant with no single address, an accounts struct
   defined twice) is not mapped, and its `reason` names the choices. An
   instruction whose source was not found has `source_read: false` and is

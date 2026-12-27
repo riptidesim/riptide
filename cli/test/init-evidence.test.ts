@@ -46,7 +46,7 @@ const DISCRIMINATOR = [1, 2, 3, 4, 5, 6, 7, 8];
 const USDC_CONST = `pub const USDC_MINT: Pubkey = pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");`;
 const GEM_CONST = `pub const GEM_MINT: Pubkey = Pubkey::from_str_const("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB");`;
 
-async function init(idl: Record<string, unknown>, source?: string, otherFiles: Record<string, string> = {}) {
+async function init(idl: Record<string, unknown>, source?: string, otherFiles: Record<string, string> = {}, folder = "bank") {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "riptide-init-evidence-"));
   await mkdir(path.join(cwd, "target", "deploy"), { recursive: true });
   await mkdir(path.join(cwd, "target", "idl"), { recursive: true });
@@ -57,8 +57,8 @@ async function init(idl: Record<string, unknown>, source?: string, otherFiles: R
     JSON.stringify({ address: "Fg6PaFpoGXkYsidMpWTK6W2BeZ7FEfcYkg476zPFsLnS", metadata: { name: "bank" }, ...idl })
   );
   if (source !== undefined) {
-    await mkdir(path.join(cwd, "programs", "bank", "src"), { recursive: true });
-    for (const [file, text] of Object.entries({ ...otherFiles, "lib.rs": source })) await writeFile(path.join(cwd, "programs", "bank", "src", file), text);
+    await mkdir(path.join(cwd, "programs", folder, "src"), { recursive: true });
+    for (const [file, text] of Object.entries({ ...otherFiles, "lib.rs": source })) await writeFile(path.join(cwd, "programs", folder, "src", file), text);
   }
   let stdout = "";
   const exit = await runInit({ force: false, dir: cwd, json: true }, { stdoutWrite: (chunk) => void (stdout += chunk), stderrWrite: () => undefined });
@@ -243,7 +243,9 @@ test("a vault's deposit maps from its source types and constraints, not its slot
   assert.deepEqual(toml.accounts.vault_tokens, { kind: "shared", space: 165, decoder: "spl_token_account" });
   assert.deepEqual(toml.accounts.user_tokens, { kind: "agent", space: 165, decoder: "spl_token_account" });
   assert.deepEqual(toml.accounts.deposit_mint, { kind: "shared", space: 82, decoder: "spl_mint" });
-  assert.equal(slotOf(json, "deposit", "vault_tokens")?.evidence, "proven");
+  // Its authority is declared, but any vault may be passed.
+  assert.equal(slotOf(json, "deposit", "vault_tokens")?.evidence, "guessed");
+  assert.match(slotOf(json, "deposit", "vault_tokens")!.basis, /`vault_state` its authority.*no constraint fixes which account/);
   assert.match(slotOf(json, "deposit", "user_tokens")!.basis, /`user`/);
   assert.notEqual(json.readiness.status, "rejected", json.readiness.findings.join("\n"));
 });
@@ -256,7 +258,7 @@ test("a guess is marked wherever the mapping is shown", async () => {
   assert.equal(json.mappings.find((entry) => entry.instruction === "deposit")!.evidence, "guessed");
   assert.match(toml.lineage.inferred_assumptions.join("\n"), /GUESSED `deposit`: .*`token_program`.*`amount` is the amount/);
   assert.match(body, /# guessed\ndeposit = /);
-  assert.match(body, /# proven: [^\n]*\n\[accounts\.vault_tokens\]/);
+  assert.match(body, /# guessed: [^\n]*no constraint fixes which account `[^\n]*\n\[accounts\.vault_tokens\]/);
 });
 
 test("an instruction only a stored key may sign is not a persona action", async () => {
@@ -501,7 +503,7 @@ test("no `[accounts]` entry is offered for a second signer the generated sim can
   assert.doesNotMatch(next, /\[accounts/);
 });
 
-test("without source, a PDA seed's annotation still proves an account's type", async () => {
+test("without source, a PDA seed's annotation still says an account's type", async () => {
   const { json, toml } = await init({
     instructions: [
       {
@@ -518,7 +520,7 @@ test("without source, a PDA seed's annotation still proves an account's type", a
     types: [{ name: "PoolState", type: { kind: "struct", fields: [{ name: "config", type: "pubkey" }, u64("reserve")] } }]
   });
   assert.deepEqual(toml.accounts.amm, { kind: "shared", space: 48, idl_type: "PoolState" });
-  assert.equal(slotOf(json, "swap", "amm")?.evidence, "proven");
+  assert.match(slotOf(json, "swap", "amm")!.basis, /a PDA seed in the IDL reads `amm\.config` of a `PoolState`/);
   assert.notEqual(json.readiness.status, "rejected", json.readiness.findings.join("\n"));
 });
 
@@ -1185,4 +1187,111 @@ test("the same seeds under two different accounts are two addresses", async () =
   const entries = json.mapped_instructions.map((name) => slotOf(json, name, "pool_vault")!.entry);
   assert.notEqual(entries[0], entries[1]);
   assert.equal(entries[1], entries[2]);
+});
+
+/** Two instructions that take `slot`, each with its own accounts and constraints: what each says of `slot`, and its entry. */
+async function twice(slot: string, fields: [string, string], accounts: [unknown[], unknown[]]) {
+  const names = ["deposit", "stake"];
+  const { json, body } = await init(
+    {
+      instructions: names.map((name, at) => ({ name, discriminator: [at + 1], accounts: [{ name: "owner", signer: true }, ...accounts[at]!, { name: slot, writable: true }, { name: "token_program" }], args: [u64("amount")] })),
+      accounts: [{ name: "Pool", discriminator: DISCRIMINATOR }],
+      types: [{ name: "Pool", type: { kind: "struct", fields: [{ name: "mint", type: "pubkey" }, { name: "usdc", type: "pubkey" }, u64("total")] } }]
+    },
+    names
+      .map((name, at) => {
+        const struct = name[0]!.toUpperCase() + name.slice(1);
+        return `pub fn ${name}(ctx: Context<${struct}>, amount: u64) -> Result<()> { Ok(()) }\n#[derive(Accounts)]\npub struct ${struct}<'info> {\n    pub owner: Signer<'info>,\n    ${fields[at]}\n    pub token_program: Program<'info, Token>,\n}`;
+      })
+      .join("\n")
+  );
+  assert.deepEqual(json.mapped_instructions, names, JSON.stringify(json.unmapped_instructions));
+  return { body, of: names.map((name) => slotOf(json, name, slot)!) };
+}
+const pda = (name: string, ...seeds: unknown[]) => ({ name, writable: true, pda: { seeds } });
+const seededBy = (text: string, field: string) => `#[account(mut, seeds = [${text}], bump)]\n    ${field}`;
+const MAIN_POOL_FIELD = seededBy('b"pool"', "pub pool: Account<'info, Pool>,");
+const VAULT_FIELD = "pub vault: Account<'info, TokenAccount>,";
+
+test("an account reached through a PDA is another one where the seeds are others", async () => {
+  const mint = (name: string) => `${seededBy(`b"${name}"`, "pub mint: Account<'info, Mint>,")}\n    ${token(`token::mint = mint, ${OWNED}`)}`;
+  const pool = (name: string) => `${seededBy(`b"${name}"`, "pub pool: Account<'info, Pool>,")}\n    ${token(`token::mint = pool.mint, ${OWNED}`)}`;
+  const authority = (name: string) =>
+    `${MAIN_POOL_FIELD}\n    ${seededBy(`b"${name}"`, "/// CHECK: pda\n    pub authority: UncheckedAccount<'info>,")}\n    #[account(mut, token::mint = pool.usdc, token::authority = authority)]\n    ${VAULT_FIELD}`;
+  const listed = (account: string, names: [string, string], ...others: unknown[]) => names.map((name) => [...others, pda(account, seed(name))]) as [unknown[], unknown[]];
+  const cases = {
+    "mint, seeds in the IDL": () => twice("owner_tokens", [mint("share"), mint("reward")], listed("mint", ["share", "reward"])),
+    "mint, seeds in the source alone": () => twice("owner_tokens", [mint("share"), mint("reward")], [[{ name: "mint" }], [{ name: "mint" }]]),
+    "the pool that stores the mint": () => twice("owner_tokens", [pool("senior"), pool("junior")], listed("pool", ["senior", "junior"])),
+    "the authority": () => twice("vault", [authority("main"), authority("fees")], listed("authority", ["main", "fees"], pda("pool", seed("pool"))))
+  };
+  for (const [what, run] of Object.entries(cases)) {
+    const { of, body } = await run();
+    assert.notEqual(of[0]!.entry, of[1]!.entry, what);
+    if (what === "mint, seeds in the source alone") assert.match(body, /at a PDA of `b"reward"`, which the IDL leaves out [^\n]*\n\[accounts\.mint_in_stake\]/);
+  }
+  for (const same of [
+    await twice("owner_tokens", [mint("share"), mint("share")], listed("mint", ["share", "share"])),
+    await twice("owner_tokens", [pool("senior"), pool("senior")], listed("pool", ["senior", "senior"]))
+  ]) {
+    assert.equal(same.of[0]!.entry, same.of[1]!.entry);
+    assert.deepEqual(same.of.map(({ evidence }) => evidence), ["proven", "proven"]);
+  }
+});
+
+test("nothing is proven that rests on an account the instruction does not fix", async () => {
+  const vault = (constraints: string, pool = MAIN_POOL_FIELD) => `${pool}\n    #[account(mut, ${constraints})]\n    ${VAULT_FIELD}`;
+  const OF_POOL = "token::mint = pool.usdc, token::authority = pool";
+  const constant = pda("pool", seed("pool"));
+  const market = (seeds: string) => seededBy(seeds, "pub pool: Account<'info, Pool>,");
+  const cases: Array<[string, string, unknown, RegExp | undefined]> = [
+    ["a pool at constant seeds", vault(OF_POOL), constant, undefined],
+    ["an arg in the vault's seeds", vault(`seeds = [b"vault", &amount.to_le_bytes()], bump, ${OF_POOL}`), constant, /the seeds of `vault` take `&amount\.to_le_bytes\(\)`/],
+    ["an arg in the pool's seeds", vault(OF_POOL, market('b"pool", id.as_ref()')), pda("pool", seed("pool"), { kind: "arg", path: "id" }), /the seeds of `pool` take `id`/],
+    ["a pool any caller chooses", vault(OF_POOL, "#[account(mut)]\n    pub pool: Account<'info, Pool>,"), { name: "pool", writable: true }, /no constraint fixes which account `pool` is/],
+    ["a method of the vault itself", vault(`${OF_POOL}, constraint = vault.is_main()`), constant, /init does not read `vault\.is_main\(\)`/]
+  ];
+  for (const [what, fields, pool, why] of cases) {
+    const [deposit] = (await twice("vault", [fields, fields], [[pool], [pool]])).of;
+    assert.equal(deposit!.evidence, why ? "guessed" : "proven", `${what}: ${deposit!.basis}`);
+    if (why) assert.match(deposit!.basis, why, what);
+  }
+});
+
+test("a constant of another crate is not the source's constant of that name", async () => {
+  for (const [mint, use] of [["ext::USDC_MINT", ""], ["USDC_MINT", "use ext::mints::{USDC_MINT, GEM};"], ["USDC_MINT", "use crate::constants::GEM_MINT as USDC_MINT;"], ["USDC_MINT", "use ext::*;"]] as const) {
+    const source = `${use}
+pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> { Ok(()) }
+#[derive(Accounts)]
+pub struct Deposit<'info> {
+    pub owner: Signer<'info>,
+    ${token(`token::mint = ${mint}, ${OWNED}`)}
+    pub token_program: Program<'info, Token>,
+}`;
+    const idl = { instructions: [{ name: "deposit", discriminator: [1], accounts: [{ name: "owner", signer: true }, { name: "owner_tokens", writable: true }, { name: "token_program" }], args: [u64("amount")] }] };
+    const { json } = await init(idl, source, { "constants.rs": `${USDC_CONST}\n${GEM_CONST}` });
+    assert.match(unmapped(json, "deposit").reason, /whose address the program's source does not settle/, `${use} ${mint}`);
+  }
+});
+
+test("source that may be another program's proves nothing", async () => {
+  const source = `pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> { Ok(()) }
+#[derive(Accounts)]
+pub struct Deposit<'info> {
+    pub owner: Signer<'info>,
+    ${token(`token::mint = USDC_MINT, ${OWNED}`)}
+    pub token_program: Program<'info, Token>,
+}`;
+  const idl = { instructions: [{ name: "deposit", discriminator: [1], accounts: [{ name: "owner", signer: true }, { name: "owner_tokens", writable: true }, { name: "token_program" }], args: [u64("amount")] }] };
+  for (const folder of ["bank", "other"]) {
+    const { json } = await init(idl, source, { "constants.rs": USDC_CONST }, folder);
+    for (const slot of ["owner_tokens", "token_program"]) {
+      const { evidence, basis } = slotOf(json, "deposit", slot)!;
+      assert.equal(evidence, folder === "bank" ? "proven" : "guessed", `${folder} ${slot}`);
+      if (folder === "other") assert.match(basis, /the source is that of `other`, the only program here, whose name is not the IDL's/);
+    }
+  }
+  // An instruction whose struct is not in the source is not the older one in an unused file.
+  const moved = await init(idl, "pub fn deposit(ctx: Context<DepositV2>, amount: u64) -> Result<()> { Ok(()) }", { "constants.rs": USDC_CONST, "old.rs": source });
+  assert.match(unmapped(moved.json, "deposit").reason, /take `DepositV2` \(not in this source\) and `Deposit` \(programs\/bank\/src\/old\.rs:3\)|take `Deposit` \(programs\/bank\/src\/old\.rs:\d+\) and `DepositV2` \(not in this source\)/);
 });

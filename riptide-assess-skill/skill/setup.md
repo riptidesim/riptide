@@ -34,8 +34,10 @@ Declaration.
 
 - `mappings`: each mapped instruction with what fills each account slot.
   `evidence = "proven"` means the IDL or the program's source declares it, at
-  the lines in `at`. For every `guessed` one, read the handler and confirm or correct it before a run
-  relies on it; `[lineage].inferred_assumptions` lists the same guesses.
+  the lines in `at`, down to constants or the actor. It says nothing of checks
+  inside the handler. For every `guessed` one, `basis` names what is not fixed:
+  read the handler and confirm or correct it before a run relies on it;
+  `[lineage].inferred_assumptions` lists the same guesses.
 - `unmapped_instructions`: every other instruction with its `reason` and
   `next`. When `accounts_resolved` is true, `next` holds the `[instructions]`
   line that maps it: fill in each `<type>` value, then add its `[actions]`
