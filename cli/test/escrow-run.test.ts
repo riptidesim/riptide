@@ -25,7 +25,11 @@ const NOT_BUILT =
 // Shared with the other fixture crates, so the runtime compiles once.
 process.env.CARGO_TARGET_DIR ??= path.join(REPO_ROOT, "target", "sim-fixtures");
 
-/** One flow, recording what each actor observes before it and holds after it. */
+/**
+ * One flow, recording what each actor observes before it and holds after it.
+ * The seed draws the order they act in, so all observe before the first acts:
+ * an offer that is taken has nothing left to read.
+ */
 const FLOWS = `use riptide_sim::anyhow::Result;
 use riptide_sim::kernel::types::ObservationValue;
 use riptide_sim::spl::associated_token_address;
@@ -39,15 +43,15 @@ pub fn after_genesis(_sim: &mut Simulation) -> Result<()> {
 
 pub fn guided_flow(sim: &mut Simulation) -> Result<()> {
     let declared = declared_observations(sim);
-    drive_personas(sim, move |world, agent| {
-        let observation = declared(world, agent).build();
+    for agent in &sim.agents {
+        let observation = declared(&mut sim.world, agent).build();
         for (key, value) in &observation.custom_observations {
             if let (Some(field), ObservationValue::UInt(value)) = (key.strip_suffix(".token_b_wanted_amount"), value) {
-                world.record_metric(&format!("{}_sees_{field}", agent.agent_id), *value as f64);
+                sim.world.record_metric(&format!("{}_sees_{field}", agent.agent_id), *value as f64);
             }
         }
-        observation
-    })?;
+    }
+    drive_personas(sim, move |world, agent| declared(world, agent).build())?;
     let token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".parse()?;
     let mints = [("a", sim.accounts.token_mint_a.try_get("token_mint_a")), ("b", sim.accounts.token_mint_b.try_get("token_mint_b"))];
     for (agent, actor) in sim.agents.iter().zip(&sim.actors) {
@@ -88,17 +92,25 @@ async function run(name: string, edit: (adapter: string) => string): Promise<{ m
 
 const START = 10_000_000;
 
+/** The run sends each of these once; Carla is the only refunder and Ben the only taker. */
+const SENT = ["refunder refund_offer ok", "taker take_offer ok"];
+
 test("escrow: the maker refunds its own offer and the taker takes the other maker's", { skip: NOT_BUILT }, async () => {
-  const { metrics, sent } = await run("plain", (adapter) => adapter);
-  assert.deepEqual(sent.slice(-2), ["carla refund_offer ok", "ben take_offer ok"], sent.join(", "));
-  // Carla has her offer back; Ana is paid for hers, by Ben, who holds what she offered.
-  assert.deepEqual([metrics.carla_a, metrics.carla_b], [START, START]);
-  assert.deepEqual([metrics.ana_a, metrics.ana_b], [START - 1_000_000, START + 2_000_000]);
-  assert.deepEqual([metrics.ben_a, metrics.ben_b], [START + 1_000_000, START - 2_000_000]);
+  const { metrics: held, sent } = await run("plain", (adapter) => adapter);
+  assert.deepEqual(
+    { sent: sent.sort(), carla: [held.carla_a, held.carla_b], ana: [held.ana_a, held.ana_b], ben: [held.ben_a, held.ben_b] },
+    {
+      sent: SENT,
+      // Carla has her offer back; Ana is paid for hers, by Ben, who holds what she offered.
+      carla: [START, START],
+      ana: [START - 1_000_000, START + 2_000_000],
+      ben: [START + 1_000_000, START - 2_000_000]
+    }
+  );
 });
 
 test("escrow: a maker bound to another of its offers refunds that one, and observes that one", { skip: NOT_BUILT }, async () => {
-  const { metrics, sent } = await run("bound", (adapter) =>
+  const { metrics: held, sent } = await run("bound", (adapter) =>
     adapter.replace(
       "\n[[genesis.exports]]",
       `
@@ -118,8 +130,22 @@ accounts = { offer = "@spare[carla].offer" }
 [[genesis.exports]]`
     )
   );
-  assert.deepEqual(sent.slice(-2), ["carla refund_offer ok", "ben take_offer ok"], sent.join(", "));
-  assert.equal(metrics.carla_a, START - 1_000_000, "the spare offer came back; the first is still open");
-  assert.equal(metrics.carla_sees_offer, 5_000_000, "her observation reads the offer her refund is sent");
-  assert.equal(metrics.ana_sees_offer, 2_000_000);
+  assert.deepEqual(
+    {
+      sent: sent.sort(),
+      carla: [held.carla_a, held.carla_b],
+      ana: [held.ana_a, held.ana_b],
+      ben: [held.ben_a, held.ben_b],
+      observed: [held.carla_sees_offer, held.ana_sees_offer]
+    },
+    {
+      sent: SENT,
+      // The spare offer came back; Carla's first is still open.
+      carla: [START - 1_000_000, START],
+      ana: [START - 1_000_000, START + 2_000_000],
+      ben: [START + 1_000_000, START - 2_000_000],
+      // Carla's observation reads the offer her refund is sent.
+      observed: [5_000_000, 2_000_000]
+    }
+  );
 });
