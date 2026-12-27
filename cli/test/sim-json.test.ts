@@ -450,20 +450,36 @@ test("sim surface --json: writes the same Engine Output bytes as the human path"
 });
 
 test("a sim whose adapter sends a slippage limit of 0 says so in its record and in its surface's summary", async () => {
-  const generated = async (args: string) => {
+  const generated = async (args: string, edit = (adapter: string) => adapter) => {
     const cwd = await tempRepo("any-price");
     await cp(FIXTURES, path.join(cwd, "fixtures"), { recursive: true });
     const adapter = path.join(cwd, "fixtures", "recipes", "token-swap", "adapter.toml");
     const source = await readFile(adapter, "utf8");
     assert.match(source, /args = \{ swap_a = "@persona\.swap_a", min_output_amount = 0 \}/);
-    await writeFile(adapter, source.replace(", min_output_amount = 0", args).replaceAll("persona_args = { ", "persona_args = { least = 0, "));
+    await writeFile(adapter, edit(source.replace(", min_output_amount = 0", args).replaceAll("persona_args = { ", "persona_args = { least = 0, ")));
     assertSuccess(await drive(cwd, (io) => runSimGenerate({ adapter, json: true }, io)), "sim generate");
     return (JSON.parse(await readFile(path.join(cwd, ".riptide", "sim", "generated-from.json"), "utf8")) as { any_price: unknown[] }).any_price;
   };
-  const swap = [{ instruction: "swap_exact_tokens_for_tokens", action: "swap", args: ["min_output_amount"] }];
+  const swap = [{ instruction: "swap_exact_tokens_for_tokens", action: "swap", args: ["min_output_amount"], personas: ["swapper"] }];
   assert.deepEqual(await generated(", min_output_amount = 0"), swap);
   assert.deepEqual(await generated(', min_output_amount = "@persona.least"'), swap, "and a persona may set it to 0");
   assert.deepEqual(await generated(", min_output_amount = 95"), []);
+  // The lp swaps too, with a limit of its own; only the swapper has none.
+  assert.deepEqual(
+    await generated(', min_output_amount = "@persona.least"', (adapter) =>
+      adapter
+        .replace("deposit_liquidity = 1.0,", "deposit_liquidity = 1.0, swap = 0.1,")
+        .replace("least = 0, amount_b", "least = 95, swap_a = true, amount_b")
+    ),
+    swap,
+    "a persona with a limit is not one that sends it at any price"
+  );
+
+  assert.deepEqual(
+    await generated(", min_output_amount = 0", (adapter) => adapter.replaceAll("swap_exact_tokens_for_tokens", "Swap-exact-tokens-for-tokens")),
+    swap,
+    "an instruction the adapter spells another way is recorded by its IDL name, which a transaction carries"
+  );
 
   const summary = async (record: object) => {
     const cwd = await tempRepo("any-price-surface");
@@ -473,6 +489,7 @@ test("a sim whose adapter sends a slippage limit of 0 says so in its record and 
   };
   assert.deepEqual((await summary({ any_price: swap })).guided_sim_any_price, swap);
   assert.deepEqual((await summary({ any_price: [] })).guided_sim_any_price, [], "none is recorded as none");
+  assert.equal("guided_sim_any_price" in (await summary({ any_price: [{ instruction: "swap", action: "swap", args: ["min_out"] }] })), false, "nor one that does not name the personas");
   assert.equal("guided_sim_any_price" in (await summary({})), false, "a crate generated before the record says nothing");
 });
 

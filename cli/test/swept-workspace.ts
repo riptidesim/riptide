@@ -15,7 +15,7 @@ import { assessmentDigestOf, ingestAssessmentWorkspace, type AssessmentModel } f
 import { runAssess } from "../src/commands/assess.js";
 import { runSimSurface } from "../src/commands/sim.js";
 import type { CommandIO } from "../src/contract/index.js";
-import { generationFingerprint, writeGeneratedFrom } from "../src/sim/generated-from.js";
+import { GENERATED_FROM_FILE, generationFingerprint, writeGeneratedFrom } from "../src/sim/generated-from.js";
 import { canonicalJson, type JsonValue } from "../src/state-pack/json.js";
 import { cliPackageVersion } from "../src/version.js";
 import { proveRun } from "./proven-run.js";
@@ -47,6 +47,10 @@ export interface SweepSpec {
   unread?: string;
   /** Every invariant the runtime recorded the simulation declares; left out, it recorded none, as before runtimes did. */
   declared?: string[];
+  /** The calls `sim generate` recorded that the adapter sends at any price; left out, the crate's record does not say. */
+  anyPrice?: Array<{ instruction: string; action: string; args: string[]; personas: string[] }>;
+  /** The instructions each run names as sent, in one successful transaction and one refused one, and who sent them; null records no sender. */
+  sends?: (value: number, replica: number) => { ok: string[]; refused?: string[]; actor?: string | null };
   flows?: number;
   /** Judge every invariant that breaks after each flow step too. */
   stepChecked?: boolean;
@@ -71,6 +75,7 @@ export interface AssessmentSpec extends SweepSpec {
 /** The parts of an Assessment Context a test changes. */
 export interface Context {
   engine_version: string;
+  coverage: Record<"instructions" | "actors", { exercised: string[]; not_exercised: string[] }>;
   gaps: Array<{ subject: string; reason: string; unblock: string }>;
   invariants: Array<{ id: string; provenance: string; firing_check: string; outcome: string }>;
   breaches: Array<{ invariant_id: string; seed: string; coordinate?: Record<string, number>; replay_command: string; causal_trace: string }>;
@@ -138,7 +143,7 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
       ""
     ].join("\n")
   );
-  if (spec.endErrors || spec.unread) await nameAdapter(cwd, sim);
+  if (spec.endErrors || spec.unread || spec.anyPrice) await nameAdapter(cwd, sim, spec.anyPrice);
   const iterations = values.flatMap((value, at) =>
     [0, 1].map((replica) => {
       const index = at * 2 + replica;
@@ -158,7 +163,7 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
         panic: false,
         parameters: { [AXIS]: (spec.offGrid ?? []).includes(index) ? value + 1 : value },
         metrics: { bad_debt: 0 },
-        tx_outcomes: [{ label: "borrow", ok: true }],
+        tx_outcomes: spec.sends ? sent(spec.sends(value, replica)) : [{ label: "borrow", ok: true }],
         ...(recorded.length > 0 ? { invariant_fires: recorded } : {}),
         ...(spec.stepChecked
           ? {
@@ -196,8 +201,16 @@ async function surface(cwd: string, spec: SweepSpec): Promise<void> {
   assert.equal(surfaced.exitCode, 0, surfaced.stdout);
 }
 
+function sent({ ok, refused, actor = "borrower" }: ReturnType<NonNullable<SweepSpec["sends"]>>): object[] {
+  const by = actor === null ? {} : { actor };
+  return [
+    { label: "borrow", ok: true, instructions: ok, ...by },
+    ...(refused ? [{ label: "borrow", ok: false, error: "custom program error", instructions: refused, ...by }] : [])
+  ];
+}
+
 /** Give the crate the example's adapter as the one it was generated from, so the invariants it checks are known. */
-async function nameAdapter(cwd: string, sim: string): Promise<void> {
+async function nameAdapter(cwd: string, sim: string, anyPrice?: SweepSpec["anyPrice"]): Promise<void> {
   const example = path.resolve(process.cwd(), "../programs/lending_pool");
   const adapterPath = path.join(cwd, ".riptide", "adapters", "lending-pool.toml");
   await mkdir(path.join(cwd, "target", "idl"), { recursive: true });
@@ -208,6 +221,9 @@ async function nameAdapter(cwd: string, sim: string): Promise<void> {
   assert.ok(loaded.ok);
   const { adapter } = loaded.value;
   await writeGeneratedFrom(sim, adapterPath, adapter, await generationFingerprint(adapter, adapterPath));
+  if (anyPrice === undefined) return;
+  const record = path.join(sim, GENERATED_FROM_FILE);
+  await writeFile(record, JSON.stringify({ ...JSON.parse(await readFile(record, "utf8")), any_price: anyPrice }));
 }
 
 /** The Engine Output of a run with no sweep; `iterations` and `totals` fill in what they leave out. */

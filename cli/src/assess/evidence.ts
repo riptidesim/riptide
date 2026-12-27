@@ -477,7 +477,7 @@ function brokeIn(record: ValueOutcomes, invariant: string): number {
   return sum(record.values.flatMap((value) => value.results.filter((result) => result.invariant === invariant).map((result) => result.broke)));
 }
 
-function sameCoordinate(a: Record<string, number>, b: Record<string, number>): boolean {
+export function sameCoordinate(a: Record<string, number>, b: Record<string, number>): boolean {
   const axes = Object.keys(a);
   return axes.length === Object.keys(b).length && axes.every((axis) => a[axis] === b[axis]);
 }

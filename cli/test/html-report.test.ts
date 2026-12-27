@@ -102,6 +102,82 @@ test("html report: hostile text in names, Gaps and traces stays text", async () 
   assertSelfContained(html);
 });
 
+/** `visible`, without the spaces a removed tag leaves beside punctuation. */
+const prose = (html: string) => visible(html).replace(/ ([.,;)])/g, "$1").replace(/\( /g, "(");
+
+test("html report: a call sent at any price is named, and named beside a Breach only when a run that broke it sent one", async () => {
+  const swap = { instruction: "swap", action: "swap", args: ["min_out"], personas: ["borrower"] };
+  const unsent = { instruction: "zap", action: "zap", args: ["min_shares_out"], personas: ["borrower"] };
+  const exercised = (names: string[]) => (context: Context) => {
+    context.coverage.instructions.exercised = names;
+  };
+  const spec: AssessmentSpec = {
+    breaks: { debt_below_max_borrow: [90, 80] },
+    anyPrice: [swap, unsent],
+    sends: (value, replica) => ({ ok: value === 90 && replica === 0 ? ["borrow", "swap"] : ["borrow"], refused: ["zap"] }),
+    claim: exercised(["borrow", "swap"])
+  };
+  const text = prose(await page(spec));
+  assert.match(text, /Sent at any price: swap by borrower \(min_out 0\)\. A caller who sets a limit may have that call refused\./);
+  assert.match(text, /A limit under another name, or one set in flows\.rs, is not checked\./);
+  assert.doesNotMatch(text, /zap by/, "a call the program refused every time changed nothing");
+  assert.match(text, /1 of the 2 runs that broke it here, the one this command replays among them, also sent swap at any price\. This does not show that the Breach needs that call\./);
+
+  const other = prose(await page({ ...spec, sends: (value, replica) => ({ ok: value === 90 && replica === 1 ? ["borrow", "swap"] : ["borrow"] }) }));
+  assert.match(other, /1 of the 2 runs that broke it here, but not the one this command replays, also sent swap at any price\./);
+
+  const elsewhere = prose(
+    await page({ ...spec, sends: (value) => ({ ok: value === 100 ? ["borrow", "swap"] : ["borrow"], refused: value === 90 ? ["swap"] : undefined }) })
+  );
+  assert.match(elsewhere, /Sent at any price: swap by borrower/);
+  assert.doesNotMatch(elsewhere, /also sent/, "no run that broke it landed a swap");
+
+  const none = /No call that landed had a limit the Engine knows by name \(min_…_out and the like\) set to 0\. A limit under another name, or one set in flows\.rs, is not checked\./;
+  assert.match(prose(await page({ ...spec, anyPrice: [] })), none);
+  assert.match(prose(await page()), /Whether a call was sent at any price is not recorded\./);
+
+  const hostile = '<img src=x onerror="alert(1)">';
+  const html = await page({
+    ...spec,
+    anyPrice: [{ instruction: hostile, action: hostile, args: [hostile], personas: [hostile] }],
+    sends: () => ({ ok: [hostile], actor: hostile }),
+    trace: `At **T0** the price fell; ${hostile} had landed before it.`,
+    claim: (context) => {
+      context.coverage.instructions.exercised = [hostile];
+      context.coverage.actors.exercised = [hostile];
+    }
+  });
+  assert.doesNotMatch(html, /<img/);
+  assert.match(html, /Sent at any price: <code>&lt;img /);
+  assertSelfContained(html);
+});
+
+test("html report: a call is sent at any price only by the personas whose own limit is 0", async () => {
+  const exercisedBy = (actor: string) => (context: Context) => {
+    context.coverage.instructions.exercised = ["borrow", "swap"];
+    context.coverage.actors = { exercised: [actor], not_exercised: [] };
+  };
+  // ana's limit is 95 and ben's 0: the adapter names one limit, and each persona fills it in.
+  const spec: AssessmentSpec = {
+    breaks: { debt_below_max_borrow: [90] },
+    anyPrice: [{ instruction: "swap", action: "swap", args: ["min_out"], personas: ["ben"] }],
+    claim: exercisedBy("ana")
+  };
+  const byAna = prose(await page({ ...spec, sends: () => ({ ok: ["borrow", "swap"], actor: "ana" }) }));
+  assert.match(byAna, /No call that landed had a limit the Engine knows by name/);
+  assert.doesNotMatch(byAna, /at any price\. This/);
+
+  const unnamed = prose(await page({ ...spec, sends: () => ({ ok: ["borrow", "swap"], actor: null }) }));
+  assert.match(unnamed, /May have been sent at any price: swap \(min_out 0 when sent by ben\); the run does not record who sent it\./);
+  assert.match(unnamed, /2 of the 2 runs that broke it here, the one this command replays among them, may also have sent swap at any price/);
+
+  // The replayed run, the first, does not say who sent its swap; the other one's was ben's.
+  const mixed = prose(
+    await page({ ...spec, sends: (_value, replica) => ({ ok: ["borrow", "swap"], actor: replica === 0 ? null : "ben" }), claim: exercisedBy("ben") })
+  );
+  assert.match(mixed, /1 of the 2 runs that broke it here also sent swap at any price\. 1 of the 2 runs that broke it here, the one this command replays among them, may also have sent swap/);
+});
+
 test("html report: a Blocker Report says nothing ran and what would unblock it", async () => {
   const cwd = await workspace();
   await mkdir(path.join(cwd, "blocked"));

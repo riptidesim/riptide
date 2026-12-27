@@ -33,7 +33,7 @@ import { compareCodePoints } from "../compare.js";
 import { makeFolder, writeAllWhole } from "../whole-files.js";
 import { sweepFailures, type SimManifestFinding } from "./manifest.js";
 import type { RunFile, RunProgram, SummaryProvenance } from "./provenance.js";
-import type { AnyPriceCall } from "./slippage-limits.js";
+import type { AnyPriceBreak, AnyPriceCall, AnyPriceLanded } from "./slippage-limits.js";
 
 /**
  * Bridge: turn a guided-sim parameter sweep into the three cartography
@@ -688,6 +688,61 @@ export function exercisedInstructions(runDoc: GuidedSimRunDocument): string[] | 
 }
 
 /**
+ * Which of `calls` the run landed, and where an invariant broke in runs that
+ * landed one, in the order the values ran. A transaction counts for a call only
+ * when one of the call's personas sent it; another persona's has a limit.
+ * `undefined` when the run could not name instructions.
+ */
+export function anyPriceLanded(runDoc: GuidedSimRunDocument, calls: AnyPriceCall[]): AnyPriceLanded | undefined {
+  if (exercisedInstructions(runDoc) === undefined) return undefined;
+  const sorted = (names: Iterable<string>) => [...new Set(names)].sort(compareCodePoints);
+  /** Over the whole run: who landed each instruction at any price, and which landed without saying who sent it. */
+  const senders = new Map<string, Set<string>>();
+  const unnamed = new Set<string>();
+  const landed = (iteration: GuidedSimIteration) => {
+    const [sent, unclear] = [new Set<string>(), new Set<string>()];
+    for (const tx of iteration.tx_outcomes ?? []) {
+      if (tx.ok !== true || tx.expected_error === true) continue;
+      for (const { instruction, personas } of calls) {
+        if (!tx.instructions?.includes(instruction)) continue;
+        if (!tx.actor) unclear.add(instruction);
+        else if (personas.includes(tx.actor)) {
+          sent.add(instruction);
+          senders.set(instruction, new Set([...(senders.get(instruction) ?? []), tx.actor]));
+        }
+      }
+    }
+    for (const name of unclear) unnamed.add(name);
+    return { sent, unclear };
+  };
+  const breaks = new Map<string, AnyPriceBreak>();
+  for (const iteration of runDoc.iterations) {
+    const run = landed(iteration);
+    const coordinate = iteration.parameters ?? {};
+    for (const invariant of new Set(iteration.invariant_fires ?? [])) {
+      const key = canonicalJson({ invariant, coordinate });
+      const entry = breaks.get(key) ?? { invariant, coordinate, broke: 0, seeds: [], sent: [], unclear_seeds: [], unclear: [] };
+      const known = run.sent.size > 0;
+      breaks.set(key, {
+        ...entry,
+        broke: entry.broke + 1,
+        ...(known ? { seeds: [...entry.seeds, iteration.seed], sent: sorted([...entry.sent, ...run.sent]) } : {}),
+        ...(!known && run.unclear.size > 0
+          ? { unclear_seeds: [...entry.unclear_seeds, iteration.seed], unclear: sorted([...entry.unclear, ...run.unclear]) }
+          : {})
+      });
+    }
+  }
+  return {
+    calls: calls
+      .map((call) => ({ ...call, personas: call.personas.filter((persona) => senders.get(call.instruction)?.has(persona)) }))
+      .filter((call) => call.personas.length > 0),
+    unclear: calls.filter((call) => unnamed.has(call.instruction) && !senders.has(call.instruction)),
+    breaks: [...breaks.values()].filter((entry) => entry.seeds.length > 0 || entry.unclear_seeds.length > 0)
+  };
+}
+
+/**
  * The actors the run exercised: those a successful transaction was sent as.
  * `undefined` when the run could not record actors (a run from before the
  * runtime recorded them), so actor claims go unchecked.
@@ -966,6 +1021,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     ...withDefined("guided_sim_instructions", exercisedInstructions(input.runDoc)),
     ...withDefined("guided_sim_actors", exercisedActors(input.runDoc)),
     ...withDefined("guided_sim_any_price", input.anyPrice ?? undefined),
+    ...withDefined("guided_sim_any_price_landed", input.anyPrice ? anyPriceLanded(input.runDoc, input.anyPrice) : undefined),
     ...refusalsField(refusedTransactions(input.runDoc)),
     ...withNonEmpty("guided_sim_skips", skippedActions(input.runDoc)),
     ...withNonEmpty("guided_sim_step_checks", stepChecks(input.runDoc)),
