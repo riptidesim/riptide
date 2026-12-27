@@ -21,7 +21,7 @@ import {
   type IdlInstructionFacts
 } from "./idl-facts.js";
 import { AccountEvidence, signsForItself, type AccountRole, type Evidence, type Grounds, type InstructionAccounts, type SlotMapping } from "./account-evidence.js";
-import { mayBe, sameAccount, type AccountIdentity, type KeyValue } from "./account-identity.js";
+import { knownApart, mayBe, sameAccount, type AccountIdentity, type KeyValue } from "./account-identity.js";
 import { ADAPTER_LINEAGE_TEXT_MAX_LEN } from "../schemas/adapter.js";
 import type { ArgLeaf } from "../sim/arg-leaves.js";
 import { argWords, isSlippageLimit, NOT_AMOUNT_WORDS } from "../sim/slippage-limits.js";
@@ -261,7 +261,7 @@ function assumptions(accounts: DefaultedAccount[], instructions: DefaultedInstru
   }
   for (const account of accounts) {
     const alike = accounts.filter(({ name, slot, kind, holds }) => name > account.name && slot === account.slot && kind === account.kind && JSON.stringify(holds) === JSON.stringify(account.holds));
-    for (const other of alike) {
+    for (const other of alike.filter(({ is }) => !knownApart(account.is, is))) {
       const what = (one: DefaultedAccount) => `\`${one.name}\` (${identityText(one.is) || "which the source does not say"})`;
       lines.push(`The source does not say whether ${what(account)} and ${what(other)} are one account: if they are, setup must give both names one address.`);
     }

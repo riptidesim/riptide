@@ -21,6 +21,7 @@ import {
   unlistedPdas,
   type AnchorProgramFacts,
   type AnchorTokenFacts,
+  type FixedKey,
   type UnlistedPda
 } from "./anchor-source.js";
 import { actorFillsSignerSeat } from "./signer-seats.js";
@@ -151,8 +152,13 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
   // only the instructions that use the entry say what it holds.
   const slots = entrySlots(adapter, idl);
   const entryTokens = new Map<string, AnchorTokenFacts>();
+  const addresses = new Map<string, FixedKey>();
   for (const { mapping, idl: instruction } of mapped) {
-    const fields = [...anchor.instructions].find(([name]) => normalizeName(name) === normalizeName(instruction.name))?.[1] ?? [];
+    const factsOf = <T>(facts: ReadonlyMap<string, readonly T[]>) => [...facts].find(([name]) => normalizeName(name) === normalizeName(instruction.name))?.[1] ?? [];
+    const fields = factsOf(anchor.instructions);
+    for (const fixed of factsOf(anchor.fixed)) {
+      if (fixed.address !== undefined && !fixed.path.includes(".")) addresses.set(accountEntryFor(mapping, fixed.path), fixed);
+    }
     for (const { name: slot } of instruction.accounts) {
       const entry = accountEntryFor(mapping, slot);
       const token = entry !== slot || slots.isShared(slot) ? fields.find((field) => field.name === slot)?.token : undefined;
@@ -169,7 +175,7 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
   const signers = new Set(mapped.flatMap((entry) => entry.idl.accounts.filter((account) => account.signer).map((account) => account.name)));
 
   const addGap = (raw: Omit<GenesisGap, "instructions">, instruction?: string): void => {
-    const gap = withSourceFacts(raw, { creators, createdByMapped, tokens, signers, pdas, entryTokens, slots });
+    const gap = withSourceFacts(raw, { creators, createdByMapped, tokens, signers, pdas, entryTokens, addresses, slots });
     const existing = gaps.get(gap.seam);
     if (!existing) {
       gaps.set(gap.seam, { ...gap, instructions: instruction ? [instruction] : [] });
@@ -227,7 +233,21 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
   }
 
   if (gaps.size > 0) {
-    return { kind: "gaps", accounts: [], gaps: sortGaps([...gaps.values()]) };
+    // One account the adapter declares under two names must not be created twice.
+    const twins = (entry: string) =>
+      [...reached.keys()].filter(
+        (other) =>
+          other !== entry &&
+          slots.slotsOf(other).some((slot) => slots.slotsOf(entry).includes(slot)) &&
+          JSON.stringify(reached.get(other)) === JSON.stringify(reached.get(entry))
+      );
+    const all = [...gaps.values()].map((gap) => {
+      const same = gap.account !== undefined && reached.has(gap.account) ? twins(gap.account).sort() : [];
+      return same.length === 0
+        ? gap
+        : { ...gap, reason: `${gap.reason}. ${same.map((name) => `\`${name}\``).join(", ")} ${same.length > 1 ? "fill" : "fills"} the same slot in other instructions: if the program means one account, create it once and use its address for each name` };
+    });
+    return { kind: "gaps", accounts: [], gaps: sortGaps(all) };
   }
 
   const ordered = orderAccountSteps(reached, adapter);
@@ -274,6 +294,8 @@ function withSourceFacts(
     pdas: ReadonlyMap<string, UnlistedPda>;
     /** What the entries that share a slot name, or have another name than their slot, hold. */
     entryTokens: ReadonlyMap<string, AnchorTokenFacts>;
+    /** The constant the source fixes an entry's address to. */
+    addresses: ReadonlyMap<string, FixedKey>;
     slots: EntrySlots;
   }
 ): Omit<GenesisGap, "instructions"> {
@@ -311,9 +333,11 @@ function withSourceFacts(
   const token = source.entryTokens.get(account) ?? (slot === undefined ? undefined : source.tokens.get(slot));
   if (!token) return gap;
   if (token.kind === "mint") {
+    const fixed = source.addresses.get(account);
+    const where = fixed ? `at \`${fixed.address}\`, the \`${fixed.constant}\` the source requires` : "at a fresh address";
     return {
       ...gap,
-      reason: `\`${account}\` is an SPL token mint the program never creates: create it in \`init\` with \`sim.world.spl_mint(address, mint_authority, supply, decimals)\` at a fresh address, and use that address wherever an instruction takes \`${account}\``
+      reason: `\`${account}\` is an SPL token mint the program never creates: create it in \`init\` with \`sim.world.spl_mint(address, mint_authority, supply, decimals)\` ${where}, and use that address wherever an instruction takes \`${account}\``
     };
   }
   const owner = token.authority ? `\`${token.authority}\`'s` : "an";

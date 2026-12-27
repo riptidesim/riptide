@@ -56,6 +56,17 @@ export function sameAccount(left: AccountIdentity, right: AccountIdentity): bool
   return same(left.mint, right.mint) && same(left.authority, right.authority);
 }
 
+/** The source gives the two different addresses, mints or authorities: constants, or PDAs of constants alone. */
+export function knownApart(left: AccountIdentity, right: AccountIdentity): boolean {
+  const forms = [/^=/, /^seeds( [0-9a-f]*)*$/];
+  return ([[left.address, right.address], [left.mint, right.mint], [left.authority, right.authority]] as const).some(([a, b]) =>
+    forms.some((form) => {
+      const [one, other] = [a, b].map((part) => part?.keys.filter((key) => form.test(key)) ?? []);
+      return one!.length > 0 && other!.length > 0 && !one!.some((key) => other!.includes(key));
+    })
+  );
+}
+
 /** Nothing the source says of `slot`, whose identity is open, rules `account` out. */
 export function mayBe(slot: AccountIdentity, account: AccountIdentity): boolean {
   const apart = (a: KeyValue | undefined, b: KeyValue | undefined) => a !== undefined && b !== undefined && !a.keys.some((key) => b.keys.includes(key));

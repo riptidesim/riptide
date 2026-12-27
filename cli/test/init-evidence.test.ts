@@ -1299,3 +1299,30 @@ pub struct Deposit<'info> {
   const moved = await init(idl, "pub fn deposit(ctx: Context<DepositV2>, amount: u64) -> Result<()> { Ok(()) }", { "constants.rs": USDC_CONST, "old.rs": source });
   assert.match(unmapped(moved.json, "deposit").reason, /take `DepositV2` \(not in this source\) and `Deposit` \(programs\/bank\/src\/old\.rs:3\)|take `Deposit` \(programs\/bank\/src\/old\.rs:\d+\) and `DepositV2` \(not in this source\)/);
 });
+
+test("setup is told where a mint must be, and which entries may be one account", async () => {
+  const mintAt = (constraint: string) => ({ accounts: [{ name: "mint" }], fields: `${constraint}\n    pub mint: Account<'info, Mint>,` });
+  const gapsOf = async (moves: Parameters<typeof initMoves>[0]) => {
+    const { cwd, adapterPath, toml } = await initMoves(moves);
+    const idlPath = path.join(cwd, "target", "idl", "bank.json");
+    const loaded = await loadAdapter(adapterPath);
+    assert.ok(loaded.ok);
+    const { gaps } = planGenesis(loaded.value.adapter, GenericIdlSchema.parse(JSON.parse(await readFile(idlPath, "utf8"))), await readAnchorProgramFacts(idlPath));
+    return { gap: (account: string) => gaps.find((entry) => entry.account === account)?.reason ?? assert.fail(`no gap for ${account}, only ${gaps.map((entry) => entry.account)}`), notes: toml.lineage.inferred_assumptions.join("\n") };
+  };
+  const mints = `token::mint = mint, ${OWNED}`;
+  const fixed = await gapsOf([
+    { name: "deposit", account: mints, ...mintAt("#[account(address = USDC_MINT)]") },
+    { name: "stake", account: mints, ...mintAt("#[account(address = GEM_MINT)]") }
+  ]);
+  assert.match(fixed.gap("mint"), /at `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v`, the `USDC_MINT` the source requires/);
+  assert.match(fixed.gap("mint_gem_mint"), /at `Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB`, the `GEM_MINT`/);
+  assert.doesNotMatch(fixed.notes, /are one account/);
+
+  const open = await gapsOf([
+    { name: "deposit", account: mints, ...mintAt("") },
+    { name: "stake", account: mints, ...mintAt("#[account(address = GEM_MINT)]") }
+  ]);
+  assert.match(open.gap("mint"), /at a fresh address.*`mint_in_stake` fills the same slot in other instructions: if the program means one account, create it once/);
+  assert.match(open.notes, /does not say whether `mint` .* and `mint_in_stake` .* are one account/);
+});
