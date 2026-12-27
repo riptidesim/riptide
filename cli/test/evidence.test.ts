@@ -323,6 +323,8 @@ const RESTS_ON = {
   context: ["invariants", "gaps", "breaches"]
 };
 
+const FAILING = ["added", "broke_not_judged_before", "no_longer_judged", "never_judged"];
+
 function favourable({ rows, verdict }: BreachTable): { held: Set<string>; clear: boolean } {
   return {
     held: new Set(rows.flatMap((row) => row.cells.flatMap((cell, index) => (cell.state === "held" ? [`${row.invariant} #${index}`] : [])))),
@@ -394,9 +396,17 @@ test("evidence: removing or changing any one field never makes a result more fav
             assert.ok(current.summary.fixed <= asCurrent.summary.fixed, `${where} adds a fix since ${beside}`);
             assert.ok(current.verdict !== "clear" || asCurrent.verdict === "clear", `${where} makes the comparison with ${beside} pass`);
             const previous = compareBreaches(now, other);
-            // An invariant the current Assessment lacks leaves no trace once the previous one, the only file to name it, loses the name.
+            // An invariant the current Assessment lacks leaves no trace once the previous one, the only one to name it, loses the
+            // name; the digest covers its Engine Output, and nothing covers its Context.
+            // That may hide only an invariant that never broke, and no change to one still named.
             const named = new Set([...now.rows, ...other.rows].map((row) => row.invariant));
-            if (whole.rows.some((row) => !named.has(row.invariant))) continue;
+            const lost = whole.rows.filter((row) => !named.has(row.invariant));
+            if (lost.length > 0) {
+              const failing = (entry: { invariant: string; change: string }) => named.has(entry.invariant) && FAILING.includes(entry.change);
+              assert.ok(!lost.some((row) => row.cells.some((cell) => cell.state === "broke")), `${where} loses a break since ${beside}`);
+              assert.ok(previous.verdict !== "clear" || !asPrevious.changes.some(failing), `${where} hides a change with ${beside}`);
+              continue;
+            }
             assert.ok(previous.verdict !== "clear" || asPrevious.verdict === "clear", `${where}, in the previous Assessment, makes the comparison with ${beside} pass`);
           }
         }
