@@ -75,7 +75,8 @@ const SurfaceSchema = z.object({
       z.object({
         name: z.string(),
         binning: z.object({ method: z.string() }),
-        bins: z.array(z.object({ index: count, label: z.string(), value: z.unknown() })).min(1)
+        // A bin that covers a range has no value.
+        bins: z.array(z.object({ index: count, label: z.string(), value: z.unknown().optional() })).min(1)
       })
     ),
   cells: z.array(
