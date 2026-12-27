@@ -65,8 +65,9 @@ async function init(idl: Record<string, unknown>, source?: string, otherFiles: R
   assert.equal(exit, 0, stdout);
   const adapterPath = path.join(cwd, ".riptide", "adapters", "bank.toml");
   const body = await readFile(adapterPath, "utf8");
-  const [json] = (JSON.parse(stdout) as { data: { adapters: AdapterJson[] } }).data.adapters;
-  return { cwd, adapterPath, body, json: json!, toml: JSON.parse(JSON.stringify(TOML.parse(body))) as AdapterToml };
+  const { data } = JSON.parse(stdout) as { data: { adapters: AdapterJson[]; warnings: string[] } };
+  const [json] = data.adapters;
+  return { cwd, adapterPath, body, warnings: data.warnings, json: json!, toml: JSON.parse(JSON.stringify(TOML.parse(body))) as AdapterToml };
 }
 
 function slotOf(json: AdapterJson, instruction: string, slot: string) {
@@ -289,8 +290,11 @@ test("a number that is not an amount is never bound as one", async () => {
   assert.match(entry.reason, /`epoch`, which is not named like an amount/);
 });
 
-test("a slippage floor is sent as 0, marked as a guess", async () => {
-  const { json, toml } = await init(BANK_IDL, BANK_RS);
+test("a slippage floor is sent as 0, marked as a guess and said when init runs", async () => {
+  const { json, toml, warnings } = await init(BANK_IDL, BANK_RS);
+  assert.deepEqual(warnings, ["bank, `redeem`: `min_assets_out` is sent as 0: check whether this is your slippage limit"]);
+  // One init leaves unmapped says it where the line to add is offered.
+  assert.match(unmapped(json, "swap").next, /`min_amount_out` is sent as 0: check whether this is your slippage limit/);
   assert.deepEqual(toml.instructions.redeem, { action: "redeem", amount: "shares", args: { min_assets_out: 0 } });
   const redeem = json.mappings.find((entry) => entry.instruction === "redeem")!;
   assert.deepEqual([redeem.evidence, redeem.args], ["guessed", { min_assets_out: 0 }]);

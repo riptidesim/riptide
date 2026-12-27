@@ -227,7 +227,7 @@ function whatToDeclare(
       ...(entries.length > 0 ? [`declare ${entries.join("; ")}`] : [])
     ].join(". ") +
     (accounts.problems.length > 0 ? `. \`agent\` is one account per persona, \`shared\` one for all of them` : "") +
-    `${entries.length + already.length === 0 ? "" : ". "}${unknown ? `Add \`idl_type\` when it holds one of ${facts.accounts.length > 5 ? "the IDL's account types" : facts.accounts.map(({ name }) => `\`${name}\``).join(", ")}. ` : ""}${entries.length + already.length === 0 ? "choose the entry and add" : "Then add"} ${mappingLine(instruction, [...mappings, ...chosen], amounts, floors)} to [instructions] with an action and a persona weight for it` +
+    `${entries.length + already.length === 0 ? "" : ". "}${unknown ? `Add \`idl_type\` when it holds one of ${facts.accounts.length > 5 ? "the IDL's account types" : facts.accounts.map(({ name }) => `\`${name}\``).join(", ")}. ` : ""}${entries.length + already.length === 0 ? "choose the entry and add" : "Then add"} ${addLine(instruction, [...mappings, ...chosen], amounts, floors)}` +
     (undecided ? `. Check first: ${undecided.what}` : "")
   );
 }
@@ -559,7 +559,7 @@ function planArgs(
   if (undecided) {
     return {
       reason: `its accounts are all known, but ${undecided.what}`,
-      next: needsFlow(args, evidence) ?? `${undecided.check}, add ${mappingLine(instruction, mappings, amounts, floors)} to [instructions] with an action and a persona weight for it`
+      next: needsFlow(args, evidence) ?? `${undecided.check}, add ${addLine(instruction, mappings, amounts, floors)}`
     };
   }
   const zeroed = floors.map((arg) => arg.path);
@@ -571,7 +571,7 @@ function planArgs(
   return {
     reason:
       args.length === 1 ? `takes ${names}, which is not named like an amount and has no value init can derive` : `takes ${instruction.args.length} args (${all})`,
-    next: needsFlow(args, evidence) ?? `choose the values and add ${mappingLine(instruction, mappings, amounts, floors)} to [instructions] with an action and a persona weight for it; a value may be \`"@persona.<name>"\``
+    next: needsFlow(args, evidence) ?? `choose the values and add ${addLine(instruction, mappings, amounts, floors)}; a value may be \`"@persona.<name>"\``
   };
 }
 
@@ -585,8 +585,8 @@ function argName(arg: ArgLeaf): string {
   return arg.path.split(".").at(-1)!;
 }
 
-/** The `[instructions]` line that maps it, each value to choose as `<type>`. */
-function mappingLine(instruction: IdlInstructionFacts, mappings: SlotMapping[], amounts: ArgLeaf[], floors: ArgLeaf[]): string {
+/** What to add to map it: the `[instructions]` line, each value to choose as `<type>`. */
+function addLine(instruction: IdlInstructionFacts, mappings: SlotMapping[], amounts: ArgLeaf[], floors: ArgLeaf[]): string {
   const amount = amounts.length === 1 ? amounts[0] : undefined;
   const rest = instruction.args.filter((arg) => arg !== amount);
   const parts = [`action = ${tomlString(instruction.name)}`];
@@ -594,7 +594,13 @@ function mappingLine(instruction: IdlInstructionFacts, mappings: SlotMapping[], 
   if (rest.length > 0) parts.push(`args = { ${rest.map((arg) => `${argKey(arg.path)} = ${floors.includes(arg) ? "0" : placeholder(arg)}`).join(", ")} }`);
   const entries = renamedSlots(mappings);
   if (entries) parts.push(entries);
-  return `\`${tomlKey(instruction.name)} = { ${parts.join(", ")} }\``;
+  const zeroed = floors.length === 0 ? "" : ` (${sentAsZero(floors.map((arg) => arg.path))})`;
+  return `\`${tomlKey(instruction.name)} = { ${parts.join(", ")} }\` to [instructions] with an action and a persona weight for it${zeroed}`;
+}
+
+/** Init reads a slippage limit from a name, so whoever runs it decides whether 0 is right. */
+export function sentAsZero(names: string[]): string {
+  return `${names.map((name) => `\`${name}\``).join(", ")} ${names.length === 1 ? "is" : "are"} sent as 0: check whether this is your slippage limit`;
 }
 
 /** `account_entries = { slot = "entry" }` for the slots an entry of another name fills; `{}` still leaves optional accounts out. */

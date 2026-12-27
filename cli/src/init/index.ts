@@ -9,7 +9,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { Protocol } from "./personas-catalog.js";
-import { planDefaultAdapter, renderDefaultAdapter, type DefaultedInstruction, type UnmappedInstruction } from "./defaults.js";
+import { planDefaultAdapter, renderDefaultAdapter, sentAsZero, type DefaultedInstruction, type UnmappedInstruction } from "./defaults.js";
 import { readIdlFacts } from "./idl-facts.js";
 import { adapterReadiness, readinessComment, type AdapterReadiness } from "./readiness.js";
 import { readAnchorProgramFacts } from "../sim/anchor-source.js";
@@ -497,6 +497,10 @@ async function renderDefaultedAdapterFor(
     warnings.push(
       `${programName}: no IDL instruction resolved without invented values; the adapter records why under [lineage] — the \`/riptide-assess\` Skill finishes it.`
     );
+  }
+
+  for (const { name, floors } of plan.instructions) {
+    if (floors.length > 0) warnings.push(`${programName}, \`${name}\`: ${sentAsZero(floors)}`);
   }
 
   return {
