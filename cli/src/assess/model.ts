@@ -22,7 +22,13 @@ import type {
 import type { JsonScalar } from "../campaign/schema.js";
 import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
 import { effectiveControl, RISK_SURFACE_HASH_PREFIX } from "../campaign/surface.js";
-import { exercisedActors, exercisedInstructions, refusedTransactions, skippedActions } from "../sim/cartography.js";
+import {
+  exercisedActors,
+  exercisedInstructions,
+  refusedTransactions,
+  skippedActions,
+  valueOutcomeRuns
+} from "../sim/cartography.js";
 import {
   analyzeProtocolSettings,
   type ProtocolSettingsAnalysis,
@@ -30,6 +36,7 @@ import {
 } from "./protocol-settings.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 import { compareCodePoints } from "../compare.js";
+import { valueOutcomes, type ValueOutcomes } from "../campaign/value-outcomes.js";
 import { changedGenerationInputs } from "../sim/generated-from.js";
 import { changedRunFile, crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
 
@@ -205,6 +212,14 @@ export interface AssessmentModel {
    * models. The surface-less analogue of {@link AssessmentModel.surface}.
    */
   correctness?: AssessmentCorrectnessEvidence;
+  /**
+   * Additive, optional: which invariant broke at which tested value, from the
+   * campaign summary. Absent when the summary has none, and on models rendered
+   * before it existed. A run without a sweep has it on its guided-sim evidence.
+   */
+  value_outcomes?: ValueOutcomes;
+  /** Additive, optional: what the guided-sim run executed, so two Assessments can be told to test the same program. */
+  tested?: AssessmentTested;
   /** Retained evidence, in the manifest's declared label order. */
   retained_evidence: AssessmentRetainedEvidence[];
   /** Optional attached run/pack evidence (ingest-only references). */
@@ -221,6 +236,13 @@ export interface AssessmentModel {
    * without this field)}`)`.
    */
   assessment_digest: string;
+}
+
+export interface AssessmentTested {
+  /** Every program the run loaded, by id. */
+  programs: Array<{ program_id: string; sha256: string }>;
+  /** Digest of the sim crate's inputs: equal means the simulation itself did not change. */
+  sim_inputs_sha256: string;
 }
 
 /**
@@ -703,6 +725,8 @@ export interface AssessmentGuidedSimEvidence {
   actors_exercised?: string[];
   refusals?: GuidedSimRefusal[];
   skips?: GuidedSimSkip[];
+  /** Which invariants broke in the run, as one value with no coordinate. Absent on models rendered before it existed. */
+  value_outcomes?: ValueOutcomes;
 }
 
 /** A run-collection evidence reference (ingest-only). */
@@ -1441,6 +1465,10 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
     ...(isGuidedSimDerived(summary) && summary.execution_honesty
       ? { execution_honesty: summary.execution_honesty }
       : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_value_outcomes
+      ? { value_outcomes: summary.guided_sim_value_outcomes }
+      : {}),
+    ...testedBlock(summary),
     reproduction,
     claim_boundary: ASSESSMENT_CLAIM_BOUNDARY
   };
@@ -1451,6 +1479,19 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
 
   const digest = assessmentDigestOf(document);
   return { ...document, assessment_digest: digest };
+}
+
+function testedBlock(summary: CampaignSummaryJson): { tested?: AssessmentTested } {
+  const provenance = summary.guided_sim_provenance;
+  if (!isGuidedSimDerived(summary) || !provenance?.programs) return {};
+  return {
+    tested: {
+      programs: provenance.programs
+        .map(({ program_id, sha256 }) => ({ program_id, sha256 }))
+        .sort((a, b) => compareCodePoints(a.program_id, b.program_id)),
+      sim_inputs_sha256: provenance.inputs_sha256
+    }
+  };
 }
 
 /** The self-digest of an assessment document: its canonical JSON without `assessment_digest`, domain-prefixed. */
@@ -1589,18 +1630,25 @@ export function summarizeGuidedSimRun(
 /**
  * What the run's transactions evidence, read by the same extractors a sweep's
  * summary uses, so a single-run Assessment is checked against the same Coverage
- * evidence: instructions and actors (an empty list when the run could name
+ * evidence: the invariants that broke, instructions and actors (an empty list when the run could name
  * them and sent nothing), refusals and skips (absent when none).
  */
 function transactionEvidence(
   doc: GuidedSimRunDocument
-): Pick<AssessmentGuidedSimEvidence, "instructions_exercised" | "actors_exercised" | "refusals" | "skips"> {
+): Pick<AssessmentGuidedSimEvidence, "value_outcomes" | "instructions_exercised" | "actors_exercised" | "refusals" | "skips"> {
   const run = doc as unknown as Parameters<typeof exercisedInstructions>[0];
   const instructions = exercisedInstructions(run);
   const actors = exercisedActors(run);
   const refusals = refusedTransactions(run);
   const skips = skippedActions(run);
+  // A runtime that records `evidence` records every invariant that broke; from
+  // an older one, no break recorded is not the same as none.
+  const judged = run.evidence !== undefined || run.iterations.some((entry) => entry.invariant_fires || entry.step_checked_invariants);
+  const outcomes = judged
+    ? valueOutcomes({ axes: [], ...valueOutcomeRuns(run, null), planned: run.iterations_requested ?? null })
+    : undefined;
   return {
+    ...(outcomes ? { value_outcomes: outcomes } : {}),
     ...(instructions !== undefined ? { instructions_exercised: instructions } : {}),
     ...(actors !== undefined ? { actors_exercised: actors } : {}),
     ...(refusals.length > 0 ? { refusals } : {}),

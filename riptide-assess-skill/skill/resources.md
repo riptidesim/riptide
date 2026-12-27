@@ -8,6 +8,7 @@
 - Assessment Context shape: [`./examples/assessment-context.json`](./examples/assessment-context.json)
 - Out-of-Scope Note shape: [`./examples/out-of-scope-note.json`](./examples/out-of-scope-note.json)
 - Blocker Report shape: [`./examples/blocker-report.json`](./examples/blocker-report.json)
+- Two Assessments compared: [`./examples/comparison.md`](./examples/comparison.md)
 
 ## Skill file index
 

@@ -8,6 +8,7 @@ import { canonicalJson, sha256Hex } from "../state-pack/json.js";
 import {
   buildRiskSurfaceDocument,
   serializeRiskSurface,
+  type RiskSurfaceAxis,
   type RiskSurfaceRunInput
 } from "../campaign/surface.js";
 import type {
@@ -20,6 +21,7 @@ import type {
   GuidedSimStepCheck,
   GuidedSimStoppedRun
 } from "../campaign/aggregation.js";
+import { valueOutcomes, type ValueOutcomeRun } from "../campaign/value-outcomes.js";
 import { AXIS_CONTROLS, type AxisControl, type JsonScalar, type ParameterDistribution, type RetentionLabel } from "../campaign/schema.js";
 import {
   buildExecutionHonestyReport,
@@ -226,6 +228,8 @@ interface GuidedSimIteration {
   panic?: boolean;
   /** The error the iteration stopped with, when it did not finish. */
   error?: string | null;
+  /** Where it stopped: `end` is the end-of-run check, after every flow. */
+  first_failure?: { stage?: string } | null;
   parameters?: Record<string, number>;
   /** In a swept iteration, every axis the sim read with `sweep_value`; absent from older runtimes. */
   sweep_axes_read?: string[];
@@ -256,6 +260,8 @@ interface GuidedSimRunDocument {
   status: string;
   base_seed: string;
   retained_failing_seed: string | null;
+  /** How many iterations the run was asked for. */
+  iterations_requested?: number;
   /** Absent in run documents written before the runner recorded it. */
   flows_per_iteration?: number;
   /**
@@ -264,6 +270,8 @@ interface GuidedSimRunDocument {
    * unchecked. Absent in run documents written before the runner recorded it.
    */
   evidence?: { instructions?: boolean; actors?: boolean };
+  /** Every invariant the sim declares a Firing Check for, its own included; absent in runs from before the runner recorded it. */
+  declared_invariants?: string[];
   /** Every program the run loaded from a `.so`; absent in runs from before the runner recorded them. */
   programs?: RunProgram[];
   snapshots?: RunFile[];
@@ -301,6 +309,83 @@ function iterationFinished(iteration: GuidedSimIteration): boolean {
  */
 function finishedMetrics(iteration: GuidedSimIteration): Record<string, number> | null {
   return iterationFinished(iteration) ? (iteration.metrics ?? {}) : null;
+}
+
+/**
+ * What each iteration says about each invariant, for the per-value outcomes.
+ * `generated` is what the generated semantic check judges, or null when that is
+ * not known: only then can a run whose check reported an error be read for
+ * more than the invariants it broke.
+ */
+export function valueOutcomeRuns(
+  runDoc: GuidedSimRunDocument,
+  generated: string[] | null
+): { runs: ValueOutcomeRun[]; invariants: string[]; complete: boolean } {
+  const invariants = [
+    ...new Set([
+      ...(generated ?? []),
+      ...(runDoc.declared_invariants ?? []),
+      ...runDoc.iterations.flatMap((iteration) => [...(iteration.invariant_fires ?? []), ...(iteration.step_checked_invariants ?? [])])
+    ])
+  ];
+  const runs = runDoc.iterations.map((iteration): ValueOutcomeRun => {
+    const end = iterationFinished(iteration) ? "checked" : stoppedAtEndCheck(iteration) ? "check-error" : "unfinished";
+    const broke = [...new Set(iteration.invariant_fires ?? [])];
+    const judged = end === "checked" ? invariants : end === "check-error" ? judgedDespiteError(iteration, generated ?? []) : [];
+    return {
+      coordinate: iteration.parameters ?? {},
+      seed: iteration.seed,
+      end,
+      broke,
+      unnamedBreak: signsOfBreak(iteration).some((invariant) => !broke.includes(invariant)),
+      held: judged.filter((invariant) => !broke.includes(invariant) && !neverJudged(iteration, invariant))
+    };
+  });
+  return { runs, invariants, complete: runDoc.declared_invariants !== undefined };
+}
+
+/** The invariants a run says broke anywhere but in its fires: its error, and what the checks after flow steps found. */
+function signsOfBreak(iteration: GuidedSimIteration): string[] {
+  const violated = (iteration.error ?? "").matchAll(/invariant `([^`]+)` violated at tick \d+/g);
+  const breached = (iteration.invariant_steps ?? []).filter((entry) => entry.outcome === "breached");
+  return [...[...violated].map((match) => match[1]!), ...breached.map((entry) => entry.invariant)];
+}
+
+/** Whether every flow ran and the end-of-run check is what returned the error. */
+function stoppedAtEndCheck(iteration: GuidedSimIteration): boolean {
+  return iteration.first_failure?.stage === "end" && iteration.panic !== true && iteration.status === "failed";
+}
+
+/**
+ * The invariants an end-of-run check judged before it returned its error. The
+ * generated semantic check judges every one of its invariants and then lists
+ * those that broke at severity `error` and those it could not judge, so an
+ * error that is that list, and names nothing else, leaves the others judged. A
+ * violation it names that the run did not also record as a fire contradicts it.
+ * Any other error came from the simulation's own check, which may have
+ * returned before or after the generated one.
+ */
+function judgedDespiteError(iteration: GuidedSimIteration, generated: string[]): string[] {
+  const violated = /^invariant `([^`]+)` violated at tick \d+(?:; |$)/;
+  const unjudged = /(?:^|; )invariant `([^`]+)` could not be judged at tick \d+: /g;
+  let rest = iteration.error ?? "";
+  const named: string[] = [];
+  for (let match = violated.exec(rest); match !== null; match = violated.exec(rest)) {
+    named.push(match[1]!);
+    rest = rest.slice(match[0].length);
+  }
+  const open = [...rest.matchAll(unjudged)];
+  if (rest !== "" && open[0]?.index !== 0) return [];
+  const notJudged = open.map((match) => match[1]!);
+  if (![...named, ...notJudged].every((invariant) => generated.includes(invariant)) || named.length + notJudged.length === 0) return [];
+  if (!named.every((invariant) => iteration.invariant_fires?.includes(invariant))) return [];
+  return generated.filter((invariant) => !notJudged.includes(invariant));
+}
+
+/** Whether no check after a flow step could read what `invariant` needs. */
+function neverJudged(iteration: GuidedSimIteration, invariant: string): boolean {
+  const changes = (iteration.invariant_steps ?? []).filter((entry) => entry.invariant === invariant);
+  return changes.length === 1 && changes[0]!.outcome === "unavailable" && changes[0]!.step === 0;
 }
 
 /** The runs that broke an invariant and then stopped with an error. */
@@ -389,6 +474,8 @@ export interface EmitCartographyInput {
   simCrate?: string;
   /** The adapter personas that can act, from the crate's generated-from.json; drives the personas-acted gate. */
   actingPersonas?: string[] | null;
+  /** The invariants the crate's generated semantic check judges, from its adapter; null when that is not known. */
+  checkedInvariants?: string[] | null;
   /** The instructions sent at any price, from the crate's generated-from.json; null when it does not say. */
   anyPrice?: AnyPriceCall[] | null;
   /** What the run was verified to come from, so readiness can tell whether the crate still matches it. */
@@ -494,7 +581,9 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     sweep,
     runs,
     runDoc,
+    surfaceAxes: surface.axes,
     executionHonesty,
+    checkedInvariants: input.checkedInvariants ?? null,
     anyPrice: input.anyPrice ?? null,
     ...(input.simCrate !== undefined ? { simCrate: input.simCrate } : {}),
     ...(input.provenance !== undefined ? { provenance: input.provenance } : {})
@@ -527,10 +616,17 @@ interface SynthesizeSummaryInput {
   sweep: SweepConfig;
   runs: RiskSurfaceRunInput[];
   runDoc: GuidedSimRunDocument;
+  surfaceAxes: RiskSurfaceAxis[];
   executionHonesty: ExecutionHonestyReport;
+  checkedInvariants: string[] | null;
   anyPrice: AnyPriceCall[] | null;
   simCrate?: string;
   provenance?: SummaryProvenance;
+}
+
+/** How many runs the sweep declares: every combination of its values, at every seed. */
+function declaredRuns(sweep: SweepConfig): number {
+  return sweepAxes(sweep).reduce((runs, axis) => runs * axis.values.length, sweep.seedsPerValue);
 }
 
 /** Collect the recorded values of one metric key across all iterations. */
@@ -678,7 +774,7 @@ export function stepChecks(runDoc: GuidedSimRunDocument): GuidedSimStepCheck[] {
         }
         if (changes[changes.length - 1]!.outcome === "held") tally.recovered += 1;
       }
-      if (changes.length === 1 && changes[0]!.outcome === "unavailable" && changes[0]!.step === 0) tally.unjudged += 1;
+      if (neverJudged(iteration, invariant)) tally.unjudged += 1;
       tallies.set(invariant, tally);
     }
   }
@@ -873,6 +969,14 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     ...withNonEmpty("guided_sim_skips", skippedActions(input.runDoc)),
     ...withNonEmpty("guided_sim_step_checks", stepChecks(input.runDoc)),
     ...withNonEmpty("guided_sim_stopped_after_breach", stoppedAfterBreach(input.runDoc)),
+    ...withDefined(
+      "guided_sim_value_outcomes",
+      valueOutcomes({
+        axes: input.surfaceAxes,
+        ...valueOutcomeRuns(input.runDoc, input.checkedInvariants),
+        planned: Math.max(declaredRuns(input.sweep), input.runDoc.iterations_requested ?? 0)
+      })
+    ),
     ...(input.runDoc.flows_per_iteration !== undefined
       ? { guided_sim_flows_per_iteration: input.runDoc.flows_per_iteration }
       : {}),

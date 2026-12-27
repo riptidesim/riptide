@@ -8,6 +8,7 @@ import path from "node:path";
 
 import { z } from "zod";
 
+import { checkBreachEvidence, heldClaims } from "./breach-evidence.js";
 import { assessmentDigestOf, type AssessmentModel } from "./model.js";
 import { generateAssessmentNarrative } from "./narrative.js";
 import { renderAssessmentMarkdown } from "./render-markdown.js";
@@ -94,10 +95,16 @@ const exercise = z
     }
   });
 
+/**
+ * The Version Pin an output records. It goes into the commands an output offers
+ * to run, where npm would read anything but a plain version as another package.
+ */
+export const engineVersion = z.string().regex(/^\d+\.\d+\.\d+$/, "must be an exact Engine version, such as 0.13.0");
+
 export const AssessmentContextSchema = z.object({
   schema_version: z.literal(ASSESSMENT_CONTEXT_SCHEMA_VERSION),
   skill_version: text,
-  engine_version: text,
+  engine_version: engineVersion,
   depth: z.enum(DEPTHS),
   scope_declaration: z.array(
     z.object({ assumption: text, reason: text, override: text }).strict()
@@ -176,7 +183,10 @@ export interface ValidatedAssessment {
   };
   gaps: number;
   family: Family;
-  invariants: Record<(typeof PROVENANCES)[number] | (typeof INVARIANT_OUTCOMES)[number], number>;
+  invariants: Record<(typeof PROVENANCES)[number] | (typeof INVARIANT_OUTCOMES)[number], number> & {
+    /** Reported as held, but the Engine Output does not show it at every tested value; not counted in `held`. */
+    not_judged: string[];
+  };
   breaches: number;
   /** The Assessment the Delta compares against, or null on the first Assessment of a region. */
   delta_previous: string | null;
@@ -204,12 +214,14 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
     if (model !== null) {
       checkRerunCommands(model, context.engine_version, at, problems);
       checkBreachCoordinates(model, context, at.rerun, problems);
+      checkBreachEvidence(model, context, at.rerun, problems);
       checkCoverageEvidence(model, context, at.rerun, problems);
     }
   }
   await checkReport(at, model, context, problems);
 
-  if (problems.length > 0 || digest === null || context === null) return { ok: false, problems };
+  if (problems.length > 0 || model === null || digest === null || context === null) return { ok: false, problems };
+  const { held, not_judged } = heldClaims(model, context);
   return {
     ok: true,
     result: {
@@ -226,9 +238,10 @@ export async function validateAssessment(dir: string, label = dir): Promise<Asse
       invariants: {
         floor: context.invariants.filter((inv) => inv.provenance === "floor").length,
         agent: context.invariants.filter((inv) => inv.provenance === "agent").length,
-        held: context.invariants.filter((inv) => inv.outcome === "held").length,
+        held: held.length,
         breached: context.invariants.filter((inv) => inv.outcome === "breached").length,
-        gap: context.invariants.filter((inv) => inv.outcome === "gap").length
+        gap: context.invariants.filter((inv) => inv.outcome === "gap").length,
+        not_judged
       },
       breaches: context.breaches.length,
       delta_previous: context.delta?.previous ?? null

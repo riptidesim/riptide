@@ -500,6 +500,15 @@ export function uncheckedInvariants(adapter: Adapter, idl: GenericIdl): Array<{ 
     });
 }
 
+/** The invariants the generated `semantics::check` judges, each on its own. */
+export function generatedInvariants(adapter: Adapter, idl: GenericIdl): string[] {
+  if (!adapter.semantics) return [];
+  const unchecked = new Set(uncheckedInvariants(adapter, idl).map((entry) => entry.invariant));
+  return checkedInvariants(adapter)
+    .filter((inv) => inv.wired && !unchecked.has(inv.name))
+    .map((inv) => inv.name);
+}
+
 function resolveFieldLayout(
   definition: AccountDefinition | undefined,
   field: string,

@@ -394,23 +394,59 @@ text output without it is a debugging aid for contributors.
 - **`delta <previous-dir> <current-dir>`**: the deterministic comparison of
   two Assessments of the same declared region, read from both Engine Outputs
   and Assessment Contexts. The region is the Depth plus the swept axes,
-  bins, seed policy and run budget (a correctness Assessment's guided-sim
-  iteration count). `data` is the `delta-cli.v1` result: both directories
+  bins, seed policy, run budget (a correctness Assessment's guided-sim
+  iteration count) and flows per run when recorded. `data` is the `delta-cli.v1` result: both directories
   and digests, the region, and `data.delta`, which the Skill copies verbatim
   into the rerun's Assessment Context: `previous` (the earlier directory's
   name), `metric_moves` (every Engine Output figure and invariant outcome
   that changed, sorted by metric), `gaps_opened`, `gaps_closed` and
-  `new_instructions` (each with whether it was exercised). Failures:
-  `delta_same_assessment`, `delta_assessment_invalid` (with every problem
+  `new_instructions` (each with whether it was exercised). Beside it,
+  `data.breaches` (`breach-comparison.v1`) lists every invariant at each
+  tested value that did not hold on both sides, by kind: `added`, `fixed`,
+  `unchanged`, `broke_not_judged_before`, `held_not_judged_before`,
+  `no_longer_judged`, `never_judged` or `same_gap`. Its `verdict` is `added`, `broke-now`,
+  `not-judged` or `clear`. What counts as held is decided in one place,
+  `assess/verdict.ts`, for the HTML report, the comparison page, `data.breaches`,
+  the exit status and the gate: the Firing Check fired, the invariant is not a
+  Gap, every run at the value judged it, and no planned run is missing. Anything
+  less is not judged. `assess/evidence.ts` reads the files for it, and is the
+  only code that does: a record that lost a field, does not add up, or
+  disagrees with the surface, the totals or the checks after flow steps is
+  handed on as not judged, with the reason. What no check of one file against
+  itself can show is a record changed in two places that still add up. A result both sides leave open for
+  one Gap, documented with the same reason, is `same_gap` and does not stop the
+  verdict from being `clear`. `program_changed` / `simulation_changed` say whether the
+  loaded binaries and the sim crate's inputs differ (`null` when not
+  recorded). It reads the Engine Output's `value_outcomes`, which `sim
+  surface` records in the campaign summary as `guided_sim_value_outcomes`: per
+  value and invariant, the runs it broke, held and was not judged in. Any sign of a
+  break counts: one that only a run's error or the totals show, and that no
+  named break explains, leaves every invariant at that value, or at every value
+  when none is known, not judged. A run the
+  end-of-run check stopped still counts for the invariants of the generated
+  check that its error does not name as unjudged. An
+  Assessment without `value_outcomes` falls back to the Breaches its Assessment Context
+  names, and leaves what that cannot settle not judged.
+  `--html <file>` also writes the comparison as a page.
+  `--fail-on-added-breach` exits 3 unless the verdict is `clear`. Wrong
+  arguments exit 2 with `delta_arguments_invalid`, in the envelope under
+  `--json`. Two Assessments are of the same program when the program
+  ids one run loaded include all of the other's; without ids, when family and
+  protocol name match. Failures: `delta_same_assessment`,
+  `delta_not_an_assessment`, `delta_program_mismatch`, `delta_breach_added`,
+  `delta_breach_not_judged_before`, `delta_breach_not_judged`,
+  `delta_arguments_invalid`, `delta_assessment_invalid` (with every problem
   as `data.problems`, including `delta_engine_output_unsupported`), `delta_region_mismatch` (with both regions),
   `delta_failed`.
 - **`validate`**: the gate the Skill runs on whatever it delivers. It
-  recognises the output from the one agent-written file in the directory
-  and reads only. An **Assessment** (`assessment-context.json`, or Engine
+  recognises the output from the one agent-written file in the directory.
+  It reads only, except that `--html` writes `assessment.html` or
+  `blocker-report.html` there once the gate passes: one file with no network
+  requests, outside the byte-hash gate. An **Assessment** (`assessment-context.json`, or Engine
   Output with no sidecar): `assessment.json` still matches its own
   `assessment_digest` (Engine Output is never edited),
   `assessment-context.json` is a valid `assessment-context.v1` Assessment
-  Context (versions, Depth, Scope Declaration, Coverage, Gaps, family,
+  Context (versions, of which `engine_version` is an exact `x.y.z`, Depth, Scope Declaration, Coverage, Gaps, family,
   invariants, Breaches and the Delta) with at least one exercised instruction and a Gap for every
   unexercised instruction and actor. Every Floor Invariant of the family is
   reported with `floor` provenance and no other invariant is; an invariant
@@ -454,7 +490,8 @@ text output without it is a debugging aid for contributors.
   `validate_floor_invariant_missing`, `validate_invariant_provenance_mismatch`,
   `validate_invariant_not_fired`, `validate_breach_missing`,
   `validate_breach_invariant_mismatch`, `validate_breach_replay_missing`,
-  `validate_breach_replay_unpinned`, `validate_breach_causal_trace_missing`,
+  `validate_breach_replay_unpinned`, `validate_breach_unreported`,
+  `validate_breach_unevidenced`, `validate_breach_causal_trace_missing`,
   `validate_breach_causal_trace_uncited`, `validate_report_invariant_unlisted`,
   `validate_report_breach_unlisted`, `validate_delta_missing`,
   `validate_delta_previous_mismatch`, `validate_delta_mismatch`,
