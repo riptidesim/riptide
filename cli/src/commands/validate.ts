@@ -4,7 +4,7 @@
 // every required assessment.md section), an Out-of-Scope Note or a Blocker
 // Report (schema-valid, required sections, no risk surface).
 
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { Command } from "commander";
@@ -25,6 +25,7 @@ import {
   type CommandError,
   type CommandIO
 } from "../contract/index.js";
+import { WriteFailure, writeWhole } from "../whole-files.js";
 
 export interface ValidateOptions {
   html?: boolean;
@@ -91,10 +92,11 @@ export async function runValidate(
       kind = validation.kind;
     }
   } catch (error) {
+    const unwritten = error instanceof WriteFailure ? error : null;
     const failure: CommandError = {
-      code: "validate_failed",
-      message: oneLineMessage(error instanceof Error ? error.message : String(error)),
-      next: `check that ${label} and its files are readable, then rerun \`riptide validate ${label} --json\``
+      code: unwritten ? "validate_write_failed" : "validate_failed",
+      message: (unwritten ? `${label} passed, but its page was not written: ` : "") + oneLineMessage(error instanceof Error ? error.message : String(error)),
+      next: unwritten ? `${unwritten.next}, then rerun \`riptide validate ${label} --html --json\`` : `check that ${label} and its files are readable, then rerun \`riptide validate ${label} --json\``
     };
     if (options.json) stdout(renderEnvelope(errorEnvelope("validate", failure)));
     else stderr(`riptide validate: ${failure.message}\n  next: ${failure.next}\n`);
@@ -117,13 +119,13 @@ async function writeHtml(dir: string, kind: OutputKind): Promise<string | null> 
   const read = async <T>(file: string) => JSON.parse(await readFile(path.join(dir, file), "utf8")) as T;
   if (kind === "out-of-scope-note") return null;
   if (kind === "blocker-report") {
-    await writeFile(path.join(dir, "blocker-report.html"), renderBlockerReportHtml(await read<BlockerReport>(BLOCKER_REPORT_FILE)));
+    writeWhole(path.join(dir, "blocker-report.html"), renderBlockerReportHtml(await read<BlockerReport>(BLOCKER_REPORT_FILE)));
     return "blocker-report.html";
   }
   const model = await read<AssessmentModel>(ENGINE_OUTPUT_FILE);
   const context = await read<AssessmentContext>(ASSESSMENT_CONTEXT_FILE);
   const markdown = renderAssessmentMarkdown(model, generateAssessmentNarrative(model));
-  await writeFile(path.join(dir, "assessment.html"), renderAssessmentHtml(markdown, model, { context }));
+  writeWhole(path.join(dir, "assessment.html"), renderAssessmentHtml(markdown, model, { context }));
   return "assessment.html";
 }
 

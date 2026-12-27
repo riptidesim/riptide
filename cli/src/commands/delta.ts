@@ -5,7 +5,6 @@
 // at each tested value.
 
 import { existsSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { Command } from "commander";
@@ -36,6 +35,7 @@ import {
   type CommandError,
   type CommandIO
 } from "../contract/index.js";
+import { WriteFailure, writeWhole } from "../whole-files.js";
 
 /** The exit code of `--fail-on-added-breach` when the comparison ran and did not come out clear. */
 export const BREACH_ADDED_EXIT_CODE = 3;
@@ -176,7 +176,7 @@ export async function runDelta(
         programChanged: changed.program_changed,
         simulationChanged: changed.simulation_changed
       });
-      await writeFile(path.resolve(cwd, options.html), page, "utf8");
+      writeWhole(path.resolve(cwd, options.html), page);
     }
     const data = {
       schema_version: "delta-cli.v1",
@@ -212,10 +212,11 @@ export async function runDelta(
     if (options.json) stdout(renderEnvelope(successEnvelope("delta", data)));
     return 0;
   } catch (error) {
+    const unwritten = error instanceof WriteFailure ? error : null;
     const failure: CommandError = {
-      code: "delta_failed",
+      code: unwritten ? "delta_write_failed" : "delta_failed",
       message: oneLineMessage(error instanceof Error ? error.message : String(error)),
-      next: `check that both Assessment directories and their files are readable, ${rerun}`
+      next: unwritten ? `${unwritten.next}, ${rerun}` : `check that both Assessment directories and their files are readable, ${rerun}`
     };
     if (options.json) stdout(renderEnvelope(errorEnvelope("delta", failure)));
     else stderr(`riptide delta: ${failure.message}\n  next: ${failure.next}\n`);

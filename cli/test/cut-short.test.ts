@@ -13,6 +13,8 @@ import path from "node:path";
 import { deliver, workspace } from "./swept-workspace.js";
 
 const CLI = path.resolve(process.cwd(), "dist", "src", "index.js");
+// Root writes anywhere, so a read-only folder stops nothing.
+const asUser = process.getuid?.() === 0 ? "runs as root" : false;
 
 let tools: string;
 
@@ -233,6 +235,48 @@ test("a second sim run into a folder in use is refused, and each reports its own
   assert.equal(JSON.parse(stdout).data.run.base_seed, "1");
 });
 
+test("a folder that cannot be written is one envelope that names it, with exit 2", { skip: asUser }, async () => {
+  const cwd = await workspace();
+  const [before, now] = [await deliver(cwd, "001"), await deliver(cwd, "002")];
+  const closed = path.join(cwd, "closed");
+  await mkdir(closed);
+  await chmod(closed, 0o555);
+  await chmod(path.join(cwd, before), 0o555);
+  try {
+    const cases: Array<[string[], string]> = [
+      [["assess", ".riptide", "--out", "closed/003"], "assess_write_failed"],
+      [["assess", ".riptide", "--out", "closed"], "assess_write_failed"],
+      [["validate", before, "--html"], "validate_write_failed"],
+      [["delta", before, now, "--html", "closed/page.html"], "delta_write_failed"],
+      [["sim", "surface", ".riptide/sim/artifacts/sweep", "--out", "closed"], "sim_surface_write_failed"],
+      [["sim", "run", ".riptide/sim", "--out", "closed/run"], "sim_run_write_failed"]
+    ];
+    for (const [args, code] of cases) {
+      // The crate the runs above came from has none, and giving it one makes them stale.
+      if (args[1] === "run") await writeFile(path.join(cwd, ".riptide", "sim", "Cargo.toml"), '[package]\nname = "stand-in"\n');
+      const { status, error } = riptide(cwd, [...args, "--json"]);
+      assert.equal(status, 2, args.join(" "));
+      assert.equal(error.code, code);
+      assert.match(error.message, /could not write .*: permission denied/);
+      assert.match(error.next, /^make .* writable, or name another folder, then rerun/);
+      const human = riptide(cwd, args);
+      assert.equal(human.status, 2);
+      assert.match(human.stderr, /permission denied[\s\S]*next: make /);
+    }
+  } finally {
+    await chmod(closed, 0o755);
+    await chmod(path.join(cwd, before), 0o755);
+  }
+});
+
+test("a full disk is named as one", { skip: existsSync("/dev/full") ? false : "needs /dev/full" }, async () => {
+  const cwd = await workspace();
+  const { status, error } = riptide(cwd, ["delta", await deliver(cwd, "001"), await deliver(cwd, "002"), "--html", "/dev/full", "--json"]);
+  assert.equal(status, 2);
+  assert.match(error.message, /could not write \/dev\/full: the disk is full/);
+  assert.match(error.next, /free space/);
+});
+
 test("a surface that cannot be written whole leaves the previous one as it was", async () => {
   const cwd = await workspace();
   await deliver(cwd, "001");
@@ -246,4 +290,55 @@ test("a surface that cannot be written whole leaves the previous one as it was",
   assert.equal(riptide(cwd, args).error.code, "sim_surface_write_failed");
   for (const file of others) assert.equal(await readFile(path.join(root, file), "utf8"), "previous");
   assert.deepEqual(temporary(root), []);
+});
+
+test("assess names a half-written file and what to delete, for a run and for an earlier render", async () => {
+  const cwd = await workspace();
+  await deliver(cwd, "001");
+  await mkdir(path.join(cwd, "half"));
+  await writeFile(path.join(cwd, "half", "assessment.json"), '{"assessment_digest":"');
+  const rendered = riptide(cwd, ["assess", ".riptide", "--out", "half", "--json"]);
+  assert.equal(rendered.status, 1);
+  assert.match(rendered.error.message, /half\/assessment\.json is not a whole file/);
+  assert.match(rendered.error.next, /^delete /);
+
+  const other = await workspace();
+  await mkdir(path.join(other, "ws", "sim", "artifacts", "main"), { recursive: true });
+  await writeFile(path.join(other, "ws", "sim", "artifacts", "main", "guided-sim-run.json"), '{"status":"pas');
+  const run = riptide(other, ["assess", "ws", "--json"]);
+  assert.equal(run.error.code, "assess_artifact_malformed");
+  assert.match(run.error.message, /ws\/sim\/artifacts\/main\/guided-sim-run\.json/);
+  assert.match(run.error.next, /cut short/);
+});
+
+test("a PDF that cannot be printed says so, keeps the Assessment, and leaves no browser and no half PDF", async () => {
+  const cwd = await workspace();
+  await deliver(cwd, "001");
+  const browser = path.join(cwd, "browser");
+  const pid = path.join(cwd, "browser.pid");
+  const print = async (out: string, script: string | null) => {
+    if (script) await writeFile(browser, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    return riptide(cwd, ["assess", ".riptide", "--out", out, "--pdf", "--json"], { RIPTIDE_CHROMIUM: script ? browser : path.join(cwd, "none") });
+  };
+  for (const [out, script, why] of [
+    ["p1", null, /could not be started/],
+    ["p2", "exit 0", /exited without printing one/],
+    ["p3", "exit 7", /exited with code 7/],
+    ["p4", "kill -SEGV $$", /was killed by SIGSEGV/]
+  ] as const) {
+    const { status, error } = await print(out, script);
+    assert.equal(status, 2);
+    assert.equal(error.code, "assess_pdf_failed");
+    assert.match(error.message, why);
+    assert.match(error.next, /RIPTIDE_CHROMIUM/);
+    assert.deepEqual(readdirSync(path.join(cwd, out)).sort(), ["assessment.html", "assessment.json", "assessment.md"]);
+  }
+
+  await writeFile(browser, `#!/bin/sh\necho $$ > '${pid}'\nexec sleep 60\n`, { mode: 0o755 });
+  const args = ["assess", ".riptide", "--out", "p5", "--pdf", "--json"];
+  const ended = await stop(cwd, args, "SIGTERM", () => existsSync(pid) && readFileSync(pid, "utf8") !== "", { RIPTIDE_CHROMIUM: browser });
+  assert.equal(ended.signal, "SIGTERM");
+  assert.match(ended.stderr, /stopped by SIGTERM while printing assessment\.pdf; the Assessment itself is written/);
+  assert.equal(isAlive(pid), false);
+  assert.deepEqual(readdirSync(path.join(cwd, "p5")).sort(), ["assessment.html", "assessment.json", "assessment.md"]);
 });
