@@ -594,10 +594,11 @@ function mappingLine(instruction: IdlInstructionFacts, mappings: SlotMapping[], 
   return `\`${tomlKey(instruction.name)} = { ${parts.join(", ")} }\``;
 }
 
-/** `account_entries = { slot = "entry" }` for the slots an entry of another name fills. */
+/** `account_entries = { slot = "entry" }` for the slots an entry of another name fills; `{}` still leaves optional accounts out. */
 function renamedSlots(mappings: SlotMapping[]): string | undefined {
   const renamed = mappings.filter((mapping) => mapping.entry !== undefined && mapping.entry !== mapping.slot);
-  return renamed.length === 0 ? undefined : `account_entries = { ${renamed.map(({ slot, entry }) => `${tomlKey(slot)} = ${tomlString(entry!)}`).join(", ")} }`;
+  if (renamed.length === 0) return mappings.some(({ how }) => how === "left_out") ? "account_entries = {}" : undefined;
+  return `account_entries = { ${renamed.map(({ slot, entry }) => `${tomlKey(slot)} = ${tomlString(entry!)}`).join(", ")} }`;
 }
 
 function argKey(path: string): string {

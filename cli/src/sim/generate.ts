@@ -9,6 +9,7 @@ import { wireFloorInvariants, type Family, type WiredFloorInvariant } from "./fl
 import { readAnchorProgramFacts } from "./anchor-source.js";
 import { planGenesis } from "./genesis.js";
 import { loadGenericIdl, type GenericIdl } from "./idl.js";
+import { filledOptionalAccounts, idlForAdapter } from "./optional-accounts.js";
 import { renderAccounts } from "./render-accounts.js";
 import {
   buildRecipeSetupReport,
@@ -111,7 +112,7 @@ export async function loadSimInputs(
   const idlPath = resolveRuntimePath(resolved.adapter.idl_path, resolved.path);
   let idl: GenericIdl;
   try {
-    idl = await loadGenericIdl(idlPath);
+    idl = idlForAdapter(await loadGenericIdl(idlPath), resolved.adapter);
   } catch (err) {
     throw new SimGenerateError(
       err instanceof Error ? err.message : String(err),
@@ -309,6 +310,11 @@ export async function generateSim(
   for (const { role, actor, accounts } of ambiguouslyBoundObservations(resolved.adapter, idl)) {
     warnings.push(
       `\`${actor}\`'s instructions are sent different accounts for \`${role}\` (${accounts.map((entry) => `${entry.instruction}: ${entry.account}`).join(", ")}), so an observation that reads [accounts].${role} has no one account for \`${actor}\` and is unavailable at every decision: give the account \`${actor}\` should watch an [accounts] entry of its own, and name it in the \`account_entries\` of the instruction that takes it`
+    );
+  }
+  for (const { instruction, slot, sent } of filledOptionalAccounts(idl, resolved.adapter)) {
+    warnings.push(
+      `\`${instruction}\` can do without \`${slot}\`, and the adapter does not declare it, so the sim sends ${sent} there: declare it under [accounts] if a call should send it, or add \`account_entries = {}\` to [instructions].${instruction} to leave it out`
     );
   }
   const notPassedOn = [...new Set(unobserved.filter((entry) => entry.reason === "flows_predates").map((entry) => `\`${entry.key}\``))];

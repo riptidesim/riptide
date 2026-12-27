@@ -73,6 +73,11 @@ flowchart TB
    a signer seat are refused. `requires`, `[[genesis.bindings]]` and IDL seeds
    use slot names; `[accounts.<entry>].pda` seeds, `[observations]` and
    `[[genesis.exports]]` use entry names.
+
+   An instruction that has `account_entries`, `{}` included, leaves out each
+   optional account no entry fills: it sends the program id, Anchor's `None`.
+   One without it sends what 0.13.0 sent, the persona actor in a later signer
+   seat and the default address elsewhere, and `sim generate` warns.
 2. **Guided-sim crate** — the Rust crate `riptide sim generate` scaffolds
    at `.riptide/sim/`. Generated `types.rs` (typed IDL builders),
    `accounts.rs` (address storage) and `executor.rs` (the persona roster and

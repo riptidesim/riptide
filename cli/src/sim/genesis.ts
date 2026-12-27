@@ -391,7 +391,7 @@ function classifyInstructionAccount(
     if (actorFillsSignerSeat(account, { firstSignerSeen: signerSeen, declaredByAdapter: account.name in adapter.accounts })) {
       return { consumedSigner: true };
     }
-    if (account.optional && !(account.name in adapter.accounts)) return { consumedSigner: false };
+    if (account.leftOut && !(account.name in adapter.accounts)) return { consumedSigner: false };
     const why = (account.relations ?? []).length > 0
       ? `the IDL ties it to stored state (\`has_one\` relation to ${account.relations!.map((name) => `\`${name}\``).join(", ")}), so it must be the key the program stored`
       : "the adapter declares it as an account, which has no keypair to sign with";
@@ -440,8 +440,7 @@ function classifyInstructionAccount(
 
   if (wellKnownPubkey(account.name) !== undefined) return { consumedSigner: false };
 
-  // Undeclared and optional: the executor leaves it out.
-  if (account.optional) return { consumedSigner: false };
+  if (account.leftOut) return { consumedSigner: false };
 
   if (derivedByResolve) {
     return {

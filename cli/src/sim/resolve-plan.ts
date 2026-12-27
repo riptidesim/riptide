@@ -85,7 +85,7 @@ export function planInstructionResolution(
     }
   }
   const eventProgram = eventCpiAccounts(instruction)?.program;
-  const optional = new Set(accounts.filter((account) => account.optional).map((account) => account.name));
+  const optional = new Set(accounts.filter((account) => account.leftOut).map((account) => account.name));
   for (const account of accounts) {
     if (known.has(account.name) || account.name === eventProgram) continue;
     if (account.signer || account.optional || !derivableInPrinciple(account, optional)) {

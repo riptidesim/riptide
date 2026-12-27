@@ -694,7 +694,7 @@ test("a written account the IDL makes optional is the agent's call, not left out
   const settle = unmapped(json, "settle");
   assert.equal(settle.accounts_resolved, true);
   assert.match(settle.reason, /writes `receipt`, which the IDL makes optional/);
-  assert.match(settle.next, /settle = \{ action = "settle" \}/);
+  assert.match(settle.next, /settle = \{ action = "settle", account_entries = \{\} \}/);
   assert.deepEqual(json.mapped_instructions, ["inspect"]);
 });
 
@@ -1028,7 +1028,7 @@ test("an optional account the sim would send anyway is not called left out", asy
   assert.deepEqual(json.mapped_instructions, ["deposit"]);
   const { reason, next } = unmapped(json, "stake");
   assert.match(reason, /the generated sim sends `reward_mint`, which the IDL makes optional, because `\[accounts\.reward_mint\]` is declared for `deposit`/);
-  assert.match(next, /to leave it out, .*`account_entries`.* `deposit`.*stake = \{ action = "stake", amount = "amount" \}/);
+  assert.match(next, /to leave it out, .*`account_entries`.* `deposit`.*stake = \{ action = "stake", amount = "amount", account_entries = /);
 });
 
 test("an optional well-known program is the program the sim sends, not left out", async () => {

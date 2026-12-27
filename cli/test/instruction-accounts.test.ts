@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { flattenIdlAccounts } from "../src/sim/instruction-accounts.js";
 import { planGenesis } from "../src/sim/genesis.js";
 import { GenericIdlSchema } from "../src/sim/idl.js";
+import { filledOptionalAccounts, idlForAdapter } from "../src/sim/optional-accounts.js";
 import { renderExecutor } from "../src/sim/render-flows.js";
 import { renderTypes } from "../src/sim/render-types.js";
 import { planInstructionResolution } from "../src/sim/resolve-plan.js";
@@ -54,7 +55,7 @@ const IDL = GenericIdlSchema.parse({
 });
 const REPAY = IDL.instructions[0]!;
 
-function repayAdapter(accounts: Record<string, unknown> = {}) {
+function repayAdapter(accounts: Record<string, unknown> = {}, mapping: Record<string, unknown> = {}) {
   return validateAdapter(
     {
       protocol: "generic",
@@ -66,7 +67,7 @@ function repayAdapter(accounts: Record<string, unknown> = {}) {
         common_vault: { kind: "shared", space: 165, decoder: "spl_token_account" },
         ...accounts
       },
-      instructions: { repay: { action: "repay", amount: "amount" } },
+      instructions: { repay: { action: "repay", amount: "amount", ...mapping } },
       state_mapping: { "market.debt": "debt" },
       actions: { repay: { takes: [] } },
       observations: { debt: "uint" },
@@ -123,33 +124,52 @@ test("an account merely named `program` is not taken for the program itself", ()
   assert.deepEqual(planInstructionResolution(idl.instructions[0]!, idl)!.free, ["caller", "program"]);
 });
 
-test("an optional account the adapter does not declare is left out the way Anchor reads it", () => {
-  const executor = renderExecutor(repayAdapter(), IDL);
+const LEAVING = repayAdapter({}, { account_entries: {} });
+const withDelegate = GenericIdlSchema.parse({
+  ...IDL,
+  instructions: [{ ...REPAY, accounts: [...REPAY.accounts, { name: "delegate", signer: true, optional: true }] }]
+});
+
+test("an instruction with `account_entries` leaves out an undeclared optional account the way Anchor reads it", () => {
+  const idl = idlForAdapter(IDL, LEAVING);
+  const executor = renderExecutor(LEAVING, idl);
   // Anchor reads the program's own id as `None`; any other address is an account to load.
   assert.match(executor, /referral: self\.program_id,/);
   assert.doesNotMatch(executor, /TODO\(account\): `referral`/);
-  assert.match(renderTypes(IDL), /referral: AccountMeta \{ pubkey: referral, is_signer: false, is_writable: referral != program_id \}/);
-  assert.ok(!planGenesis(repayAdapter(), IDL).gaps.some((gap) => gap.account === "referral"));
+  assert.match(renderTypes(idl), /referral: AccountMeta \{ pubkey: referral, is_signer: false, is_writable: referral != program_id \}/);
+  assert.ok(!planGenesis(LEAVING, idl).gaps.some((gap) => gap.account === "referral"));
 
-  const declared = renderExecutor(repayAdapter({ referral: { kind: "shared", space: 16 } }), IDL);
+  const declared = renderExecutor(repayAdapter({ referral: { kind: "shared", space: 16 } }, { account_entries: {} }), idl);
   assert.match(declared, /referral: self\.referral,/);
+});
+
+test("an optional second signer is left out, not signed for by the actor", () => {
+  const idl = idlForAdapter(withDelegate, LEAVING);
+  assert.match(renderExecutor(LEAVING, idl), /delegate: self\.program_id,/);
+  assert.ok(!planGenesis(LEAVING, idl).gaps.some((gap) => gap.account === "delegate"));
+  assert.deepEqual(filledOptionalAccounts(idl, LEAVING), []);
+});
+
+test("an adapter without `account_entries` sends what 0.13.0 sent for an optional account, and the warning names it", () => {
+  const adapter = repayAdapter();
+  const idl = idlForAdapter(withDelegate, adapter);
+  const executor = renderExecutor(adapter, idl);
+  assert.match(executor, /delegate: \*actor,/);
+  assert.match(executor, /referral: Pubkey::default\(\),/);
+  assert.ok(planGenesis(adapter, idl).gaps.some((gap) => gap.account === "referral"));
+  assert.deepEqual(filledOptionalAccounts(idl, adapter), [
+    { instruction: "repay", slot: "referral", sent: "the default address" },
+    { instruction: "repay", slot: "delegate", sent: "the persona actor" }
+  ]);
 });
 
 test("legacy `isOptional` marks an account optional too", () => {
   const idl = GenericIdlSchema.parse({ instructions: [{ name: "a", accounts: [{ name: "b", isMut: true, isSigner: false, isOptional: true }] }] });
-  assert.equal(idl.instructions[0]!.accounts[0]!.optional, true);
+  const adapter = { instructions: { a: { action: "a", args: {}, account_entries: {} } } };
+  assert.equal(idlForAdapter(idl, adapter).instructions[0]!.accounts[0]!.leftOut, true);
 });
 
-test("an optional second signer is left out, not signed for by the actor", () => {
-  const idl = GenericIdlSchema.parse({
-    ...IDL,
-    instructions: [{ ...REPAY, accounts: [...REPAY.accounts, { name: "delegate", signer: true, optional: true }] }]
-  });
-  assert.match(renderExecutor(repayAdapter(), idl), /delegate: self\.program_id,/);
-  assert.ok(!planGenesis(repayAdapter(), idl).gaps.some((gap) => gap.account === "delegate"));
-});
-
-test("an account seeded by an optional one is the caller's to pass", () => {
+test("an account seeded by one that is left out is the caller's to pass", () => {
   const idl = GenericIdlSchema.parse({
     ...IDL,
     instructions: [{
@@ -162,5 +182,10 @@ test("an account seeded by an optional one is the caller's to pass", () => {
       args: []
     }]
   });
-  assert.deepEqual(planInstructionResolution(idl.instructions[0]!, idl)!.free, ["claimer", "partner", "accrual"]);
+  const free = (mapping: { account_entries?: Record<string, string> }) => {
+    const adapted = idlForAdapter(idl, { instructions: { claim: { action: "claim", args: {}, ...mapping } } });
+    return planInstructionResolution(adapted.instructions[0]!, adapted)!.free;
+  };
+  assert.deepEqual(free({ account_entries: {} }), ["claimer", "partner", "accrual"]);
+  assert.deepEqual(free({}), ["claimer", "partner"]);
 });

@@ -56,7 +56,7 @@ export function renderResolve(
 
   const usesProgramId =
     plan.steps.some((step) => step.how === "self_program" || (step.how === "pda" && step.program.kind === "self")) ||
-    ix.accounts.some((account) => account.optional && (account.signer || account.writable));
+    ix.accounts.some((account) => account.mayBeNone && (account.signer || account.writable));
   const readsWorld = plan.steps.some(
     (step) => step.how === "relation" || (step.how === "pda" && step.seeds.some((seed) => seed.kind === "field"))
   );
@@ -89,7 +89,7 @@ export function renderResolve(
   const metas = ix.accounts
     .map((account) => {
       // An optional account left out is the program id, which neither signs nor is written.
-      const flag = (value: boolean) => (value && account.optional ? `${local(account.name)} != program_id` : String(value));
+      const flag = (value: boolean) => (value && account.mayBeNone ? `${local(account.name)} != program_id` : String(value));
       return `            ${names.ident(account.name)}: AccountMeta { pubkey: ${local(account.name)}, is_signer: ${flag(account.signer)}, is_writable: ${flag(account.writable)} },`;
     })
     .join("\n");

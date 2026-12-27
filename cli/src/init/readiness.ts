@@ -8,6 +8,7 @@ import { resolveAdapterRuntime, resolveRuntimePath } from "../schemas/adapter.js
 import { readAnchorProgramFacts } from "../sim/anchor-source.js";
 import { planGenesis } from "../sim/genesis.js";
 import { loadGenericIdl } from "../sim/idl.js";
+import { idlForAdapter } from "../sim/optional-accounts.js";
 
 export interface AdapterReadiness {
   /**
@@ -52,7 +53,7 @@ async function countSetupGaps(adapterPath: string): Promise<number> {
   const { adapter } = loaded.value;
   if (resolveAdapterRuntime(adapter) !== "generic" || adapter.idl_path === undefined) return 0;
   const idlPath = resolveRuntimePath(adapter.idl_path, adapterPath);
-  return planGenesis(adapter, await loadGenericIdl(idlPath), await readAnchorProgramFacts(idlPath)).gaps.length;
+  return planGenesis(adapter, idlForAdapter(await loadGenericIdl(idlPath), adapter), await readAnchorProgramFacts(idlPath)).gaps.length;
 }
 
 /** The adapter header's sentence on what the file is good for now. */

@@ -57,7 +57,11 @@ export const GenericInstructionAccountSchema = z.object({
   programConstrainedAddress: value.pda !== undefined && value.pda !== null,
   pda: value.pda ?? undefined,
   relations: value.relations ?? [],
-  optional: value.optional ?? value.isOptional ?? false
+  optional: value.optional ?? false,
+  // The program takes `None` for it: its own id in the account's place.
+  mayBeNone: value.optional ?? value.isOptional ?? false,
+  // The sim sends `None` when the adapter declares nothing for it; see optional-accounts.ts.
+  leftOut: false
 }));
 export type GenericInstructionAccount = z.infer<typeof GenericInstructionAccountSchema>;
 

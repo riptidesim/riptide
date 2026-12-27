@@ -133,6 +133,10 @@ crate.
   `owner_tokens` holds USDC, a stake's holds the staked token), declare an entry
   for each and name it in the mapping's `account_entries`:
   `deposit = { action = "deposit", amount = "amount", account_entries = { owner_tokens = "owner_tokens_usdc" } }`.
+- An optional account with no entry is left out only when the mapping has
+  `account_entries`; `account_entries = {}` is enough. Without it the sim sends
+  the persona actor in a second signer seat and the default address elsewhere,
+  as 0.13.0 did, and `sim generate` warns.
 - An account inside a nested account group is named by its own slot name, or
   `<group>_<name>` when two slots of the instruction share one.
 - An account that holds no data, such as a PDA that only signs (a pool
