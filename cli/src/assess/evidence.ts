@@ -56,6 +56,8 @@ export interface EngineEvidence {
   broken: { runs: number; of: number };
   /** Invariants a check after a flow step found broken, when no record places the break at a value. */
   unplaced: Map<string, { runs: number; of: number }>;
+  /** What of the Engine Output could not be read at all, or null. */
+  unreadable: "the sweep" | "the run" | null;
 }
 
 const WHOLE_RUN = "whole run";
@@ -153,7 +155,7 @@ function sweep(model: AssessmentModel): EngineEvidence {
   const parsed = SurfaceSchema.safeParse(model.surface);
   const grid = parsed.success ? gridOf(parsed.data) : null;
   if (!parsed.success || grid === null) {
-    return unreadable("the sweep", model);
+    return unreadable("the sweep", "the sweep", model);
   }
   const surface = parsed.data;
   const axes = surface.axes.map((axis) => axis.name);
@@ -166,7 +168,8 @@ function sweep(model: AssessmentModel): EngineEvidence {
   const base = {
     axes,
     broken: { runs: Math.max(failed, shown), of: totals.success ? totals.data.completed_runs : placed },
-    unplaced: unplacedBreaks(steps)
+    unplaced: unplacedBreaks(steps),
+    unreadable: null
   };
   const stepped = steps.success ? steps.data : [];
   const mostStepped = Math.max(0, ...stepped.map((check) => check.breached_runs));
@@ -310,7 +313,7 @@ function failedRuns(cell: Surface["cells"][number]): number {
 function singleRun(model: AssessmentModel): EngineEvidence {
   const run = SingleRunSchema.safeParse(model.correctness?.guided_sim);
   const steps = StepChecksSchema.safeParse(model.scope.step_checks ?? []);
-  if (!run.success || !steps.success) return unreadable(WHOLE_RUN, model);
+  if (!run.success || !steps.success) return unreadable("the run", WHOLE_RUN, model);
   const { iterations, tx_success, errors, panics } = run.data;
   const stopped = errors + panics;
   const recorded = model.correctness?.guided_sim?.value_outcomes;
@@ -330,6 +333,7 @@ function singleRun(model: AssessmentModel): EngineEvidence {
       missing: record.data.missing_runs,
       broken: { runs: value.broken_runs + stray, of: value.runs },
       unplaced: new Map(),
+      unreadable: null,
       values: [{ ...read, blocked: read.blocked ?? idle }]
     };
   }
@@ -342,6 +346,7 @@ function singleRun(model: AssessmentModel): EngineEvidence {
     missing: null,
     broken: { runs: Math.max(0, ...[...unplaced.values()].map((entry) => entry.runs)), of: iterations },
     unplaced,
+    unreadable: null,
     values: [
       {
         ...quiet(WHOLE_RUN, null, iterations),
@@ -452,7 +457,7 @@ function quiet(label: string, coordinate: Record<string, number> | null, runs: n
 }
 
 /** A record that cannot be read places no break, but the counts beside it still say whether there was one. */
-function unreadable(label: string, model: AssessmentModel): EngineEvidence {
+function unreadable(what: "the sweep" | "the run", label: string, model: AssessmentModel): EngineEvidence {
   const totals = TotalsSchema.safeParse(model.totals);
   const steps = StepChecksSchema.safeParse(model.scope.step_checks ?? []);
   const unplaced = unplacedBreaks(steps);
@@ -466,7 +471,15 @@ function unreadable(label: string, model: AssessmentModel): EngineEvidence {
     missing: null,
     broken: { runs, of },
     unplaced,
-    values: [{ ...quiet(label, null, of), unfinished: null, broken: runs > 0 ? runs : null, blocked: runs > 0 ? UNNAMED : NOT_WHOLE }]
+    unreadable: what,
+    values: [
+      {
+        ...quiet(label, null, of),
+        unfinished: null,
+        broken: runs > 0 ? runs : null,
+        blocked: runs > 0 ? UNNAMED : `the Engine Output's record of ${what} could not be read`
+      }
+    ]
   };
 }
 

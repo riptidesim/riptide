@@ -56,6 +56,8 @@ export interface BreachTable {
   missing_runs: number | null;
   /** Runs in which some invariant broke, of the runs recorded. */
   broken: EngineEvidence["broken"];
+  /** What of the Engine Output could not be read at all, or null. */
+  unreadable: EngineEvidence["unreadable"];
 }
 
 /** Build the table from Engine Output, and from the Assessment Context once it is written. */
@@ -100,7 +102,8 @@ export function breachTable(model: AssessmentModel, context: AssessmentContext |
     verdict: judgeAll(values.map((value) => ({ state: value.verdict }))),
     named: engine.named,
     missing_runs: engine.missing,
-    broken: engine.broken
+    broken: engine.broken,
+    unreadable: engine.unreadable
   };
 }
 
