@@ -125,9 +125,12 @@ its own commands once with this Engine, into a new directory, and compare with
 that. Such an Assessment does not record how many runs were planned either, so a
 missing run shows only where other tested values have more. It names an
 invariant the check could not read only in `scope.step_checks`, so if its file
-has lost that field, nothing shows that the invariant was not judged. Nor does a
-run from that runtime list the simulation's own invariants, so an ID in the
-Assessment Context that matches none of them still reads as held.
+has lost that field, nothing shows that the invariant was not judged.
+
+Two things no comparison can catch. A run does not list the simulation's own
+invariants, so an ID in the Assessment Context that matches none of them still
+reads as held. And no digest covers `assessment-context.json`, so a saved
+Context edited by hand is taken as it is: never edit the one you compare with.
 
 `riptide delta` fails with `delta_program_mismatch` when the two ran different
 programs, with `delta_not_an_assessment` when a directory holds a Blocker
