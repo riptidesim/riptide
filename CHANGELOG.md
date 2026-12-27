@@ -70,9 +70,9 @@ its repair in `next`.
 
 ### Changed
 
-- `riptide assess` no longer writes a declared `ready_to_send` when an invariant
-  broke in any run. It writes the verdict it derives instead, such as
-  `needs_campaign_tuning`.
+- `riptide assess` no longer writes a declared `ready_to_send` when any run broke
+  an invariant, stopped with an unexpected error or panicked. It writes the
+  verdict it derives instead, such as `needs_campaign_tuning`.
 - `riptide init` no longer takes a stored admin's or oracle's signature for a
   persona's, so it maps fewer calls on some programs.
 - `riptide sim generate` warns when an adapter without `account_entries` fills

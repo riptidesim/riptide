@@ -249,6 +249,6 @@ and reports the held values on that axis as how far the attack was pushed,
 not as bounds to recommend; only `protocol` and undeclared axes get
 recommended bounds.
 
-While any run counts a broken invariant, with a sweep or without one, the
-verdict is never `ready_to_send`. If the caller declares it, `assess` writes
-the verdict it derives instead.
+While any run breaks an invariant, stops with an unexpected error or panics,
+with a sweep or without one, the verdict is never `ready_to_send`. If the
+caller declares it, `assess` writes the verdict it derives instead.

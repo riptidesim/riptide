@@ -42,6 +42,7 @@ test("validate: a Gap for one invariant does not excuse a break when another is 
     assert.equal(exitCode, 1, JSON.stringify(claimed));
     assert.deepEqual(codes, ["validate_breach_unreported"], JSON.stringify(claimed));
     assert.match(stdout, /reports no Breach, but the run shows an invariant broke at oracle_price 80 in 2 of 2 runs/);
+    assert.match(stdout, /report each invariant they name as .+breached.+ and add its Breach \(where it is a Gap now, run its Firing Check first\)/);
   }
   const open = { [LTV]: gap, debt_below_collateral: gap };
   assert.equal((await gate(open, true)).exitCode, 0, "nothing is claimed about any invariant, so none of the claims is wrong");
@@ -52,7 +53,7 @@ test("validate: a Gap for one invariant does not excuse a break when another is 
 });
 
 /** Assess one run of two iterations with no sweep; `fires` are the invariants the second one broke. */
-async function assessRun(fires: string[], verdict?: string) {
+async function assessRun(fires: string[], verdict?: string, failed: { unexpected_errors?: number; panics?: number; status?: string } = {}) {
   const cwd = await workspace();
   const tx_outcomes = [{ label: "borrow", ok: true, instructions: ["borrow"], actor: "borrower" }];
   const iteration = (index: number, invariant_fires: string[]) => ({
@@ -71,13 +72,13 @@ async function assessRun(fires: string[], verdict?: string) {
     path.join(cwd, ".riptide/sim/artifacts/main/guided-sim-run.json"),
     JSON.stringify({
       schema_version: 1,
-      status: "passed",
+      status: failed.status ?? "passed",
       iterations_requested: 2,
       flows_per_iteration: 1,
       base_seed: "0".repeat(64),
       retained_failing_seed: null,
       evidence: { instructions: true, actors: true },
-      totals: { iterations: 2, flows: 2, tx_success: 2, expected_errors: 0, unexpected_errors: 0, compute_units: 0, service_ticks: 0, errors: 0, panics: 0 },
+      totals: { iterations: 2, flows: 2, tx_success: 2, expected_errors: 0, unexpected_errors: failed.unexpected_errors ?? 0, compute_units: 0, service_ticks: 0, errors: failed.unexpected_errors ?? 0, panics: failed.panics ?? 0 },
       iterations: [iteration(0, []), iteration(1, fires)]
     })
   );
@@ -125,4 +126,22 @@ test("assess: a sweep in which an invariant broke is not ready to send when the 
   assert.equal(derived.value, "needs_campaign_tuning");
   assert.deepEqual(await verdictOf("ready_to_send"), derived, "the declared verdict gives way to the derived one");
   assert.equal((await verdictOf("blocked")).source, "declared");
+});
+
+test("assess: a declared ready_to_send does not stand on runs with an unexpected error, a panic or a failed status", async () => {
+  for (const failed of [{ unexpected_errors: 1 }, { panics: 1 }, { status: "failed" }]) {
+    const derived = (await assessRun([], undefined, failed)).verdict;
+    assert.equal(derived.value, "blocked");
+    assert.deepEqual((await assessRun([], "ready_to_send", failed)).verdict, derived, JSON.stringify(failed));
+  }
+  const clean = (await assessRun([], "ready_to_send")).verdict;
+  assert.deepEqual([clean.value, clean.source], ["ready_to_send", "declared"], "it stands where nothing went wrong");
+
+  const cwd = await workspace();
+  await deliver(cwd, "001", { stops: [80] });
+  const { exitCode, stdout } = await drive(cwd, (io) => runAssess(".riptide", { json: true, out: "out", verdict: "ready_to_send" }, io));
+  assert.equal(exitCode, 0, stdout);
+  const { verdict } = JSON.parse(await readFile(path.join(cwd, "out/assessment.json"), "utf8"));
+  assert.equal(verdict.value, "blocked");
+  assert.match(verdict.rationale, /1 setup error\(s\)/);
 });

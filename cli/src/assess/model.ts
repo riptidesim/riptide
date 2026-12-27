@@ -1473,7 +1473,7 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
       : {}),
     ...testedBlock(summary)
   };
-  const verdict = withoutBrokenSend(
+  const verdict = withoutRefutedSend(
     { surface, totals, scope, ...results },
     withoutUnprovenSend(summary, resolveVerdict(summary, surface, highlights, inputs.verdict)),
     () => resolveVerdict(summary, surface, highlights, undefined)
@@ -1723,7 +1723,9 @@ export function buildCorrectnessAssessmentModel(
   const results: RecordedModel = { surface: null, totals: null, correctness: evidence, scope };
   const breaks = describeBreaks(engineEvidence(results));
   if (breaks !== null && !nonEmpty(inputs.riskPlan?.target_claim)) riskPlan.target_claim = BROKEN_CORRECTNESS_CLAIM;
-  const verdict = withoutBrokenSend(results, resolveCorrectnessVerdict(evidence, inputs.verdict));
+  const verdict = withoutRefutedSend(results, resolveCorrectnessVerdict(evidence, inputs.verdict), () =>
+    resolveCorrectnessVerdict(evidence, undefined)
+  );
   const coverage = inputs.coverage
     ? sortCoverageRows(inputs.coverage)
     : deriveCorrectnessCoverageRows(input.campaignRootLabel, evidence, riskPlan);
@@ -2581,20 +2583,21 @@ function withoutUnprovenSend(summary: CampaignSummaryJson, verdict: AssessmentVe
 }
 
 /**
- * An Assessment in which any run counts a break is never ready to send,
+ * An Assessment is never ready to send while a run shows something went wrong,
  * whether the verdict was derived or declared: a declared one gives way to the
- * derived one, and that to `blocked` where it did not see the break.
+ * derived one, and that to `blocked` where it did not see a broken invariant.
+ * Where there is no evidence to derive from, a declared one stands.
  */
-function withoutBrokenSend(
+function withoutRefutedSend(
   results: RecordedModel,
   verdict: AssessmentVerdictBlock,
-  derive: () => AssessmentVerdictBlock = () => verdict
+  derive: () => AssessmentVerdictBlock
 ): AssessmentVerdictBlock {
   if (verdict.value !== "ready_to_send") return verdict;
+  const derived = verdict.source === "declared" ? derive() : verdict;
+  if (derived.value !== "ready_to_send" && derived.value !== "unsupported") return derived;
   const breaks = describeBreaks(engineEvidence(results));
   if (breaks === null) return verdict;
-  const derived = verdict.source === "declared" ? derive() : verdict;
-  if (derived.value !== "ready_to_send") return derived;
   return { value: "blocked", source: "derived", rationale: `${breaks}. Resolve it before this can be sent.` };
 }
 
