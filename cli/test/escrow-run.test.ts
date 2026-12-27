@@ -27,7 +27,7 @@ process.env.CARGO_TARGET_DIR ??= path.join(REPO_ROOT, "target", "sim-fixtures");
 
 /** One flow, recording what each actor observes before it and holds after it. */
 const FLOWS = `use riptide_sim::anyhow::Result;
-use riptide_sim::kernel::persona::ObservationValue;
+use riptide_sim::kernel::types::ObservationValue;
 use riptide_sim::spl::associated_token_address;
 
 use crate::executor::{declared_observations, drive_personas};
