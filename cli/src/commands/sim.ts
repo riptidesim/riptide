@@ -7,7 +7,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -59,9 +59,9 @@ import {
   RUN_PROVENANCE_SCHEMA,
   type RunProvenance
 } from "../sim/provenance.js";
-import { claimRunFolder, describeUnfinished, releaseRunFolder, unfinishedRun, UNFINISHED_RUN_FILE } from "../sim/unfinished-run.js";
+import { claimRunFolder, describeUnfinished, releaseRunFolder, unfinishedRun, UNFINISHED_RUN_FILE, waitForRun } from "../sim/unfinished-run.js";
 import { onInterrupt, signalExit, type Interrupt } from "../interrupt.js";
-import { isRunning, makeFolder, WriteFailure, writeWhole } from "../whole-files.js";
+import { makeFolder, temporaryFolder, writeAllWhole, WriteFailure, writeWhole } from "../whole-files.js";
 import { sha256Hex } from "../state-pack/json.js";
 import {
   readMetricsFile,
@@ -563,7 +563,9 @@ export async function runSimSurface(
       throw new SimCommandError(
         `guided-sim run artifact not found at ${runFile}` + (unfinished ? `: the run there ${describeUnfinished(unfinished)}` : ""),
         "sim_surface_run_not_found",
-        `${unfinished?.pid ? "wait for that run, then rerun sim surface" : `run the sweep first: \`riptide sim run ${simArg} --out ${runPath} --json\``}`
+        unfinished?.state === "running"
+          ? waitForRun(runArg, "rerun sim surface")
+          : `run the sweep first: \`riptide sim run ${simArg} --out ${runPath} --json\``
       );
     }
     let runDoc: GuidedSimRunDocument;
@@ -796,31 +798,35 @@ async function runCargoSim(
   options: RunOptions,
   io: ResolvedCommandIO
 ): Promise<number> {
-  const session: Session = { signal: null, children: new Set(), log: "", building: false, runDir: null, ended: "ended without writing its result" };
-  let summaryOut: string | null = null;
+  const session: Session = { signal: null, children: new Set(), log: "", building: false, runDir: null, published: false, ended: "ended without writing its result" };
+  let work: string | null = null;
   const settle = (ended: string) => {
-    if (session.runDir) releaseRunFolder(session.runDir, hasRunDocument(session.runDir) ? null : ended);
+    if (session.runDir) releaseRunFolder(session.runDir, ended);
     session.runDir = null;
-    if (summaryOut) rmSync(summaryOut, { recursive: true, force: true });
+    if (work) rmSync(work, { recursive: true, force: true });
   };
   const stopListening = onInterrupt(session, (signal) => {
     settle(`was stopped by ${signal}`);
     io.stderr(
-      `riptide ${command}: stopped by ${signal} ${progress(session)}, so it reports nothing${options.out ? ` and ${options.out} holds no result` : ""}\n` +
-        "  next: rerun the command; if one iteration never ends, look for a loop with no bound in the flows and services it runs\n"
+      session.published
+        ? `riptide ${command}: stopped by ${signal} after the run finished, so it reports nothing, but ${options.out} holds the result\n` +
+            "  next: rerun the command for its report, or go on with that result\n"
+        : `riptide ${command}: stopped by ${signal} ${progress(session)}, so it reports nothing${options.out ? ` and ${options.out} holds no result` : ""}\n` +
+            "  next: rerun the command; if one iteration never ends, look for a loop with no bound in the flows and services it runs\n"
     );
   });
   try {
-    // A run without --out still writes its document, to a folder removed once
-    // the run is reported: the summary, the gates and which iterations broke an
-    // invariant are read from it. It sits in the crate's target folder, beside
-    // the build, not in a shared /tmp.
+    // The sim writes its document to a folder of its own, removed once the run
+    // is reported; the command puts the result in --out. So a sim that outlives
+    // a killed command writes nowhere another run writes, and --out never holds
+    // a document this command did not see finished. The folder sits in the
+    // crate's target folder, beside the build, not in a shared /tmp.
     // sim debug gets one too, so the runner never writes a [sim.metrics] file
     // from a replay, over a run that file names.
-    if (options.firingCheck !== true && !options.out && existsSync(path.resolve(io.cwd, simPath, "Cargo.toml"))) {
-      summaryOut = temporaryRunFolder(path.resolve(io.cwd, simPath, "target"));
+    if (options.firingCheck !== true && existsSync(path.resolve(io.cwd, simPath, "Cargo.toml"))) {
+      work = workFolder(path.resolve(io.cwd, simPath, "target"));
     }
-    return await runCargoSimIn(command, simPath, options, io, summaryOut, session);
+    return await runCargoSimIn(command, simPath, options, io, work, session);
   } catch (error) {
     session.ended = "ended with an error before it wrote its result";
     return reportCaughtFailure(
@@ -848,6 +854,8 @@ interface Session extends Interrupt {
   building: boolean;
   /** The `--out` folder this run has taken and not yet settled. */
   runDir: string | null;
+  /** Whether the run's result is in `--out`. */
+  published: boolean;
   /** How the run ended, for a folder it leaves without a result. */
   ended: string;
 }
@@ -859,18 +867,28 @@ function progress(session: Session): string {
   return last ? `during iteration ${last[1]} (seed ${last[2]})` : "before its first iteration";
 }
 
-/** A folder for one run's document, named after this process so a later run can remove it if this one is killed. */
-function temporaryRunFolder(target: string): string {
+function workFolder(target: string): string {
   makeFolder(target);
-  for (const name of readdirSync(target)) {
-    const owner = /^riptide-run-(\d+)-/.exec(name);
-    if (owner && !isRunning(Number(owner[1]))) rmSync(path.join(target, name), { recursive: true, force: true });
-  }
   try {
-    return mkdtempSync(path.join(target, `riptide-run-${process.pid}-`));
+    return temporaryFolder(target, "riptide-run-");
   } catch (error) {
     throw new WriteFailure(path.join(target, "riptide-run"), error);
   }
+}
+
+/** Put what the run wrote to `work` in the `--out` folder it took, with its provenance if it has one, and give the folder up. */
+function publishRun(session: Session, work: string, provenance: string | null): void {
+  const runDir = session.runDir!;
+  const files: Array<[string, string | Buffer]> = [];
+  for (const name of ["failing-seed.txt", "guided-sim-run.json"]) {
+    const file = path.join(work, name);
+    if (existsSync(file)) files.push([path.join(runDir, name), readFileSync(file)]);
+  }
+  if (provenance) files.push([path.join(runDir, RUN_PROVENANCE_FILE), provenance]);
+  writeAllWhole(files);
+  releaseRunFolder(runDir, null);
+  session.runDir = null;
+  session.published = true;
 }
 
 /** Whether the folder holds a whole run document. */
@@ -888,7 +906,7 @@ async function runCargoSimIn(
   simPath: string,
   options: RunOptions,
   io: ResolvedCommandIO,
-  summaryOut: string | null,
+  work: string | null,
   session: Session
 ): Promise<number> {
   const { stdout, stderr } = io;
@@ -932,8 +950,7 @@ async function runCargoSimIn(
   if (options.flows) args.push("--flows", options.flows);
   if (options.seed) args.push("--seed", options.seed);
   if (options.debug) args.push("--debug");
-  if (options.out) args.push("--out", path.resolve(io.cwd, options.out));
-  else if (summaryOut) args.push("--out", summaryOut);
+  if (work) args.push("--out", work);
 
   // A sweep iteration is a seed at a coordinate: a debug replay of a sweep
   // runs its one seed as a one-value sweep at the coordinate `--at` names, so
@@ -1057,7 +1074,7 @@ async function runCargoSimIn(
     stderr(chalk.red(`riptide sim: ${error.message}\n`) + `  next: ${error.next}\n`);
     return run.code;
   }
-  if (provenanceDir && run.code === 0 && !hasRunDocument(provenanceDir)) {
+  if (provenanceDir && run.code === 0 && !hasRunDocument(work!)) {
     const error = {
       code: "sim_run_result_missing",
       message: `the sim exited as if it had finished, but wrote no complete ${path.join(options.out!, "guided-sim-run.json")}`,
@@ -1072,8 +1089,7 @@ async function runCargoSimIn(
   // even when no iteration completed: an errored iteration is a broken sim,
   // not a point on the surface. One stopped by an invariant it broke is not
   // errored: that breach is the evidence the run exists to find.
-  const runDir = options.out ? path.resolve(io.cwd, options.out) : summaryOut;
-  const breached = runDir ? await breachedIterations(runDir) : new Set<number>();
+  const breached = work ? await breachedIterations(work) : new Set<number>();
   const errored =
     command === "sim run" && run.code === 0 && !firingCheck
       ? erroredIterations(run.log, simPath, options.flows).filter((entry) => !breached.has(entry.iteration))
@@ -1085,8 +1101,10 @@ async function runCargoSimIn(
   // Only a run that finished with evidence: one stopped by a failure, by a
   // program that changed mid-run, or whose every iteration errored describes
   // no single version of the crate.
+  let provenance: string | null = null;
   if (provenanceDir && sourcesAtStart && run.code === 0 && !noneCompleted) {
     if (compiledAfterBuild && "missing" in compiledAfterBuild) {
+      session.ended = "finished, but nothing records which sources it was built from";
       const error = {
         code: "sim_run_sources_unknown",
         message: `the run finished, but ${compiledAfterBuild.missing}, so nothing records which sources it was built from`,
@@ -1096,14 +1114,9 @@ async function runCargoSimIn(
       stderr(chalk.red(`riptide sim: ${error.message}\n`));
       return 2;
     }
-    const changed = await writeRunProvenance(
-      provenanceDir,
-      cwd,
-      sourcesAtStart,
-      lockAfterBuild,
-      compiledAfterBuild?.files ?? []
-    );
-    if (changed) {
+    provenance = await runProvenance(work!, provenanceDir, cwd, sourcesAtStart, lockAfterBuild, compiledAfterBuild?.files ?? []);
+    if (provenance === null) {
+      session.ended = "is not kept, because its sim crate changed while it ran";
       const error = {
         code: "sim_run_inputs_changed",
         message: `the sim crate at ${cwd} changed while it ran, so the run matches neither version`,
@@ -1115,14 +1128,17 @@ async function runCargoSimIn(
     }
   }
 
-  const outDir = runDir;
-  // The folder an envelope names: a temporary one is gone once the run is reported.
-  const reportedOut = options.out ? outDir : null;
+  if (session.signal) return signalExit(session.signal);
+  // A run that failed keeps its document too: it is what the failure is read from.
+  if (provenanceDir && hasRunDocument(work!)) publishRun(session, work!, provenance);
+
+  // The folder an envelope names: the temporary one is gone once the run is reported.
+  const reportedOut = options.out ? path.resolve(io.cwd, options.out) : null;
   // A run without --out keeps its document where [sim.metrics] says, as the runner would.
-  const kept = command === "sim run" && !options.out && summaryOut ? await keepMetricsFile(cwd, summaryOut) : { path: null };
-  const runArtifact = options.out ? outDir && path.join(outDir, "guided-sim-run.json") : kept.path;
+  const kept = command === "sim run" && !options.out && work ? await keepMetricsFile(cwd, work) : { path: null };
+  const runArtifact = reportedOut ? path.join(reportedOut, "guided-sim-run.json") : kept.path;
   const runWarnings = kept.warning ? [kept.warning] : [];
-  const runDocument = command === "sim run" && run.code === 0 && outDir ? path.join(outDir, "guided-sim-run.json") : null;
+  const runDocument = command === "sim run" && run.code === 0 && work ? path.join(work, "guided-sim-run.json") : null;
   if (runDocument && existsSync(runDocument)) {
     runWarnings.push(...refusedActionWarnings(JSON.parse(await readFile(runDocument, "utf8"))));
   }
@@ -1134,18 +1150,18 @@ async function runCargoSimIn(
   // (positive control + lifecycle) so authoring iterations get early feedback
   // without being stopped. Emit-time enforcement happens at `riptide assess`.
   const gateWarnings =
-    run.code === 0 && sweep && outDir ? await failedRunGates(cwd, outDir, sweep) : [];
+    run.code === 0 && sweep && work ? await failedRunGates(cwd, work, sweep) : [];
 
 
   if (!json) {
-    const runFile = outDir ? path.join(outDir, "guided-sim-run.json") : null;
+    const runFile = work ? path.join(work, "guided-sim-run.json") : null;
     if (command === "sim run" && runFile && existsSync(runFile)) {
       const doc = JSON.parse(await readFile(runFile, "utf8")) as Parameters<typeof renderRunSummary>[0];
       stderr("\n");
       for (const line of renderRunSummary(doc)) stderr(`  ${line}\n`);
-      if (options.out) stderr(dim(`  artifact: ${runFile}\n`));
+      if (options.out) stderr(dim(`  artifact: ${runArtifact}\n`));
       const seed = /^riptide sim failure iteration=\d+ seed=([0-9a-fA-F]+)/m.exec(run.log)?.[1];
-      const setup = run.code !== 0 && seed ? await setupFailure(outDir!, seed, cwd, simPath, options.flows) : undefined;
+      const setup = run.code !== 0 && seed ? await setupFailure(work!, seed, cwd, simPath, options.flows) : undefined;
       if (setup) stderr(chalk.red(`  ${setup.message}\n`) + dim(`  next: ${setup.next}\n`));
     }
     if (firstErrored) {
@@ -1213,7 +1229,7 @@ async function runCargoSimIn(
       return fail({ code: "sim_run_write_failed", message: `the run finished but its result could not be written: ${unwritten[0]}`, next }, run.code, data);
     }
     if (!failingSeed) return fail(runnerFailure(run, command, simPath), run.code, data);
-    const setup = runDir ? await setupFailure(runDir, failingSeed, cwd, simPath, options.flows) : undefined;
+    const setup = work ? await setupFailure(work, failingSeed, cwd, simPath, options.flows) : undefined;
     if (setup) return fail(setup, run.code, data);
     const atFlags = failingCoordinate.map(([name, value]) => ` --at ${name}=${value}`).join("");
     return fail(
@@ -1228,7 +1244,7 @@ async function runCargoSimIn(
   }
 
   if (noneCompleted) {
-    const setup = runDir ? await setupFailure(runDir, firstErrored.seed, cwd, simPath, options.flows) : undefined;
+    const setup = work ? await setupFailure(work, firstErrored.seed, cwd, simPath, options.flows) : undefined;
     const data = { crate: cwd, out: reportedOut, errored_iterations: errored, warnings: runWarnings };
     if (setup) return fail(setup, 1, data);
     return fail(
@@ -1250,7 +1266,7 @@ async function runCargoSimIn(
         sweep: sweep
           ? { axes: sweepAxes(sweep), seeds_per_value: sweep.seedsPerValue }
           : null,
-        run: outDir ? await readRunSummary(outDir, runArtifact ?? null) : null,
+        run: work ? await readRunSummary(work, runArtifact ?? null) : null,
         warnings: runWarnings,
         execution_honesty_warnings: gateWarnings.map(({ id, status, detail }) => ({ id, status, detail }))
       })
@@ -1667,28 +1683,22 @@ async function realPath(target: string): Promise<string> {
 }
 
 /**
- * Write `run-provenance.json` beside the run the runner just wrote, naming the
- * crate and the inputs it was built and run with. True when the crate's
- * inputs changed during the run (nothing is written then); false when there
- * is no run file to describe or the provenance was written.
+ * The text of the `run-provenance.json` that goes beside the run in `runDir`,
+ * naming the crate and the inputs it was built and run with. Null when the
+ * crate's inputs changed during the run.
  */
-async function writeRunProvenance(
+async function runProvenance(
+  work: string,
   runDir: string,
   crateDir: string,
   sourcesAtStart: string,
   lockAfterBuild: string | null,
   compiled: RunFile[]
-): Promise<boolean> {
-  let runBytes: Buffer;
-  try {
-    runBytes = await readFile(path.join(runDir, "guided-sim-run.json"));
-    JSON.parse(runBytes.toString("utf8"));
-  } catch {
-    return false;
-  }
-  if ((await crateSourcesSha256(crateDir)) !== sourcesAtStart) return true;
-  if ((await crateLockSha256(crateDir)) !== lockAfterBuild) return true;
-  if ((await changedRunFile(crateDir, compiled)) !== null) return true;
+): Promise<string | null> {
+  const runBytes = await readFile(path.join(work, "guided-sim-run.json"));
+  if ((await crateSourcesSha256(crateDir)) !== sourcesAtStart) return null;
+  if ((await crateLockSha256(crateDir)) !== lockAfterBuild) return null;
+  if ((await changedRunFile(crateDir, compiled)) !== null) return null;
   // Recorded after the run: the fork snapshots it fetched and the lockfile
   // the build resolved are what a rerun would use.
   const provenance: RunProvenance = {
@@ -1699,8 +1709,7 @@ async function writeRunProvenance(
     inputs_sha256: await crateInputsSha256(crateDir),
     compiled
   };
-  writeWhole(path.join(runDir, RUN_PROVENANCE_FILE), `${JSON.stringify(provenance, null, 2)}\n`);
-  return false;
+  return `${JSON.stringify(provenance, null, 2)}\n`;
 }
 
 /** The run-only honesty gates (positive control + lifecycle) that fail over a freshly written guided-sim-run.json. */

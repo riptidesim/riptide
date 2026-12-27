@@ -2,8 +2,10 @@
 // it, so neither a kill nor a full disk leaves half a file that reads as one.
 
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, renameSync, rmSync, statSync, realpathSync, chmodSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, realpathSync, chmodSync, writeFileSync } from "node:fs";
 import path from "node:path";
+
+import { isAbandoned, OWNER, thisProcess } from "./process-owner.js";
 
 /** A file or folder that could not be written, with what to do about it. */
 export class WriteFailure extends Error {
@@ -70,7 +72,7 @@ export function writeAllWhole(files: ReadonlyArray<readonly [file: string, data:
       }
       const to = existing ? realpathSync(file) : file;
       removeAbandoned(to);
-      const from = path.join(path.dirname(to), `.${path.basename(to)}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`);
+      const from = path.join(path.dirname(to), `.${path.basename(to)}.${thisProcess()}-${randomBytes(4).toString("hex")}.tmp`);
       staged.push({ from, to, file });
       writeFileSync(from, data);
       if (existing) chmodSync(from, existing.mode);
@@ -85,21 +87,22 @@ export function writeAllWhole(files: ReadonlyArray<readonly [file: string, data:
   }
 }
 
-/** Remove what a killed process left while it was writing `file`. */
-function removeAbandoned(file: string): void {
-  const start = `.${path.basename(file)}.`;
-  for (const name of readdirSync(path.dirname(file))) {
-    const owner = name.startsWith(start) ? /^(\d+)-[0-9a-f]{8}\.tmp$/.exec(name.slice(start.length)) : null;
-    if (owner && !isRunning(Number(owner[1]))) rmSync(path.join(path.dirname(file), name), { force: true });
+/** A new folder in `dir` for this process's temporary files; what killed processes left of theirs goes. */
+export function temporaryFolder(dir: string, start: string): string {
+  removeAbandonedIn(dir, start, "");
+  return mkdtempSync(path.join(dir, `${start}${thisProcess()}-`));
+}
+
+function removeAbandonedIn(dir: string, start: string, end: string): void {
+  for (const name of readdirSync(dir)) {
+    if (!name.startsWith(start) || !name.endsWith(end)) continue;
+    const owner = OWNER.exec(name.slice(start.length));
+    const target = path.join(dir, name);
+    if (owner?.index === 0 && isAbandoned(target, owner[0])) rmSync(target, { recursive: true, force: true });
   }
 }
 
-export function isRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // Another user's process answers EPERM.
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
+/** Remove what a killed process left while it was writing `file`. */
+function removeAbandoned(file: string): void {
+  removeAbandonedIn(path.dirname(file), `.${path.basename(file)}.`, ".tmp");
 }

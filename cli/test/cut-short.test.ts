@@ -149,6 +149,105 @@ test("a run folder whose run was stopped is refused by assess and sim surface, n
   assert.deepEqual(readdirSync(path.join(cwd, runs, "main")).sort(), ["guided-sim-run.json", "rerun.sh", "run-provenance.json"]);
 });
 
+/** The mark a run leaves in its folder, as the run that `stop` killed wrote it. */
+const MARK = "run-unfinished.json";
+const RUNS = ".riptide/sim/artifacts";
+const intoMain = ["sim", "run", ".riptide/sim", "--out", `${RUNS}/main`, "--json"];
+const correctness = (seed: string) =>
+  `mkdir -p "$out"; printf '%s' '${JSON.stringify({ status: "passed", base_seed: seed, flows_per_iteration: 1, iterations: [], totals: { iterations: 1, flows: 1, tx_success: 1, expected_errors: 0, unexpected_errors: 0, errors: 0, panics: 0 } })}' > "$out/guided-sim-run.json"`;
+
+test("a run stopped after its sim finished, but before the command did, is not read as finished", async () => {
+  for (const signal of ["SIGTERM", "SIGINT", "SIGKILL"] as const) {
+    const cwd = await crate();
+    const written = path.join(cwd, ".riptide", "sim", "written");
+    const ended = await stop(cwd, intoMain, signal, () => existsSync(written), { SIM: `${correctness("1")}; : > written; exec sleep 60` });
+    if (signal !== "SIGKILL") assert.match(ended.stderr, /holds no result/);
+    else process.kill(Number(readFileSync(pidFile(cwd), "utf8")), "SIGKILL");
+    assert.equal(riptide(cwd, ["assess", ".riptide", "--json"]).error.code, "assess_run_unfinished", signal);
+    assert.equal(existsSync(path.join(cwd, RUNS, "main", "guided-sim-run.json")), false, signal);
+  }
+});
+
+test("a killed run's sim, still running, cannot put its result in a later run's folder", async () => {
+  for (const [SECOND, code] of [["", 0], ["exit 101", 101]] as const) {
+    const cwd = await crate();
+    const sim = path.join(cwd, ".riptide", "sim");
+    await stop(cwd, intoMain, "SIGKILL", started(cwd), { SIM: `while [ ! -e go ]; do sleep 0.05; done; ${correctness("1")}; : > late` });
+    // The first sim writes while the second run builds, or after it has finished.
+    const late = ": > go; while [ ! -e late ]; do sleep 0.05; done;";
+    const second = riptide(cwd, intoMain, { BUILD: code ? `${late} ${SECOND}` : "", SIM: correctness("2") });
+    assert.equal(second.status, code);
+    await writeFile(path.join(sim, "go"), "");
+    await until(() => existsSync(path.join(sim, "late")));
+    const assessed = riptide(cwd, ["assess", ".riptide", "--json"]);
+    if (code) assert.equal(assessed.error.code, "assess_run_unfinished");
+    else assert.equal(JSON.parse(await readFile(path.join(cwd, RUNS, "main", "guided-sim-run.json"), "utf8")).base_seed, "2");
+  }
+});
+
+test("a run whose crate changed under it leaves no result to assess", async () => {
+  const cwd = await crate();
+  const run = riptide(cwd, intoMain, { SIM: `echo "// edited" >> src/main.rs; ${correctness("1")}` });
+  assert.equal(run.error.code, "sim_run_inputs_changed");
+  const { error } = riptide(cwd, ["assess", ".riptide", "--json"]);
+  assert.equal(error.code, "assess_run_unfinished");
+  assert.match(error.message, /is not kept, because its sim crate changed while it ran/);
+});
+
+test("a failing run keeps its result, and one that fails without a result says so", async () => {
+  const cwd = await crate();
+  const failing = `echo "riptide sim failure iteration=0 seed=00ab" >&2; ${correctness("1")}; echo 00ab > "$out/failing-seed.txt"; exit 1`;
+  assert.equal(riptide(cwd, intoMain, { SIM: failing }).error.code, "sim_run_failed");
+  assert.deepEqual(readdirSync(path.join(cwd, RUNS, "main")).sort(), ["failing-seed.txt", "guided-sim-run.json", "rerun.sh"]);
+  assert.equal(riptide(cwd, ["assess", ".riptide", "--json"]).status, 0);
+  riptide(cwd, intoMain, { SIM: "exit 1" });
+  assert.equal(riptide(cwd, ["assess", ".riptide", "--json"]).error.code, "assess_run_unfinished");
+});
+
+test("a killed run's mark does not hold its folder once another process has its number", async () => {
+  const cwd = await crate();
+  const mark = path.join(cwd, RUNS, "main", MARK);
+  await stop(cwd, intoMain, "SIGKILL", started(cwd), { SIM: HANG });
+  process.kill(Number(readFileSync(pidFile(cwd), "utf8")), "SIGKILL");
+  const left = JSON.parse(await readFile(mark, "utf8"));
+  // This test's own process has the number now, as a container's process 1 does at every start.
+  const reused = { ...left, process: left.process.replace(/^\d+/, String(process.pid)) };
+  for (const taken of [reused, { ...left, process: "0" }, { ...left, process: "-1" }, { ...left, process: 1 }]) {
+    await writeFile(mark, JSON.stringify(taken));
+    assert.match(riptide(cwd, ["assess", ".riptide", "--json"]).error.next, /^rerun it with /);
+    assert.equal(riptide(cwd, intoMain, { SIM: correctness("1") }).status, 0, JSON.stringify(taken));
+    assert.equal(existsSync(mark), false);
+  }
+});
+
+test("assess and sim surface say how to go on when the run that holds a folder does not exist", async (t) => {
+  const cwd = await crate();
+  const first = spawn(process.execPath, [CLI, ...intoMain], { cwd, env: env({ SIM: "while [ ! -e go ]; do sleep 0.05; done; result 1" }), stdio: "ignore" });
+  const ended = new Promise((resolve) => first.once("close", resolve));
+  t.after(() => first.kill());
+  await until(started(cwd));
+  for (const args of [["assess", ".riptide"], ["sim", "surface", `${RUNS}/main`]]) {
+    const { error } = riptide(cwd, [...args, "--json"]);
+    assert.match(error.message, new RegExp(`still running \\(process ${first.pid}\\)`));
+    assert.match(error.next, /wait for .*; if no such run exists, delete \S*sim\/artifacts\/main\/run-unfinished\.json/);
+  }
+  await writeFile(path.join(cwd, ".riptide", "sim", "go"), "");
+  assert.equal(await ended, 0);
+});
+
+test("a stopped run is not hidden by an earlier surface, nor by a link to its folder", async () => {
+  const cwd = await workspace();
+  await deliver(cwd, "001");
+  assert.equal(riptide(cwd, ["assess", ".riptide", "--json"]).status, 0);
+  const stopped = path.join(cwd, "stopped");
+  await mkdir(stopped);
+  await writeFile(path.join(stopped, MARK), JSON.stringify({ schema_version: "run-unfinished.v1", process: null, ended: "was stopped by SIGTERM" }));
+  await symlink(stopped, path.join(cwd, RUNS, "linked"));
+  const { error } = riptide(cwd, ["assess", ".riptide", "--json"]);
+  assert.equal(error.code, "assess_run_unfinished");
+  assert.match(error.message, /sim\/artifacts\/linked was stopped by SIGTERM/);
+});
+
 test("what a killed sim run leaves is removed by the next one, and its folder says it was killed", async () => {
   const cwd = await crate();
   for (const args of [["--out", "out"], []]) {

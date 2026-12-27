@@ -531,12 +531,16 @@ text output without it is a debugging aid for contributors.
   followed when the check came after one rather than the flow), its transactions grouped by tick as
   `ticks` (`init`, each flow step with its index and flow, `between` steps,
   `end`), and the verbose `log`; a failing seed is a successful replay.
-  With `--out`, `sim run` first writes `run-unfinished.json`, which keeps a
-  second run out of the directory and stays, saying how the run ended, until a
-  result is written: `assess` refuses a directory that has it instead of
-  passing over it for another run. It then removes the directory's previous run
-  and provenance and, after the run, writes `run-provenance.json` beside
-  `guided-sim-run.json`: the run's sha256, the path to the crate, its
+  With `--out`, `sim run` first writes `run-unfinished.json`, naming its
+  process, and removes the directory's previous run and provenance. The runner
+  writes to a temporary folder in the crate's `target`; once it has ended, and
+  if it exited 0 the crate is seen unchanged, the command puts `guided-sim-run.json` and
+  `run-provenance.json` in the directory and removes `run-unfinished.json`.
+  Until then that file keeps a second run out, or says how the run ended, and
+  `assess` refuses the directory, and a Workspace that holds it, instead of
+  passing over it for another run or an earlier surface. A run started in
+  another container or before a restart does not keep a new one out: whether
+  it still runs cannot be told. `run-provenance.json` records the run's sha256, the path to the crate, its
   package name and a digest of the crate's inputs (manifests, lockfile,
   toolchain, `src/` and path dependencies such as the runtime, all the way
   down, and the `[[sim.accounts]]` snapshots), and, from the dep-info cargo

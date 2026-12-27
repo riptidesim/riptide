@@ -1,19 +1,21 @@
 // `run-unfinished.json`, in a run folder from the moment `sim run --out`
-// removes the result that was there until the new one is written. It keeps a
-// second run out of the folder, and tells a reader that the folder has no
+// removes the result that was there until the new one is in its place. It keeps
+// a second run out of the folder, and tells a reader that the folder has no
 // result because a run did not finish, not because none was started.
 
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { isRunning, makeFolder, WriteFailure, writeWhole } from "../whole-files.js";
+import { ownerPid, ownerState, thisProcess, type OwnerState } from "../process-owner.js";
+import { makeFolder, WriteFailure, writeWhole } from "../whole-files.js";
 
 export const UNFINISHED_RUN_FILE = "run-unfinished.json";
 const SCHEMA = "run-unfinished.v1";
 
 export interface UnfinishedRun {
-  /** The process still running it, or null once it ended. */
-  pid: number | null;
+  /** The process that took the folder, or null once its command said how it ended. */
+  process: string | null;
+  state: OwnerState;
   /** How it ended, when the command could say. */
   ended: string | null;
 }
@@ -26,33 +28,40 @@ export function unfinishedRun(runDir: string): UnfinishedRun | null {
   } catch {
     return null;
   }
-  let value: { pid?: unknown; ended?: unknown } = {};
+  let value: { process?: unknown; ended?: unknown } = {};
   try {
     value = (JSON.parse(text) ?? {}) as typeof value;
   } catch {
     // Killed while writing this file: unfinished all the same.
   }
+  const owner = typeof value.process === "string" ? value.process : null;
   return {
-    pid: typeof value.pid === "number" && isRunning(value.pid) ? value.pid : null,
+    process: owner,
+    state: owner === null ? "ended" : ownerState(owner),
     ended: typeof value.ended === "string" ? value.ended : null
   };
 }
 
 /** `is still running (process 41)`, `was stopped by SIGTERM`: what to say about it. */
 export function describeUnfinished(run: UnfinishedRun): string {
-  if (run.pid !== null) return `is still running (process ${run.pid})`;
+  if (run.state === "running") return `is still running (process ${ownerPid(run.process!)})`;
+  if (run.state === "elsewhere") return "was started in another container or before a restart, and has not written its result";
   return run.ended ?? "was killed before it wrote its result";
 }
 
-/** Take `runDir` for this process, or return the run that has it. */
+/** What to do about a run still running in `runDir`, and the way out if there is none. */
+export function waitForRun(runDir: string, then: string): string {
+  return `wait for it to finish, then ${then}; if no such run exists, delete ${path.join(runDir, UNFINISHED_RUN_FILE)}`;
+}
+
+/** Take `runDir` for this process, or return the run still running there. */
 export function claimRunFolder(runDir: string): UnfinishedRun | null {
   const file = path.join(runDir, UNFINISHED_RUN_FILE);
-  const claim = record({ pid: process.pid, ended: null });
   makeFolder(runDir);
   try {
-    // An ended run's record gives way; a running one's does not.
-    if (unfinishedRun(runDir)?.pid === null) rmSync(file, { force: true });
-    writeFileSync(file, claim, { flag: "wx" });
+    const there = unfinishedRun(runDir);
+    if (there && there.state !== "running") rmSync(file, { force: true });
+    writeFileSync(file, record(thisProcess(), null), { flag: "wx" });
     return null;
   } catch (error) {
     const holder = (error as NodeJS.ErrnoException).code === "EEXIST" ? unfinishedRun(runDir) : null;
@@ -62,13 +71,16 @@ export function claimRunFolder(runDir: string): UnfinishedRun | null {
   }
 }
 
-/** Give `runDir` up: with its result written, or saying how the run ended without one. */
+/** Give `runDir` up: with its result in place (null), or saying how the run ended without one. */
 export function releaseRunFolder(runDir: string, ended: string | null): void {
+  // Taken over from another container: the mark is that run's now.
+  const holder = unfinishedRun(runDir)?.process;
+  if (holder && holder !== thisProcess()) return;
   const file = path.join(runDir, UNFINISHED_RUN_FILE);
   if (ended === null) rmSync(file, { force: true });
-  else writeWhole(file, record({ pid: null, ended }));
+  else writeWhole(file, record(null, ended));
 }
 
-function record(run: UnfinishedRun): string {
-  return `${JSON.stringify({ schema_version: SCHEMA, ...run }, null, 2)}\n`;
+function record(owner: string | null, ended: string | null): string {
+  return `${JSON.stringify({ schema_version: SCHEMA, process: owner, ended }, null, 2)}\n`;
 }

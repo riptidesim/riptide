@@ -38,7 +38,7 @@ import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js"
 import { compareCodePoints } from "../compare.js";
 import { valueOutcomes, type ValueOutcomes } from "../campaign/value-outcomes.js";
 import { changedGenerationInputs } from "../sim/generated-from.js";
-import { describeUnfinished, unfinishedRun } from "../sim/unfinished-run.js";
+import { describeUnfinished, unfinishedRun, waitForRun } from "../sim/unfinished-run.js";
 import { changedRunFile, crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
 
 /**
@@ -1060,6 +1060,7 @@ export async function ingestAssessmentWorkspace(
 ): Promise<AssessmentModel> {
   const root = path.resolve(options.campaignRoot);
   refuseUnfinishedRun(root, options.campaignRootLabel ?? options.campaignRoot);
+  await refuseUnfinishedRuns(root, options.campaignRootLabel ?? options.campaignRoot);
   if (await fileExists(path.join(root, CAMPAIGN_SUMMARY_FILE))) {
     return ingestAssessment(options);
   }
@@ -1132,8 +1133,6 @@ async function ingestGuidedSimEvidence(root: string, label: string): Promise<Ass
   const candidates: Array<{ label: string; relPath: string; doc: GuidedSimRunDocument; sha256: string }> = [];
   for (const entry of [...entries].sort((a, b) => compareCodePoints(a.name, b.name))) {
     if (!entry.isDirectory()) continue;
-    // Leaving it out would assess another run as if it were the latest.
-    refuseUnfinishedRun(path.join(artifactsDir, entry.name), path.posix.join(label.split(path.sep).join("/"), "sim", "artifacts", entry.name));
     const filePath = path.join(artifactsDir, entry.name, GUIDED_SIM_FILE);
     let raw: string;
     try {
@@ -1165,15 +1164,26 @@ async function ingestGuidedSimEvidence(root: string, label: string): Promise<Ass
   });
 }
 
+/**
+ * Refuse a workspace with an unfinished run in it: leaving that run out would
+ * assess another one, or a surface built earlier, as if it were the latest.
+ */
+async function refuseUnfinishedRuns(root: string, label: string): Promise<void> {
+  const names = await readdir(path.join(root, SIM_ARTIFACTS_DIR)).catch(() => []);
+  for (const name of names.sort(compareCodePoints)) {
+    refuseUnfinishedRun(path.join(root, SIM_ARTIFACTS_DIR, name), path.posix.join(label.split(path.sep).join("/"), "sim", "artifacts", name));
+  }
+}
+
 /** Refuse a folder whose result was removed for a run that has not written its own. */
 function refuseUnfinishedRun(runDir: string, label: string): void {
   const run = unfinishedRun(runDir);
   if (run === null) return;
   throw new AssessmentIngestError(
     `the run in ${label} ${describeUnfinished(run)}, so that folder has no result to assess.`,
-    run.pid === null
+    run.state !== "running"
       ? `rerun it with \`riptide sim run <sim-dir> --out ${label} --json\`, or delete ${label} to assess without it, then rerun \`riptide assess --json\``
-      : "wait for it to finish, then rerun `riptide assess --json`",
+      : waitForRun(label, "rerun `riptide assess --json`"),
     "assess_run_unfinished"
   );
 }

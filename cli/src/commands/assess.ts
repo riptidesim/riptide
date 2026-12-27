@@ -5,7 +5,7 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -57,7 +57,7 @@ import {
 } from "../contract/index.js";
 import { renderCliError } from "../errors/render.js";
 import { onInterrupt, type Interrupt } from "../interrupt.js";
-import { isRunning, makeFolder, WriteFailure, writeAllWhole, writeWhole } from "../whole-files.js";
+import { makeFolder, temporaryFolder, WriteFailure, writeAllWhole, writeWhole } from "../whole-files.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -658,13 +658,8 @@ class PdfFailure extends Error {
 
 /** A folder beside the PDF, where every browser may read, named after this process so a later one can remove it if this one is killed. */
 function pdfFolder(outDir: string): string {
-  const start = ".riptide-pdf-";
-  for (const name of readdirSync(outDir)) {
-    const owner = name.startsWith(start) ? Number(name.slice(start.length).split("-")[0]) : NaN;
-    if (owner > 0 && !isRunning(owner)) rmSync(path.join(outDir, name), { recursive: true, force: true });
-  }
   try {
-    return mkdtempSync(path.join(outDir, `${start}${process.pid}-`));
+    return temporaryFolder(outDir, ".riptide-pdf-");
   } catch (error) {
     throw new WriteFailure(path.join(outDir, "assessment.pdf"), error);
   }
