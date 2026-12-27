@@ -10,6 +10,7 @@ use serde::Serialize;
 use solana_sdk::pubkey::Pubkey;
 
 use crate::{
+    files::write_whole,
     firing::{FiringCheck, FiringCheckOutcome, FiringCheckReport, FiringResult},
     rng::{seed_from_hex, seed_to_hex},
     world::{LoadedProgram, LoadedSnapshot},
@@ -1206,9 +1207,9 @@ fn write_run_artifact(out_dir: &PathBuf, artifact: &GuidedSimRunArtifact) -> Res
         )
     })?;
     let artifact_path = out_dir.join("guided-sim-run.json");
-    fs::write(
+    write_whole(
         &artifact_path,
-        serde_json::to_vec_pretty(artifact).expect("guided sim artifact serializes"),
+        &serde_json::to_vec_pretty(artifact).expect("guided sim artifact serializes"),
     )
     .map_err(|error| {
         anyhow!(
@@ -1239,9 +1240,9 @@ fn write_run_artifact_file(path: &PathBuf, artifact: &GuidedSimRunArtifact) -> R
             )
         })?;
     }
-    fs::write(
+    write_whole(
         path,
-        serde_json::to_vec_pretty(artifact).expect("guided sim artifact serializes"),
+        &serde_json::to_vec_pretty(artifact).expect("guided sim artifact serializes"),
     )
     .map_err(|error| anyhow!("write guided sim artifact {}: {error}", path.display()))
 }

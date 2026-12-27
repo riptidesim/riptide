@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
@@ -30,6 +30,7 @@ import {
   type PositiveControlConfig
 } from "./honesty-gates.js";
 import { compareCodePoints } from "../compare.js";
+import { makeFolder, writeAllWhole } from "../whole-files.js";
 import { sweepFailures, type SimManifestFinding } from "./manifest.js";
 import type { RunFile, RunProgram, SummaryProvenance } from "./provenance.js";
 import type { AnyPriceBreak, AnyPriceCall, AnyPriceLanded } from "./slippage-limits.js";
@@ -1045,18 +1046,13 @@ export async function emitCartographyRoot(
   artifacts: CartographyArtifacts,
   outDir: string
 ): Promise<string> {
-  await mkdir(outDir, { recursive: true });
-  await writeFile(
-    path.join(outDir, CAMPAIGN_SUMMARY_FILE),
-    canonicalJson(artifacts.campaignSummary as unknown as Parameters<typeof canonicalJson>[0]),
-    "utf8"
-  );
-  await writeFile(path.join(outDir, RISK_SURFACE_FILE), artifacts.riskSurfaceJson, "utf8");
-  await writeFile(
-    path.join(outDir, RETENTION_MANIFEST_FILE),
-    canonicalJson(artifacts.retentionManifest as unknown as Parameters<typeof canonicalJson>[0]),
-    "utf8"
-  );
+  const canonical = (value: unknown) => canonicalJson(value as Parameters<typeof canonicalJson>[0]);
+  makeFolder(outDir);
+  writeAllWhole([
+    [path.join(outDir, RETENTION_MANIFEST_FILE), canonical(artifacts.retentionManifest)],
+    [path.join(outDir, RISK_SURFACE_FILE), artifacts.riskSurfaceJson],
+    [path.join(outDir, CAMPAIGN_SUMMARY_FILE), canonical(artifacts.campaignSummary)]
+  ]);
   return outDir;
 }
 

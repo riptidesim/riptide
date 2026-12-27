@@ -324,6 +324,19 @@ runner follows one IO contract, defined in `cli/src/contract/`:
   }
   ```
 
+- **Whole files.** An output is written beside its place and renamed into it
+  (`cli/src/whole-files.ts`; `files.rs` in the runtime), and files that belong
+  together are all on disk before the first is renamed. A kill or a full disk
+  leaves the earlier file, or none. A file that could not be written is
+  `<command>_write_failed`, exit 2, and `next` says whether to free space or
+  change the folder.
+- **Interrupts.** `sim run`, `sim debug` and the PDF step of `assess` stop the
+  processes they started on SIGINT, SIGTERM or SIGHUP, remove their temporary
+  folder, say on stderr where they had got to, and end with that signal; stdout
+  stays empty. SIGKILL allows none of that: the next run removes the folder,
+  and the sim ends at its next iteration, when it can no longer print. Nothing
+  resumes a run.
+
 These commands are on the envelope. The Skill always passes `--json`; the
 text output without it is a debugging aid for contributors.
 
@@ -390,7 +403,10 @@ text output without it is a debugging aid for contributors.
   `assessment-context.json`: an Assessment is never overwritten, so the
   rerun renders into a new directory beside it), `assess_out_not_latest`
   (the `--out` directory sorts before an Assessment already beside it, which
-  would break the Delta's pairing by name), `assess_failed`.
+  would break the Delta's pairing by name), `assess_run_unfinished` (a run
+  folder holds `run-unfinished.json`), `assess_pdf_failed` (the browser printed
+  no PDF; the Assessment itself is written), `assess_write_failed`,
+  `assess_failed`.
 - **`delta <previous-dir> <current-dir>`**: the deterministic comparison of
   two Assessments of the same declared region, read from both Engine Outputs
   and Assessment Contexts. The region is the Depth plus the swept axes,
@@ -437,7 +453,7 @@ text output without it is a debugging aid for contributors.
   `delta_breach_not_judged_before`, `delta_breach_not_judged`,
   `delta_arguments_invalid`, `delta_assessment_invalid` (with every problem
   as `data.problems`, including `delta_engine_output_unsupported`), `delta_region_mismatch` (with both regions),
-  `delta_failed`.
+  `delta_write_failed`, `delta_failed`.
 - **`validate`**: the gate the Skill runs on whatever it delivers. It
   recognises the output from the one agent-written file in the directory.
   It reads only, except that `--html` writes `assessment.html` or
@@ -500,7 +516,8 @@ text output without it is a debugging aid for contributors.
   `validate_output_schema_invalid`, `validate_report_missing`,
   `validate_report_section_missing`, `validate_report_section_order`,
   `validate_report_engine_output_unlinked`, `validate_report_gap_unnamed`,
-  `validate_report_risk_surface`, `validate_failed`.
+  `validate_report_risk_surface`, `validate_write_failed` (the gate passed and
+  `--html` could not write the page), `validate_failed`.
 
 - **`sim generate`**: `data` names the crate, adapter, IDL and manifests,
   and carries the `setup-gaps.json` report as `setup_gaps`.
@@ -552,9 +569,17 @@ text output without it is a debugging aid for contributors.
   followed when the check came after one rather than the flow), its transactions grouped by tick as
   `ticks` (`init`, each flow step with its index and flow, `between` steps,
   `end`), and the verbose `log`; a failing seed is a successful replay.
-  With `--out`, `sim run` first removes the directory's previous run and
-  provenance, then, after the run, writes `run-provenance.json` beside
-  `guided-sim-run.json`: the run's sha256, the path to the crate, its
+  With `--out`, `sim run` first writes `run-unfinished.json`, naming its
+  process, and removes the directory's previous run and provenance. The runner
+  writes to a temporary folder in the crate's `target`, or in the directory
+  itself when the crate is read-only; once it has ended, and
+  if it exited 0 the crate is seen unchanged, the command puts `guided-sim-run.json` and
+  `run-provenance.json` in the directory and removes `run-unfinished.json`.
+  Until then that file keeps a second run out, or says how the run ended, and
+  `assess` refuses the directory, and a Workspace that holds it, instead of
+  passing over it for another run or an earlier surface. A run started in
+  another container or before a restart does not keep a new one out: whether
+  it still runs cannot be told. `run-provenance.json` records the run's sha256, the path to the crate, its
   package name and a digest of the crate's inputs (manifests, lockfile,
   toolchain, `src/` and path dependencies such as the runtime, all the way
   down, and the `[[sim.accounts]]` snapshots), and, from the dep-info cargo
@@ -574,7 +599,11 @@ text output without it is a debugging aid for contributors.
   inputs changed while it ran), `sim_run_sources_unknown` (cargo wrote no
   dep-info for the crate's single binary, so the sources it was built from
   cannot be recorded), `sim_runner_failed` (the runner stopped
-  before any iteration failed), `sim_cargo_unavailable`.
+  before any iteration failed), `sim_runner_killed` (a signal ended it, exit
+  128 plus its number), `sim_run_result_missing` (it exited 0 and wrote no
+  whole run document), `sim_run_out_busy` (another run is writing to `--out`),
+  `sim_run_write_failed`, `sim_run_unexpected_error`, `sim_cargo_unavailable`
+  (no cargo, or no toolchain behind it).
 - **`sim run --firing-check`**: instead of the simulation, runs init and
   the flows on one seed, then, per invariant the sim's `#[violations]`
   method declares (`src/violations.rs`), injects its violation and runs the
@@ -600,7 +629,7 @@ text output without it is a debugging aid for contributors.
   was written), `sim_surface_crate_mismatch`, `sim_surface_sweep_missing`,
   `sim_sweep_invalid`, `sim_surface_run_stale` (the crate changed since the
   run), `sim_surface_axes_mismatch` (the run swept other axes than the
-  manifest declares), `sim_surface_failed`.
+  manifest declares), `sim_surface_write_failed`, `sim_surface_failed`.
 - **`sim fork`**: `data` names the address, cluster, snapshot path and
   whether the cache was reused. Failures: `sim_fork_cache_invalid`,
   `sim_fork_fetch_failed`, `sim_fork_account_not_found`, `sim_fork_failed`.
