@@ -144,7 +144,8 @@ row per P0 flow (`priority`, `flow`, `status`, `evidence_tier`, `commands`,
 `covered by guided sim`, `blocked`, `out of scope` or `not assessed`. The
 `verdict` value is one of `ready_to_send`, `needs_guided_sim`,
 `needs_campaign_tuning`, `needs_fix`, `blocked` or `unsupported`; leave it
-out to let the Engine derive it. `needs_fix` means an adversary can reach the
+out to let the Engine derive it. The Engine replaces a declared
+`ready_to_send` when an invariant broke in any run. `needs_fix` means an adversary can reach the
 region where an invariant fires, so no parameter keeps the protocol out of it. Every line must be backed
 by what ran; the input adds protocol nouns and figures, never new Breaches.
 See [`./examples/assessment-input.json`](./examples/assessment-input.json).

@@ -70,6 +70,9 @@ its repair in `next`.
 
 ### Changed
 
+- `riptide assess` no longer writes a declared `ready_to_send` when an invariant
+  broke in any run. It writes the verdict it derives instead, such as
+  `needs_campaign_tuning`.
 - `riptide init` no longer takes a stored admin's or oracle's signature for a
   persona's, so it maps fewer calls on some programs.
 - `riptide sim generate` warns when an adapter without `account_entries` fills
@@ -78,6 +81,11 @@ its repair in `next`.
 
 ### Fixed
 
+- **A run without a sweep in which an invariant broke is no longer
+  `ready_to_send`.** `assess` read only its errors and panics, in 0.13.0 too,
+  so `assessment.md` said that no accounting-invariant breach was observed. The
+  verdict is now `blocked`, and the report names the invariant and the number
+  of runs. Assess such a run again if you relied on that verdict.
 - **An interrupted run is never read as a finished one.** Ctrl-C, a kill or a
   closed terminal stops the simulation that `sim run --out` started, which used
   to keep running, and removes temporary folders. The run folder then says the

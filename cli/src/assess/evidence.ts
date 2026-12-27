@@ -7,6 +7,7 @@
 import { z } from "zod";
 
 import { ValueOutcomesSchema, type ValueOutcomes } from "../campaign/value-outcomes.js";
+import { compareCodePoints } from "../compare.js";
 import type { AssessmentContext } from "./context.js";
 import type { AssessmentModel } from "./model.js";
 import type { Evidence } from "./verdict.js";
@@ -105,12 +106,24 @@ const SingleRunSchema = z.object({ iterations: count, tx_success: count, errors:
 
 const StepChecksSchema = z.array(z.object({ invariant: z.string(), runs: count, breached_runs: count, unjudged_runs: count }));
 
+/** The parts of the Engine Output that record results; the verdict is decided from them before the rest is written. */
+export type RecordedModel = Pick<AssessmentModel, "surface" | "totals" | "scope" | "correctness" | "value_outcomes" | "tested">;
+
 /** Read what the Engine Output records, checked against itself. */
-export function engineEvidence(model: AssessmentModel): EngineEvidence {
+export function engineEvidence(model: RecordedModel): EngineEvidence {
   const evidence = model.surface === null ? singleRun(model) : sweep(model);
   // An Engine that names what it exercised and names nothing ran no test of the program.
   const nothingRan = model.scope.instructions_exercised?.length === 0 ? "no instruction of the program succeeded in any run" : null;
   return nothingRan === null ? evidence : blockAll(evidence, nothingRan);
+}
+
+/** "An invariant broke in 1 of 2 run(s): `no_bad_debt`", or null when no run counts a break. */
+export function describeBreaks(engine: EngineEvidence): string | null {
+  const { runs, of } = engine.broken;
+  if (runs === 0) return null;
+  const recorded = engine.values.flatMap((value) => [...value.results].filter(([, result]) => result.broke > 0).map(([name]) => name));
+  const names = [...new Set([...recorded, ...engine.unplaced.keys()])].sort(compareCodePoints);
+  return `An invariant broke in ${runs} of ${of} run(s)${names.length > 0 ? `: ${names.map((name) => `\`${name}\``).join(", ")}` : ""}`;
 }
 
 /** One invariant at one tested value, ready to be judged. */
@@ -151,7 +164,7 @@ export function evidenceFor(
 // A sweep
 // ---------------------------------------------------------------------------
 
-function sweep(model: AssessmentModel): EngineEvidence {
+function sweep(model: RecordedModel): EngineEvidence {
   const parsed = SurfaceSchema.safeParse(model.surface);
   const grid = parsed.success ? gridOf(parsed.data) : null;
   if (!parsed.success || grid === null) {
@@ -310,7 +323,7 @@ function failedRuns(cell: Surface["cells"][number]): number {
 // A run without a sweep
 // ---------------------------------------------------------------------------
 
-function singleRun(model: AssessmentModel): EngineEvidence {
+function singleRun(model: RecordedModel): EngineEvidence {
   const run = SingleRunSchema.safeParse(model.correctness?.guided_sim);
   const steps = StepChecksSchema.safeParse(model.scope.step_checks ?? []);
   if (!run.success || !steps.success) {
@@ -462,7 +475,7 @@ function quiet(label: string, coordinate: Record<string, number> | null, runs: n
 }
 
 /** A record that cannot be read places no break, but the counts beside it still say whether there was one. */
-function unreadable(what: "the sweep" | "the run", label: string, model: AssessmentModel): EngineEvidence {
+function unreadable(what: "the sweep" | "the run", label: string, model: RecordedModel): EngineEvidence {
   const totals = TotalsSchema.safeParse(model.totals);
   const steps = StepChecksSchema.safeParse(model.scope.step_checks ?? []);
   const unplaced = unplacedBreaks(steps);
@@ -489,7 +502,7 @@ function unreadable(what: "the sweep" | "the run", label: string, model: Assessm
 }
 
 /** Runs the totals count as broken; 0 when they do not say. */
-function brokenTotal(model: AssessmentModel): number {
+function brokenTotal(model: RecordedModel): number {
   const total = BrokenTotalSchema.safeParse(model.totals);
   return total.success ? total.data.invariant_failed_runs : 0;
 }

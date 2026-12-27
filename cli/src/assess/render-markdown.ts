@@ -14,6 +14,7 @@ import type {
   AssessmentSimulation,
   CoverageStatus
 } from "./model.js";
+import { describeBreaks, engineEvidence } from "./evidence.js";
 
 /**
  * render-markdown.ts — the byte-deterministic assessment markdown renderer (R2).
@@ -305,7 +306,7 @@ function renderCoverageLimits(
   );
 
   renderCoverageLimitsProbed(model, lines);
-  renderCoverageLimitsHotRegions(model.coverage_statement.hot_regions, lines);
+  renderCoverageLimitsHotRegions(model.coverage_statement.hot_regions, describeBreaks(engineEvidence(model)), lines);
   renderCoverageLimitsNoSignal(model.coverage_statement.flat_no_signal_regions, lines);
   renderCoverageLimitsGaps(model.coverage_statement.blocked, narrative, lines);
 }
@@ -371,11 +372,13 @@ function renderCoverageLimitsProbed(model: AssessmentModel, lines: string[]): vo
   lines.push("");
 }
 
-function renderCoverageLimitsHotRegions(regions: AssessmentHotRegion[], lines: string[]): void {
+function renderCoverageLimitsHotRegions(regions: AssessmentHotRegion[], breaks: string | null, lines: string[]): void {
   lines.push("### Hot regions", "");
   if (regions.length === 0) {
     lines.push(
-      "No hot region was recorded by the coverage statement for the assessed inputs.",
+      breaks === null
+        ? "No hot region was recorded by the coverage statement for the assessed inputs."
+        : `${breaks}. No region is recorded for it.`,
       ""
     );
     return;
@@ -565,6 +568,7 @@ function renderSurfaceSection(model: AssessmentModel, lines: string[]): void {
     lines.push(renderRiskSurfaceNarrative(model.surface).trimEnd(), "");
     return;
   }
+  const broke = engineEvidence(model).broken.runs > 0;
   // Surface-less (correctness) shape: degrade honestly (R3.1). State why there is
   // no heatmap rather than rendering an empty widget; the coverage matrix and
   // findings/non-findings below carry the report.
@@ -577,7 +581,7 @@ function renderSurfaceSection(model: AssessmentModel, lines: string[]): void {
     ""
   );
   lines.push(
-    "The evidence is invalid-action rejection plus accounting-invariant holds, exercised by guided simulation. The " +
+    `The evidence is invalid-action rejection plus accounting-invariant ${broke ? "checks" : "holds"}, exercised by guided simulation. The ` +
       "Coverage Matrix, Findings/Non-Findings, and Reproduction sections carry this report in place of a heatmap.",
     ""
   );

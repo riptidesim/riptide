@@ -36,6 +36,7 @@ import {
 } from "./protocol-settings.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 import { compareCodePoints } from "../compare.js";
+import { describeBreaks, engineEvidence, type RecordedModel } from "./evidence.js";
 import { valueOutcomes, type ValueOutcomes } from "../campaign/value-outcomes.js";
 import { changedGenerationInputs } from "../sim/generated-from.js";
 import type { AnyPriceLanded } from "../sim/slippage-limits.js";
@@ -1464,9 +1465,19 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
   const campaign = resolveCampaignReference(summary);
   const totals = resolveTotals(summary);
   const highlights = surfaceHighlights(surface);
-  const verdict = withoutUnprovenSend(summary, resolveVerdict(summary, surface, highlights, inputs.verdict));
   const riskPlan = resolveRiskPlan(summary, inputs.riskPlan);
   const scope = resolveScope(summary, surface, riskPlan);
+  const results = {
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_value_outcomes
+      ? { value_outcomes: summary.guided_sim_value_outcomes }
+      : {}),
+    ...testedBlock(summary)
+  };
+  const verdict = withoutBrokenSend(
+    { surface, totals, scope, ...results },
+    withoutUnprovenSend(summary, resolveVerdict(summary, surface, highlights, inputs.verdict)),
+    () => resolveVerdict(summary, surface, highlights, undefined)
+  );
   const coverage = inputs.coverage
     ? sortCoverageRows(inputs.coverage)
     : deriveCoverageRows(summary, riskPlan, input.campaignRootLabel);
@@ -1505,10 +1516,7 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
     ...(isGuidedSimDerived(summary) && summary.execution_honesty
       ? { execution_honesty: summary.execution_honesty }
       : {}),
-    ...(isGuidedSimDerived(summary) && summary.guided_sim_value_outcomes
-      ? { value_outcomes: summary.guided_sim_value_outcomes }
-      : {}),
-    ...testedBlock(summary),
+    ...results,
     reproduction,
     claim_boundary: ASSESSMENT_CLAIM_BOUNDARY
   };
@@ -1710,13 +1718,16 @@ export function buildCorrectnessAssessmentModel(
   const inputs = input.inputs ?? {};
   const evidence = normalizeCorrectnessEvidence(input.evidence);
   const protocol = resolveCorrectnessProtocol(input.protocolName, inputs.protocol, input.assessmentDateFallback);
-  const verdict = resolveCorrectnessVerdict(evidence, inputs.verdict);
   const riskPlan = resolveCorrectnessRiskPlan(evidence, inputs.riskPlan);
   const scope = resolveCorrectnessScope(evidence, riskPlan);
+  const results: RecordedModel = { surface: null, totals: null, correctness: evidence, scope };
+  const breaks = describeBreaks(engineEvidence(results));
+  if (breaks !== null && !nonEmpty(inputs.riskPlan?.target_claim)) riskPlan.target_claim = BROKEN_CORRECTNESS_CLAIM;
+  const verdict = withoutBrokenSend(results, resolveCorrectnessVerdict(evidence, inputs.verdict));
   const coverage = inputs.coverage
     ? sortCoverageRows(inputs.coverage)
     : deriveCorrectnessCoverageRows(input.campaignRootLabel, evidence, riskPlan);
-  const simulations = inputs.simulations ?? deriveCorrectnessSimulations(input.campaignRootLabel, evidence);
+  const simulations = inputs.simulations ?? deriveCorrectnessSimulations(input.campaignRootLabel, evidence, breaks);
   const reproduction = resolveCorrectnessReproduction(
     input.campaignRootLabel,
     evidence,
@@ -1826,6 +1837,11 @@ function resolveCorrectnessVerdict(
   };
 }
 
+/** The default claim where an invariant broke: it says what was looked at, and the finding says what broke. */
+const BROKEN_CORRECTNESS_CLAIM =
+  "Bounded correctness claim: the result covers only the assessed guided-sim flows under the declared, fixed-seed inputs, " +
+  "and an invariant broke in them.";
+
 function resolveCorrectnessRiskPlan(
   evidence: AssessmentCorrectnessEvidence,
   overrides: AssessmentInputs["riskPlan"]
@@ -1882,7 +1898,8 @@ function resolveCorrectnessScope(
 
 function deriveCorrectnessSimulations(
   campaignRootLabel: string,
-  evidence: AssessmentCorrectnessEvidence
+  evidence: AssessmentCorrectnessEvidence,
+  breaks: string | null
 ): AssessmentSimulation[] {
   const gs = evidence.guided_sim;
   if (!gs) return [];
@@ -1900,7 +1917,7 @@ function deriveCorrectnessSimulations(
       // Concise command; the evidence path lives in the Retained-evidence column
       // rather than being duplicated inline (R3.1/R3.2).
       command: "riptide sim run (guided)",
-      result,
+      result: breaks === null ? result : `${breaks}; ${result}`,
       retained_evidence: guidedSimPath,
       hashes: gs.sha256 ? [`guided-sim-run.json sha256 ${gs.sha256}`] : [],
       notes: `Status ${gs.status} over ${gs.iterations} iteration(s).`
@@ -2561,6 +2578,24 @@ function withoutUnprovenSend(summary: CampaignSummaryJson, verdict: AssessmentVe
       "sources that produced it. Rerun `riptide sim run <crate> --out <run> --json` and `riptide sim surface <run> " +
       "--out <dir> --json`, then assess again."
   };
+}
+
+/**
+ * An Assessment in which any run counts a break is never ready to send,
+ * whether the verdict was derived or declared: a declared one gives way to the
+ * derived one, and that to `blocked` where it did not see the break.
+ */
+function withoutBrokenSend(
+  results: RecordedModel,
+  verdict: AssessmentVerdictBlock,
+  derive: () => AssessmentVerdictBlock = () => verdict
+): AssessmentVerdictBlock {
+  if (verdict.value !== "ready_to_send") return verdict;
+  const breaks = describeBreaks(engineEvidence(results));
+  if (breaks === null) return verdict;
+  const derived = verdict.source === "declared" ? derive() : verdict;
+  if (derived.value !== "ready_to_send") return derived;
+  return { value: "blocked", source: "derived", rationale: `${breaks}. Resolve it before this can be sent.` };
 }
 
 /**
