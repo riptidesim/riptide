@@ -38,6 +38,7 @@ import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js"
 import { compareCodePoints } from "../compare.js";
 import { valueOutcomes, type ValueOutcomes } from "../campaign/value-outcomes.js";
 import { changedGenerationInputs } from "../sim/generated-from.js";
+import { describeUnfinished, unfinishedRun } from "../sim/unfinished-run.js";
 import { changedRunFile, crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
 
 /**
@@ -886,7 +887,8 @@ export type AssessmentIngestErrorCode =
   | "assess_artifacts_inconsistent"
   | "assess_surface_digest_mismatch"
   | "assess_honesty_gates_blocked"
-  | "assess_artifacts_drifted";
+  | "assess_artifacts_drifted"
+  | "assess_run_unfinished";
 
 export class AssessmentIngestError extends Error {
   /** A short, actionable next step rendered after the message. */
@@ -1057,6 +1059,7 @@ export async function ingestAssessmentWorkspace(
   options: IngestAssessmentOptions
 ): Promise<AssessmentModel> {
   const root = path.resolve(options.campaignRoot);
+  refuseUnfinishedRun(root, options.campaignRootLabel ?? options.campaignRoot);
   if (await fileExists(path.join(root, CAMPAIGN_SUMMARY_FILE))) {
     return ingestAssessment(options);
   }
@@ -1129,6 +1132,8 @@ async function ingestGuidedSimEvidence(root: string, label: string): Promise<Ass
   const candidates: Array<{ label: string; relPath: string; doc: GuidedSimRunDocument; sha256: string }> = [];
   for (const entry of [...entries].sort((a, b) => compareCodePoints(a.name, b.name))) {
     if (!entry.isDirectory()) continue;
+    // Leaving it out would assess another run as if it were the latest.
+    refuseUnfinishedRun(path.join(artifactsDir, entry.name), path.posix.join(label.split(path.sep).join("/"), "sim", "artifacts", entry.name));
     const filePath = path.join(artifactsDir, entry.name, GUIDED_SIM_FILE);
     let raw: string;
     try {
@@ -1136,7 +1141,11 @@ async function ingestGuidedSimEvidence(root: string, label: string): Promise<Ass
     } catch {
       continue;
     }
-    const doc = parseJson<GuidedSimRunDocument>(raw, GUIDED_SIM_FILE);
+    const doc = parseJson<GuidedSimRunDocument>(
+      raw,
+      path.posix.join(label.split(path.sep).join("/"), "sim", "artifacts", entry.name, GUIDED_SIM_FILE),
+      "The run that wrote it was cut short: rerun it with `riptide sim run <sim-dir> --out <that folder> --json`, or delete that folder, then assess again."
+    );
     if (isSweepRun(doc)) await refuseSweepAsRun(label, path.join(artifactsDir, entry.name), entry.name);
     validateGuidedSimRun(doc, entry.name);
     candidates.push({
@@ -1154,6 +1163,19 @@ async function ingestGuidedSimEvidence(root: string, label: string): Promise<Ass
     path: chosen.relPath,
     sha256: chosen.sha256
   });
+}
+
+/** Refuse a folder whose result was removed for a run that has not written its own. */
+function refuseUnfinishedRun(runDir: string, label: string): void {
+  const run = unfinishedRun(runDir);
+  if (run === null) return;
+  throw new AssessmentIngestError(
+    `the run in ${label} ${describeUnfinished(run)}, so that folder has no result to assess.`,
+    run.pid === null
+      ? `rerun it with \`riptide sim run <sim-dir> --out ${label} --json\`, or delete ${label} to assess without it, then rerun \`riptide assess --json\``
+      : "wait for it to finish, then rerun `riptide assess --json`",
+    "assess_run_unfinished"
+  );
 }
 
 /**
@@ -3277,13 +3299,17 @@ async function readArtifact<T>(
   return parseJson<T>(raw, fileLabel);
 }
 
-function parseJson<T>(raw: string, fileLabel: string): T {
+function parseJson<T>(
+  raw: string,
+  fileLabel: string,
+  hint = "Regenerate the campaign artifacts; assessment ingestion does not repair malformed JSON."
+): T {
   try {
     return JSON.parse(raw) as T;
   } catch (err) {
     throw new AssessmentIngestError(
       `${fileLabel} is not valid JSON: ${errMessage(err)}.`,
-      "Regenerate the campaign artifacts; assessment ingestion does not repair malformed JSON.",
+      hint,
       "assess_artifact_malformed"
     );
   }

@@ -5,10 +5,10 @@
 // setup piece comes back as the error shape with a `next` action naming
 // the repair. Without `--json` the human output is unchanged.
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
-import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import chalk from "chalk";
@@ -59,6 +59,9 @@ import {
   RUN_PROVENANCE_SCHEMA,
   type RunProvenance
 } from "../sim/provenance.js";
+import { claimRunFolder, describeUnfinished, releaseRunFolder, unfinishedRun, UNFINISHED_RUN_FILE } from "../sim/unfinished-run.js";
+import { onInterrupt, signalExit, type Interrupt } from "../interrupt.js";
+import { isRunning, makeFolder, WriteFailure, writeWhole } from "../whole-files.js";
 import { sha256Hex } from "../state-pack/json.js";
 import {
   readMetricsFile,
@@ -222,7 +225,11 @@ class SimCommandError extends Error {
   }
 }
 
-function commandFailure(err: unknown, fallback: Omit<CommandError, "message">): CommandError {
+function commandFailure(command: string, err: unknown, fallback: Omit<CommandError, "message">): CommandError {
+  if (err instanceof WriteFailure) {
+    const name = command.replace(" ", "_");
+    return { code: `${name}_write_failed`, message: err.message, next: `${err.next}, then rerun \`riptide ${command}\`` };
+  }
   if (err instanceof SimCommandError || err instanceof SimGenerateError || err instanceof SweepConfigError) {
     return { code: err.code, message: oneLineMessage(err.message), next: err.next };
   }
@@ -239,9 +246,10 @@ function reportCaughtFailure(
   humanPrefix = "riptide sim"
 ): number {
   if (json) {
-    stdout(renderEnvelope(errorEnvelope(command, commandFailure(err, fallback))));
+    stdout(renderEnvelope(errorEnvelope(command, commandFailure(command, err, fallback))));
   } else {
     stderr(chalk.red(`${humanPrefix}: ${errMessage(err)}\n`));
+    if (err instanceof WriteFailure) stderr(`  next: ${err.next}, then rerun\n`);
   }
   return 2;
 }
@@ -551,10 +559,11 @@ export async function runSimSurface(
     const simArg = path.relative(baseCwd, simDir) || ".";
     const rerunSweep = `rerun the sweep with \`riptide sim run ${simArg} --out ${runArg} --json\`, then rerun sim surface`;
     if (!existsSync(runFile)) {
+      const unfinished = unfinishedRun(runDir);
       throw new SimCommandError(
-        `guided-sim run artifact not found at ${runFile}`,
+        `guided-sim run artifact not found at ${runFile}` + (unfinished ? `: the run there ${describeUnfinished(unfinished)}` : ""),
         "sim_surface_run_not_found",
-        `run the sweep first: \`riptide sim run ${simArg} --out ${runPath} --json\``
+        `${unfinished?.pid ? "wait for that run, then rerun sim surface" : `run the sweep first: \`riptide sim run ${simArg} --out ${runPath} --json\``}`
       );
     }
     let runDoc: GuidedSimRunDocument;
@@ -740,11 +749,38 @@ interface CargoOutcome {
   log: string;
   /** The signal that stopped it, when an interrupt did: nothing is reported for it. */
   interrupted?: NodeJS.Signals;
+  /** The signal that ended it, when this command sent none. */
+  killedBy?: NodeJS.Signals;
 }
 
-/** The exit status a process stopped by `signal` has. */
-function signalExit(signal: NodeJS.Signals): number {
-  return 128 + (signal === "SIGINT" ? 2 : 15);
+const INSTALL_RUST = "install the Rust toolchain so `cargo` and `rustc` run (see `riptide readiness . --json`), then rerun";
+
+/** What a failed build says to do: only compiler errors are repaired in the crate. */
+function buildFailure(build: CargoOutcome, command: string, simPath: string, crate: string): { error: CommandError; code: number } {
+  const rerun = `rerun \`riptide ${command} ${simPath} --json\``;
+  const toolchain = /^error: .*(?:rustup could not choose a version|toolchain '.*' is not installed|could not execute process `?'?rustc\b).*$/m.exec(build.log);
+  if (toolchain) {
+    return { error: { code: "sim_cargo_unavailable", message: `cargo has no working Rust toolchain: ${toolchain[0].slice("error: ".length)}`, next: INSTALL_RUST }, code: 2 };
+  }
+  const killed = build.killedBy ?? /\(signal: \d+, (SIG[A-Z]+)/.exec(build.log)?.[1];
+  if (killed) {
+    return {
+      error: {
+        code: "sim_build_failed",
+        message: `building the sim crate at ${crate} was killed by ${killed}`,
+        next: `the system may have run out of memory: free some, or build one file at a time with CARGO_BUILD_JOBS=1, then ${rerun}`
+      },
+      code: build.code
+    };
+  }
+  return {
+    error: {
+      code: "sim_build_failed",
+      message: `the sim crate at ${crate} failed to build (cargo exit ${build.code})`,
+      next: `fix the compiler errors in data.diagnostics (the authored code lives in ${path.join(simPath, "src")}), then ${rerun}`
+    },
+    code: build.code
+  };
 }
 
 /**
@@ -760,81 +796,91 @@ async function runCargoSim(
   options: RunOptions,
   io: ResolvedCommandIO
 ): Promise<number> {
-  // A run without --out still writes its document, to a folder removed once
-  // the run is reported: the summary, the gates and which iterations broke an
-  // invariant are read from it. It sits in the crate's target folder, beside
-  // the build, not in a shared /tmp.
-  // sim debug gets one too, so the runner never writes a [sim.metrics] file
-  // from a replay, over a run that file names.
+  const session: Session = { signal: null, children: new Set(), log: "", building: false, runDir: null, ended: "ended without writing its result" };
   let summaryOut: string | null = null;
-  if (options.firingCheck !== true && !options.out) {
-    const target = path.resolve(io.cwd, simPath, "target");
-    await mkdir(target, { recursive: true });
-    summaryOut = await mkdtemp(path.join(target, "riptide-run-"));
-  }
-  // Interrupted, the run stops its cargo and removes the folder before exiting as the signal asks.
-  const interrupt: Interrupt = { signal: null, children: new Set() };
-  const stopListening = summaryOut ? removeOnSignal(summaryOut, interrupt) : null;
-  try {
-    return await runCargoSimIn(command, simPath, options, io, summaryOut, interrupt);
-  } finally {
-    stopListening?.();
-    if (summaryOut) await rm(summaryOut, { recursive: true, force: true });
-  }
-}
-
-/**
- * One command's interrupt: the signal that stopped it, and the cargo
- * processes it started, so the interrupt stops only those. Once stopped, the
- * command starts no more cargo, reports nothing, and returns the signal's
- * exit status, so a host that survives the signal can run the next command.
- */
-interface Interrupt {
-  signal: NodeJS.Signals | null;
-  children: Set<ChildProcess>;
-}
-
-/**
- * Until the returned function is called, SIGINT or SIGTERM stops the
- * command's cargo (forcibly after 5 s), removes `dir`, and ends the process
- * with that signal. A second signal ends it at once.
- */
-function removeOnSignal(dir: string, interrupt: Interrupt): () => void {
-  const handlers = new Map<NodeJS.Signals, () => void>();
-  const remove = () => {
-    for (const [signal, handler] of handlers) process.off(signal, handler);
+  const settle = (ended: string) => {
+    if (session.runDir) releaseRunFolder(session.runDir, hasRunDocument(session.runDir) ? null : ended);
+    session.runDir = null;
+    if (summaryOut) rmSync(summaryOut, { recursive: true, force: true });
   };
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    const handler = () => {
-      remove();
-      interrupt.signal = signal;
-      void stopCargo(interrupt.children, signal).then(() => {
-        rmSync(dir, { recursive: true, force: true });
-        process.kill(process.pid, signal);
-      });
-    };
-    handlers.set(signal, handler);
-    process.once(signal, handler);
+  const stopListening = onInterrupt(session, (signal) => {
+    settle(`was stopped by ${signal}`);
+    io.stderr(
+      `riptide ${command}: stopped by ${signal} ${progress(session)}, so it reports nothing${options.out ? ` and ${options.out} holds no result` : ""}\n` +
+        "  next: rerun the command; if one iteration never ends, look for a loop with no bound in the flows and services it runs\n"
+    );
+  });
+  try {
+    // A run without --out still writes its document, to a folder removed once
+    // the run is reported: the summary, the gates and which iterations broke an
+    // invariant are read from it. It sits in the crate's target folder, beside
+    // the build, not in a shared /tmp.
+    // sim debug gets one too, so the runner never writes a [sim.metrics] file
+    // from a replay, over a run that file names.
+    if (options.firingCheck !== true && !options.out && existsSync(path.resolve(io.cwd, simPath, "Cargo.toml"))) {
+      summaryOut = temporaryRunFolder(path.resolve(io.cwd, simPath, "target"));
+    }
+    return await runCargoSimIn(command, simPath, options, io, summaryOut, session);
+  } catch (error) {
+    session.ended = "ended with an error before it wrote its result";
+    return reportCaughtFailure(
+      command,
+      error,
+      {
+        code: `${command.replace(" ", "_")}_unexpected_error`,
+        next: `check that the files of ${simPath} are readable, then rerun \`riptide ${command} ${simPath} --json\``
+      },
+      options.json,
+      io,
+      `riptide ${command}`
+    );
+  } finally {
+    stopListening();
+    // Stopped, the command returns as soon as cargo has, before the interrupt's own clean-up.
+    settle(session.signal ? `was stopped by ${session.signal}` : session.ended);
   }
-  return remove;
 }
 
-async function stopCargo(children: Set<ChildProcess>, signal: NodeJS.Signals): Promise<void> {
-  await Promise.all(
-    [...children].map(
-      (child) =>
-        new Promise<void>((resolve) => {
-          if (child.exitCode !== null || child.signalCode !== null) return resolve();
-          const force = setTimeout(() => child.kill("SIGKILL"), 5_000);
-          // exit, not close: a process cargo started may hold the pipes open after cargo is gone.
-          child.once("exit", () => {
-            clearTimeout(force);
-            resolve();
-          });
-          child.kill(signal);
-        })
-    )
-  );
+/** One command's cargo processes, and what an interrupt or a crash needs to say about them. */
+interface Session extends Interrupt {
+  /** What the cargo process running now has printed. */
+  log: string;
+  building: boolean;
+  /** The `--out` folder this run has taken and not yet settled. */
+  runDir: string | null;
+  /** How the run ended, for a folder it leaves without a result. */
+  ended: string;
+}
+
+/** Where a run that was cut short had got to; the runner names each iteration as it starts it. */
+function progress(session: Session): string {
+  if (session.building) return "while the sim crate was being built";
+  const last = [...session.log.matchAll(/^riptide sim iteration=(\d+) seed=([0-9a-f]+)/gm)].at(-1);
+  return last ? `during iteration ${last[1]} (seed ${last[2]})` : "before its first iteration";
+}
+
+/** A folder for one run's document, named after this process so a later run can remove it if this one is killed. */
+function temporaryRunFolder(target: string): string {
+  makeFolder(target);
+  for (const name of readdirSync(target)) {
+    const owner = /^riptide-run-(\d+)-/.exec(name);
+    if (owner && !isRunning(Number(owner[1]))) rmSync(path.join(target, name), { recursive: true, force: true });
+  }
+  try {
+    return mkdtempSync(path.join(target, `riptide-run-${process.pid}-`));
+  } catch (error) {
+    throw new WriteFailure(path.join(target, "riptide-run"), error);
+  }
+}
+
+/** Whether the folder holds a whole run document. */
+function hasRunDocument(runDir: string): boolean {
+  try {
+    JSON.parse(readFileSync(path.join(runDir, "guided-sim-run.json"), "utf8"));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function runCargoSimIn(
@@ -843,7 +889,7 @@ async function runCargoSimIn(
   options: RunOptions,
   io: ResolvedCommandIO,
   summaryOut: string | null,
-  interrupt: Interrupt
+  session: Session
 ): Promise<number> {
   const { stdout, stderr } = io;
   const json = options.json === true;
@@ -941,6 +987,20 @@ async function runCargoSimIn(
     if (!json) stderr(dim(`  sweep ${describeSweep(sweep)}\n`));
   }
 
+  if (provenanceDir) {
+    const holder = claimRunFolder(provenanceDir);
+    if (holder) {
+      const error = {
+        code: "sim_run_out_busy",
+        message: `another run ${describeUnfinished(holder)} and writes its result to ${options.out}`,
+        next: `wait for it, or give this run a folder of its own with --out; if no such run exists, delete ${path.join(options.out!, UNFINISHED_RUN_FILE)}`
+      };
+      if (json) return fail(error, 2, { crate: cwd });
+      stderr(chalk.red(`riptide sim: ${error.message}\n`) + `  next: ${error.next}\n`);
+      return 2;
+    }
+    session.runDir = provenanceDir;
+  }
   if (options.out) {
     await writeGuidedSimRerunScript(simPath, options, io.cwd);
   }
@@ -950,26 +1010,24 @@ async function runCargoSimIn(
   if (provenanceDir) {
     await rm(path.join(provenanceDir, RUN_PROVENANCE_FILE), { force: true });
     await rm(path.join(provenanceDir, "guided-sim-run.json"), { force: true });
+    await rm(path.join(provenanceDir, "failing-seed.txt"), { force: true });
   }
 
   const cargo = (cargoArgs: string[], human: "show" | "show-and-record" = "show") =>
-    spawnCargo(cargoArgs, cwd, io, json ? "capture" : human, interrupt);
+    spawnCargo(cargoArgs, cwd, io, json ? "capture" : human, session);
   let build: CargoOutcome;
   let run: CargoOutcome;
   try {
+    session.building = true;
     build = await cargo(["build", "--release", "--quiet"]);
+    session.building = false;
     if (build.interrupted) return signalExit(build.interrupted);
     if (build.code !== 0) {
-      if (!json) return build.code;
-      return fail(
-        {
-          code: "sim_build_failed",
-          message: `the sim crate at ${cwd} failed to build (cargo exit ${build.code})`,
-          next: `fix the compiler errors in data.diagnostics (the authored code lives in ${path.join(simPath, "src")}), then rerun \`riptide ${command} ${simPath} --json\``
-        },
-        build.code,
-        { crate: cwd, diagnostics: headLines(build.log, DIAGNOSTIC_LINES) }
-      );
+      session.ended = "ended when its sim crate failed to build";
+      const { error, code } = buildFailure(build, command, simPath, cwd);
+      if (json) return fail(error, code, { crate: cwd, diagnostics: headLines(build.log, DIAGNOSTIC_LINES) });
+      if (build.killedBy) stderr(chalk.red(`riptide sim: ${error.message}\n`) + `  next: ${error.next}\n`);
+      return code;
     }
     // The run is --locked: the lockfile the build resolved is the one it must end with.
     if (provenanceDir) {
@@ -979,18 +1037,34 @@ async function runCargoSimIn(
     run = await cargo(args, "show-and-record");
     if (run.interrupted) return signalExit(run.interrupted);
   } catch (err) {
+    session.ended = "ended because cargo could not be started";
     const message = `failed to start cargo: ${errMessage(err)}`;
-    if (json) {
-      return fail(
-        {
-          code: "sim_cargo_unavailable",
-          message,
-          next: "install the Rust toolchain so `cargo` is on PATH (see `riptide readiness . --json`), then rerun"
-        },
-        2
-      );
-    }
-    stderr(chalk.red(`riptide sim: ${message}\n`));
+    if (json) return fail({ code: "sim_cargo_unavailable", message, next: INSTALL_RUST }, 2);
+    stderr(chalk.red(`riptide sim: ${message}\n`) + `  next: ${INSTALL_RUST}\n`);
+    return 2;
+  }
+  if (run.killedBy) {
+    session.ended = `was killed by ${run.killedBy}`;
+    const error = {
+      code: "sim_runner_killed",
+      message: `the simulation was killed by ${run.killedBy} ${progress(session)}, so it wrote no result`,
+      next:
+        run.killedBy === "SIGKILL"
+          ? `the system may have run out of memory: free some, or run fewer iterations, then rerun \`riptide ${command} ${simPath} --json\``
+          : `it crashed where Rust cannot report a panic, such as a stack overflow: look for unbounded recursion in the flows that iteration ran, then rerun \`riptide ${command} ${simPath} --json\``
+    };
+    if (json) return fail(error, run.code, { crate: cwd, log_tail: tailLines(run.log, LOG_TAIL_LINES) });
+    stderr(chalk.red(`riptide sim: ${error.message}\n`) + `  next: ${error.next}\n`);
+    return run.code;
+  }
+  if (provenanceDir && run.code === 0 && !hasRunDocument(provenanceDir)) {
+    const error = {
+      code: "sim_run_result_missing",
+      message: `the sim exited as if it had finished, but wrote no complete ${path.join(options.out!, "guided-sim-run.json")}`,
+      next: `check that the crate's main.rs still ends in the riptide-sim runner and that nothing else writes to ${options.out}, then rerun \`riptide sim run ${simPath} --out ${options.out} --json\``
+    };
+    if (json) return fail(error, 2, { crate: cwd, log_tail: tailLines(run.log, LOG_TAIL_LINES) });
+    stderr(chalk.red(`riptide sim: ${error.message}\n`) + `  next: ${error.next}\n`);
     return 2;
   }
 
@@ -1133,6 +1207,11 @@ async function runCargoSimIn(
       log_tail: tailLines(run.log, LOG_TAIL_LINES),
       warnings: runWarnings
     };
+    const unwritten = /^(?:write|create) guided sim .*$/.exec(runnerError(run.log) ?? "");
+    if (unwritten) {
+      const next = `free space on that disk, or make the folder writable, then rerun \`riptide sim run ${simPath} --json\``;
+      return fail({ code: "sim_run_write_failed", message: `the run finished but its result could not be written: ${unwritten[0]}`, next }, run.code, data);
+    }
     if (!failingSeed) return fail(runnerFailure(run, command, simPath), run.code, data);
     const setup = runDir ? await setupFailure(runDir, failingSeed, cwd, simPath, options.flows) : undefined;
     if (setup) return fail(setup, run.code, data);
@@ -1484,14 +1563,16 @@ function spawnCargo(
   cwd: string,
   io: ResolvedCommandIO,
   output: "capture" | "show" | "show-and-record",
-  interrupt: Interrupt
+  session: Session
 ): Promise<CargoOutcome> {
   return new Promise((resolve, reject) => {
     // An interrupt that came while the command was still preparing starts nothing.
-    if (interrupt.signal) return resolve({ code: signalExit(interrupt.signal), log: "", interrupted: interrupt.signal });
+    if (session.signal) return resolve({ code: signalExit(session.signal), log: "", interrupted: session.signal });
     let log = "";
+    session.log = "";
     const record = (chunk: string) => {
       log += chunk;
+      session.log = log;
     };
     const handle = (show: (chunk: string) => void) =>
       output === "capture"
@@ -1507,22 +1588,23 @@ function spawnCargo(
       stdio: output === "show" && !io.injected ? "inherit" : ["ignore", "pipe", "pipe"],
       env: { ...process.env }
     });
-    interrupt.children.add(child);
+    session.children.add(child);
     child.stdout?.setEncoding("utf8").on("data", handle(io.stdout));
     child.stderr?.setEncoding("utf8").on("data", handle(io.stderr));
     child.once("error", (error) => {
-      interrupt.children.delete(child);
+      session.children.delete(child);
       reject(error);
     });
     // Stopped, it is done when cargo exits: a process cargo started may hold the pipes open after.
     child.once("exit", () => {
-      if (!interrupt.signal) return;
-      interrupt.children.delete(child);
-      resolve({ code: signalExit(interrupt.signal), log, interrupted: interrupt.signal });
+      if (!session.signal) return;
+      session.children.delete(child);
+      resolve({ code: signalExit(session.signal), log, interrupted: session.signal });
     });
-    child.once("close", (closeCode) => {
-      interrupt.children.delete(child);
-      resolve({ code: closeCode ?? 1, log, ...(interrupt.signal ? { interrupted: interrupt.signal } : {}) });
+    child.once("close", (closeCode, killedBy) => {
+      session.children.delete(child);
+      if (session.signal) return resolve({ code: signalExit(session.signal), log, interrupted: session.signal });
+      resolve(killedBy ? { code: signalExit(killedBy), log, killedBy } : { code: closeCode ?? 1, log });
     });
   });
 }
@@ -1617,7 +1699,7 @@ async function writeRunProvenance(
     inputs_sha256: await crateInputsSha256(crateDir),
     compiled
   };
-  await writeFile(path.join(runDir, RUN_PROVENANCE_FILE), `${JSON.stringify(provenance, null, 2)}\n`, "utf8");
+  writeWhole(path.join(runDir, RUN_PROVENANCE_FILE), `${JSON.stringify(provenance, null, 2)}\n`);
   return false;
 }
 
@@ -1655,7 +1737,7 @@ async function writeGuidedSimRerunScript(
 ): Promise<void> {
   if (!options.out) return;
   const outDir = path.resolve(baseCwd, options.out);
-  await mkdir(outDir, { recursive: true });
+  makeFolder(outDir);
   const parts = [
     "riptide",
     "sim",
@@ -1668,7 +1750,7 @@ async function writeGuidedSimRerunScript(
   parts.push("--out", shellQuotePath(outDir));
 
   const rerunPath = path.join(outDir, "rerun.sh");
-  await writeFile(rerunPath, `#!/bin/sh\nset -eu\n${parts.join(" ")}\n`, "utf8");
+  writeWhole(rerunPath, `#!/bin/sh\nset -eu\n${parts.join(" ")}\n`);
   await chmod(rerunPath, 0o755);
 }
 
@@ -1920,7 +2002,7 @@ async function keepMetricsFile(crateDir: string, runDir: string): Promise<{ path
   }
   try {
     await mkdir(path.dirname(target), { recursive: true });
-    await copyFile(runFile, target);
+    writeWhole(target, await readFile(runFile));
     return { path: target };
   } catch (error) {
     return {

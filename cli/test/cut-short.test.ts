@@ -1,0 +1,249 @@
+// What each command leaves and says when it is stopped half way, cannot write,
+// or finds something half written. Drives the CLI as its own process, with a
+// stand-in first on PATH in place of the Rust toolchain.
+
+import test, { after, before } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { deliver, workspace } from "./swept-workspace.js";
+
+const CLI = path.resolve(process.cwd(), "dist", "src", "index.js");
+
+let tools: string;
+
+before(async () => {
+  tools = await mkdtemp(path.join(os.tmpdir(), "riptide-stand-in-"));
+  await writeFile(
+    path.join(tools, "cargo"),
+    `#!/bin/sh
+if [ "$1" = build ]; then
+  eval "$BUILD"
+  mkdir -p target/release
+  : > target/release/stand-in
+  echo "$PWD/target/release/stand-in: $PWD/src/main.rs" > target/release/stand-in.d
+  case "$*" in *message-format=json*)
+    echo '{"reason":"compiler-artifact","executable":"'"$PWD"'/target/release/stand-in","target":{"kind":["bin"],"src_path":"'"$PWD"'/src/main.rs"}}';;
+  esac
+  exit 0
+fi
+echo $$ > sim.pid
+while [ $# -gt 0 ]; do [ "$1" = --out ] && out=$2; shift; done
+result() { mkdir -p "$out"; printf '{"status":"passed","base_seed":"%s","iterations":[],"totals":{}}' "$1" > "$out/guided-sim-run.json"; }
+eval "$SIM"
+`
+  );
+  await chmod(path.join(tools, "cargo"), 0o755);
+});
+
+after(() => rm(tools, { recursive: true, force: true }));
+
+async function crate(): Promise<string> {
+  const cwd = await workspace();
+  const sim = path.join(cwd, ".riptide", "sim");
+  await mkdir(path.join(sim, "src"), { recursive: true });
+  await writeFile(path.join(sim, "Cargo.toml"), '[package]\nname = "stand-in"\n');
+  await writeFile(path.join(sim, "src", "main.rs"), "fn main() {}\n");
+  return cwd;
+}
+
+const env = (extra: Record<string, string>) => ({ ...process.env, PATH: `${tools}:${process.env.PATH}`, FORCE_COLOR: "0", ...extra });
+
+interface Ended {
+  status: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+}
+
+function riptide(cwd: string, args: string[], extra: Record<string, string> = {}): Ended & { error: { code: string; message: string; next: string } } {
+  const { status, signal, stdout, stderr } = spawnSync(process.execPath, [CLI, ...args], { cwd, env: env(extra), encoding: "utf8" });
+  const envelope = args.includes("--json") ? JSON.parse(stdout) : {};
+  assert.equal(args.includes("--json") && envelope.ok, args.includes("--json") && status === 0, stdout);
+  return { status, signal, stdout, stderr, error: envelope.error };
+}
+
+async function until(ready: () => boolean): Promise<void> {
+  for (let waited = 0; !ready(); waited += 20) {
+    assert.ok(waited < 20_000, "it got that far");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** Start a command, and send it `signal` once `ready`. */
+async function stop(cwd: string, args: string[], signal: NodeJS.Signals, ready: (stderr: string) => boolean, extra: Record<string, string>): Promise<Ended> {
+  // An earlier run in this folder left its own.
+  await rm(pidFile(cwd), { force: true });
+  const child = spawn(process.execPath, [CLI, ...args], { cwd, env: env(extra) });
+  let [stdout, stderr] = ["", ""];
+  child.stdout.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
+  child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+  const ended = new Promise<Ended>((resolve) => child.once("close", (status, by) => resolve({ status, signal: by, stdout, stderr })));
+  await until(() => ready(stderr));
+  // The stand-in has said where it is; let the command read that.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  child.kill(signal);
+  return ended;
+}
+
+const pidFile = (cwd: string) => path.join(cwd, ".riptide", "sim", "sim.pid");
+const started = (cwd: string) => () => existsSync(pidFile(cwd)) && readFileSync(pidFile(cwd), "utf8").trim() !== "";
+
+function isAlive(file: string): boolean {
+  try {
+    process.kill(Number(readFileSync(file, "utf8")), 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function temporary(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((name) => /riptide-run-|riptide-pdf-|\.tmp$|\.pdf\.html$/.test(name));
+}
+
+const HANG = 'echo "riptide sim iteration=2 seed=00ab" >&2; exec sleep 60';
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  test(`sim run stopped by ${signal} ends its sim, removes its temporary folder and says where it was`, async () => {
+    for (const args of [["--out", "out"], [], ["--firing-check"]]) {
+      const cwd = await crate();
+      const ended = await stop(cwd, ["sim", "run", ".riptide/sim", ...args, "--json"], signal, started(cwd), { SIM: HANG });
+      assert.equal(ended.signal, signal);
+      assert.equal(ended.stdout, "", "an interrupted command reports no result");
+      assert.match(ended.stderr, new RegExp(`riptide sim run: stopped by ${signal} during iteration 2 \\(seed 00ab\\)`));
+      assert.match(ended.stderr, /\n {2}next: /);
+      assert.equal(isAlive(pidFile(cwd)), false, `no sim is left running with ${args.join(" ") || "no options"}`);
+      assert.deepEqual(temporary(cwd), []);
+    }
+  });
+}
+
+test("a run folder whose run was stopped is refused by assess and sim surface, never passed over for another run", async () => {
+  const cwd = await crate();
+  const runs = ".riptide/sim/artifacts";
+  await mkdir(path.join(cwd, runs, "smoke"), { recursive: true });
+  await writeFile(
+    path.join(cwd, runs, "smoke", "guided-sim-run.json"),
+    JSON.stringify({ status: "passed", base_seed: "1", flows_per_iteration: 1, iterations: [], totals: { iterations: 1, flows: 1, tx_success: 1, expected_errors: 0, unexpected_errors: 0, errors: 0, panics: 0 } })
+  );
+  assert.equal(riptide(cwd, ["sim", "run", ".riptide/sim", "--out", `${runs}/main`, "--json"], { SIM: "result 1" }).status, 0);
+  await stop(cwd, ["sim", "run", ".riptide/sim", "--out", `${runs}/main`], "SIGTERM", started(cwd), { SIM: HANG });
+
+  const assessed = riptide(cwd, ["assess", ".riptide", "--json"]);
+  assert.equal(assessed.status, 1);
+  assert.equal(assessed.error.code, "assess_run_unfinished");
+  assert.match(assessed.error.message, /sim\/artifacts\/main was stopped by SIGTERM/);
+  const surfaced = riptide(cwd, ["sim", "surface", `${runs}/main`, "--json"]);
+  assert.equal(surfaced.error.code, "sim_surface_run_not_found");
+  assert.match(surfaced.error.message, /was stopped by SIGTERM/);
+
+  await writeFile(path.join(cwd, runs, "main", "failing-seed.txt"), "an earlier run's");
+  assert.equal(riptide(cwd, ["sim", "run", ".riptide/sim", "--out", `${runs}/main`, "--json"], { SIM: "result 1" }).status, 0, "the folder can be run into again");
+  assert.deepEqual(readdirSync(path.join(cwd, runs, "main")).sort(), ["guided-sim-run.json", "rerun.sh", "run-provenance.json"]);
+});
+
+test("what a killed sim run leaves is removed by the next one, and its folder says it was killed", async () => {
+  const cwd = await crate();
+  for (const args of [["--out", "out"], []]) {
+    await stop(cwd, ["sim", "run", ".riptide/sim", ...args, "--json"], "SIGKILL", started(cwd), { SIM: HANG });
+    process.kill(Number(readFileSync(pidFile(cwd), "utf8")), "SIGKILL");
+  }
+  assert.match(riptide(cwd, ["assess", "out", "--json"]).error.message, /was killed before it wrote its result/);
+  assert.equal(temporary(cwd).length, 1);
+  assert.equal(riptide(cwd, ["sim", "run", ".riptide/sim", "--json"], { SIM: "result 1" }).status, 0);
+  assert.deepEqual(temporary(cwd), []);
+});
+
+test("sim run says which signal killed the simulation, and where", async () => {
+  for (const [signal, status, next] of [
+    ["SEGV", 139, /unbounded recursion/],
+    ["KILL", 137, /out of memory/]
+  ] as const) {
+    const SIM = `echo "riptide sim iteration=4 seed=00cd" >&2; kill -${signal} $$`;
+    const json = riptide(await crate(), ["sim", "run", ".riptide/sim", "--out", "out", "--json"], { SIM });
+    assert.equal(json.status, status);
+    assert.equal(json.error.code, "sim_runner_killed");
+    assert.match(json.error.message, new RegExp(`killed by SIG${signal} during iteration 4 \\(seed 00cd\\)`));
+    assert.match(json.error.next, next);
+    const human = riptide(await crate(), ["sim", "run", ".riptide/sim"], { SIM });
+    assert.equal(human.status, status);
+    assert.match(human.stderr, new RegExp(`killed by SIG${signal}[\\s\\S]*next: `));
+  }
+});
+
+test("sim run tells a missing toolchain and a build out of memory from a compiler error", async () => {
+  const build = async (BUILD: string) => riptide(await crate(), ["sim", "run", ".riptide/sim", "--json"], { BUILD });
+  for (const line of [
+    "error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured.",
+    "error: toolchain '1.90.0-x86_64-unknown-linux-gnu' is not installed",
+    "error: could not execute process `rustc -vV` (never executed)"
+  ]) {
+    const { status, error } = await build(`cat >&2 <<'X'\n${line}\nX\nexit 1`);
+    assert.equal(status, 2);
+    assert.equal(error.code, "sim_cargo_unavailable", line);
+    assert.match(error.next, /install the Rust toolchain/);
+  }
+  const memory = await build(`echo "  process didn't exit successfully: rustc (signal: 9, SIGKILL: kill)" >&2; exit 101`);
+  assert.equal(memory.error.code, "sim_build_failed");
+  assert.match(memory.error.next, /out of memory/);
+  const compiler = await build('echo "error[E0425]: cannot find value x" >&2; exit 101');
+  assert.match(compiler.error.next, /fix the compiler errors/);
+
+  const bare = path.join(await workspace(), "bin");
+  await mkdir(bare);
+  await symlink(process.execPath, path.join(bare, "node"));
+  const none = riptide(await crate(), ["sim", "run", ".riptide/sim"], { PATH: bare });
+  assert.equal(none.status, 2);
+  assert.match(none.stderr, /failed to start cargo[\s\S]*next: install the Rust toolchain/);
+});
+
+test("sim run does not report success for a run that wrote no whole result", async () => {
+  for (const SIM of ["true", `result 1; printf '{"status":"pas' > "$out/guided-sim-run.json"`]) {
+    const cwd = await crate();
+    const { status, error } = riptide(cwd, ["sim", "run", ".riptide/sim", "--out", "out", "--json"], { SIM });
+    assert.equal(status, 2);
+    assert.equal(error.code, "sim_run_result_missing");
+    assert.equal(riptide(cwd, ["assess", "out", "--json"]).error.code, "assess_run_unfinished");
+  }
+});
+
+test("a second sim run into a folder in use is refused, and each reports its own result", async () => {
+  const cwd = await crate();
+  const args = ["sim", "run", ".riptide/sim", "--out", "out", "--json"];
+  const first = spawn(process.execPath, [CLI, ...args], { cwd, env: env({ SIM: "while [ ! -e go ]; do sleep 0.05; done; result 1" }) });
+  let stdout = "";
+  first.stdout.setEncoding("utf8").on("data", (chunk) => (stdout += chunk));
+  const ended = new Promise((resolve) => first.once("close", resolve));
+  await until(started(cwd));
+
+  const second = riptide(cwd, args, { SIM: "result 2" });
+  assert.equal(second.status, 2);
+  assert.equal(second.error.code, "sim_run_out_busy");
+  assert.match(second.error.message, new RegExp(`process ${first.pid}`));
+  const elsewhere = riptide(cwd, ["sim", "run", ".riptide/sim", "--out", "other", "--json"], { SIM: "result 2" });
+  assert.equal(JSON.parse(elsewhere.stdout).data.run.base_seed, "2");
+
+  await writeFile(path.join(cwd, ".riptide", "sim", "go"), "");
+  assert.equal(await ended, 0, stdout);
+  assert.equal(JSON.parse(stdout).data.run.base_seed, "1");
+});
+
+test("a surface that cannot be written whole leaves the previous one as it was", async () => {
+  const cwd = await workspace();
+  await deliver(cwd, "001");
+  const root = path.join(cwd, "root");
+  const args = ["sim", "surface", ".riptide/sim/artifacts/sweep", "--out", "root", "--json"];
+  assert.equal(riptide(cwd, args).status, 0);
+  const others = ["risk-surface.json", "retention-manifest.json"];
+  for (const file of others) await writeFile(path.join(root, file), "previous");
+  await rm(path.join(root, "campaign-summary.json"));
+  await mkdir(path.join(root, "campaign-summary.json"));
+  assert.equal(riptide(cwd, args).error.code, "sim_surface_write_failed");
+  for (const file of others) assert.equal(await readFile(path.join(root, file), "utf8"), "previous");
+  assert.deepEqual(temporary(root), []);
+});

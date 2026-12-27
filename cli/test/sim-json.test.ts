@@ -326,7 +326,7 @@ test("sim lint --json: a missing manifest points at sim generate", async () => {
 
 test("sim run --json: a passing run is a success envelope and the crate's output stays off stdout", async () => {
   const cwd = await tempRepo("run");
-  await writeCrate(path.join(cwd, ".riptide", "sim"), PASSING_MAIN);
+  await writeCrate(path.join(cwd, ".riptide", "sim"), RUNNING_MAIN);
 
   const data = assertSuccess(
     await drive(cwd, (io) =>
@@ -337,7 +337,13 @@ test("sim run --json: a passing run is a success envelope and the crate's output
   assert.equal(data.crate, path.join(cwd, ".riptide", "sim"));
   assert.equal(data.out, path.join(cwd, "out"));
   assert.equal(data.sweep, null);
-  assert.deepEqual(data.run, null);
+  assert.deepEqual(data.run, {
+    artifact: path.join(cwd, "out", "guided-sim-run.json"),
+    status: "passed",
+    base_seed: "ab",
+    retained_failing_seed: null,
+    totals: null
+  });
   assert.deepEqual(data.execution_honesty_warnings, []);
   assert.match(await readFile(path.join(cwd, "out", "rerun.sh"), "utf8"), /riptide sim run .* --flows 3 --out /);
   assert.doesNotMatch(await readFile(path.join(cwd, "out", "rerun.sh"), "utf8"), /--json/);
@@ -679,6 +685,16 @@ test("sim fork --json: a reused cache is a success envelope; a mismatched cache 
 // fixtures
 // ---------------------------------------------------------------------------
 
+/** Writes the run document `--out` asks for, as the runner does. */
+const RUNNING_MAIN = [
+  "fn main() {",
+  '    eprintln!("riptide sim iteration=0 seed=ab");',
+  "    let args: Vec<String> = std::env::args().collect();",
+  '    let out = &args[args.iter().position(|arg| arg == "--out").unwrap() + 1];',
+  '    std::fs::write(format!("{out}/guided-sim-run.json"), r#"{"status":"passed","base_seed":"ab","iterations":[]}"#).unwrap();',
+  "}",
+  ""
+].join("\n");
 const PASSING_MAIN = [
   "fn main() {",
   '    eprintln!("riptide sim iteration=0 seed=ab");',
