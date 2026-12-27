@@ -1465,7 +1465,7 @@ test("an account is declared only if everything it rests on is", async () => {
 });
 
 /** What init says of each account, by slot, whatever order they are listed in. */
-const said = (json: AdapterJson, instruction: string) =>
+const said = (json: AdapterJson, instruction: string): Record<string, Pick<Mapping["accounts"][number], "guess" | "entry" | "basis">> =>
   Object.fromEntries((json.mappings.find((entry) => entry.instruction === instruction)?.accounts ?? []).map(({ slot, guess, entry, basis }) => [slot, { guess, entry, basis }]).sort());
 
 /** Data accounts of one instruction, each with the accounts its `has_one` names. */
