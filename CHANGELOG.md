@@ -55,8 +55,28 @@ its repair in `next`.
 - `riptide validate` lists the invariants reported as `held` that the run
   cannot confirm, as `data.invariants.not_judged`, and no longer counts them in
   `data.invariants.held`. It does not refuse them.
+- **`account_entries` on an instruction** names the `[accounts]` entry that
+  fills a slot, for two calls that use one slot name for different accounts:
+  `account_entries = { vault = "fee_vault" }`. `{}` leaves out the
+  optional accounts the adapter does not declare.
+- `riptide init` maps calls on programs where it mapped none before. It names the
+  file and line that declares each account, or marks the account a guess to check,
+  and lists each instruction it left out with the reason and the next step.
+- `riptide init` prints each argument it sends as 0, such as a slippage limit.
+
+### Changed
+
+- `riptide init` no longer takes a stored admin's or oracle's signature for a
+  persona's, so it maps fewer calls on some programs.
+- `riptide sim generate` warns when an adapter without `account_entries` fills
+  an optional account it does not declare.
+- TOML is read by toml 5.0.1 and schemas are checked by zod 4.6.7.
 
 ### Fixed
 
 - `riptide delta` no longer rejects an Assessment whose Breach replays with
   `--flows`.
+- Every TOML error names its file and line.
+- The generated executor sent too few accounts, or a wrong address, to a program
+  with nested account groups or `#[event_cpi]`.
+- An error of a native program was reported as "Refused by: Anchor".
