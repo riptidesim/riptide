@@ -287,7 +287,7 @@ test("personas gate: warns about each actor's trigger key that had no value in a
   const gate = evaluatePersonasActed(doc, ["maker", "taker"]);
   assert.equal(gate?.status, "warn");
   assert.match(gate!.detail, /^trigger observation\(s\) `vault_a` for `carla` \(persona `maker`\) never had a value in any run/);
-  assert.match(gate!.detail, /bindings name more than one account/);
+  assert.match(gate!.detail, /instructions are sent more than one account/);
   assert.doesNotMatch(gate!.detail, /`ana`|`ben`/);
 
   // Ids with dots stay apart: ("a.b", "c") is not ("a", "b.c").

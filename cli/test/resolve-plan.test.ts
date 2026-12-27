@@ -221,8 +221,8 @@ test("resolve plan: relations read the related account's fields at their Borsh o
   });
 });
 
-test("resolve plan: an instruction with a nested account group gets no resolver", () => {
-  assert.equal(planInstructionResolution(instruction("grouped"), IDL), undefined);
+test("resolve plan: a nested account group's member is one of the instruction's accounts", () => {
+  assert.deepEqual(planInstructionResolution(instruction("grouped"), IDL), { free: ["inner"], steps: [] });
 });
 
 test("generated types: each resolvable instruction gets a Free struct and a resolve method", () => {
@@ -231,7 +231,7 @@ test("generated types: each resolvable instruction gets a Free struct and a reso
   assert.match(rust, /pub fn resolve\(self, world: &World, free: SwapFree\) -> Result<Self>/);
   assert.match(rust, /let mint_b = read_pubkey\(world, &pool, 72, "swap", "pool", "mint_b"\)\?;/);
   assert.match(rust, /Pubkey::find_program_address\(&\[&self\.data\.id\.to_bytes\(\)\], &program_id\)/);
-  assert.doesNotMatch(rust, /pub struct GroupedFree/);
+  assert.match(rust, /pub struct GroupedFree \{\n    pub inner: Pubkey,\n\}/);
 });
 
 test("generated resolve reports a gone account as AccountGone, which a persona step skips", () => {

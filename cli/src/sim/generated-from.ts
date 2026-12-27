@@ -13,6 +13,7 @@ import { resolveRuntimePath, type Adapter } from "../schemas/adapter.js";
 import { cliPackageVersion } from "../version.js";
 import { loadGenericIdl } from "./idl.js";
 import { generatedInvariants } from "./render-invariants.js";
+import { anyPriceCalls, type AnyPriceCall } from "./slippage-limits.js";
 
 export const GENERATED_FROM_FILE = "generated-from.json";
 const SCHEMA = "generated-from.v1";
@@ -29,6 +30,8 @@ interface GeneratedFrom {
   inputs_fingerprint?: string;
   /** The adapter's personas that can send an action: a weight or trigger boost above 0. */
   acting_personas: string[];
+  /** The instructions the executor sends with a slippage limit of 0. */
+  any_price?: AnyPriceCall[];
 }
 
 /** sha256 over the parsed adapter, the IDL's bytes and the generator's version. */
@@ -100,7 +103,8 @@ export async function writeGeneratedFrom(
     adapter: path.relative(crateDir, adapterPath).split(path.sep).join("/"),
     fingerprint,
     inputs_fingerprint: await inputsFingerprint(adapter, adapterPath),
-    acting_personas: actingPersonas(adapter)
+    acting_personas: actingPersonas(adapter),
+    any_price: adapter.idl_path ? anyPriceCalls(adapter, await loadGenericIdl(resolveRuntimePath(adapter.idl_path, adapterPath))) : []
   };
   await writeFile(path.join(crateDir, GENERATED_FROM_FILE), `${JSON.stringify(record, null, 2)}\n`, "utf8");
 }
@@ -172,6 +176,18 @@ export async function generatedActingPersonas(crateDir: string): Promise<string[
   if (!existsSync(file)) return null;
   const record = JSON.parse(await readFile(file, "utf8")) as Partial<GeneratedFrom>;
   return Array.isArray(record.acting_personas) ? record.acting_personas : null;
+}
+
+/**
+ * The instructions the crate at `crateDir` sends at any price, or null when its
+ * record does not say. The list describes the crate as generated, so it stands
+ * when the adapter or the IDL has changed since.
+ */
+export async function generatedAnyPrice(crateDir: string): Promise<AnyPriceCall[] | null> {
+  const file = path.join(crateDir, GENERATED_FROM_FILE);
+  if (!existsSync(file)) return null;
+  const record = JSON.parse(await readFile(file, "utf8")) as Partial<GeneratedFrom>;
+  return Array.isArray(record.any_price) ? record.any_price : null;
 }
 
 function canonicalJson(value: unknown): string {

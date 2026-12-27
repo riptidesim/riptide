@@ -162,7 +162,7 @@ const WIDGET_FACTORY_IDL = {
       ],
       args: [
         { name: "amount_in", type: "u64" },
-        { name: "min_out", type: "u64" }
+        { name: "tier", type: "u8" }
       ]
     },
     {
@@ -340,7 +340,7 @@ test("init: --program with an unknown name fails and names every detected progra
   assert.equal(existsSync(path.join(cwd, ".riptide")), false);
 });
 
-test("init: IDL-backed default adapter is runnable, not a TODO sheet", async () => {
+test("init: an IDL-backed adapter maps what resolves, not a TODO sheet", async () => {
   const cwd = await mkMultiProgramRepo();
   assert.equal(await runInit({ force: false, dir: cwd }), 0);
 
@@ -370,7 +370,7 @@ test("init: IDL-backed default adapter is runnable, not a TODO sheet", async () 
 
   // At least one generic persona wired to the mapped actions.
   const personas = Object.values(adapter.personas);
-  assert.ok(personas.length >= 1, "defaulted adapter must ship a runnable persona");
+  assert.ok(personas.length >= 1, "defaulted adapter must ship a persona");
   assert.deepEqual(Object.keys(personas[0]!.action_weights).sort(), ["craft", "mine"]);
 
   // No invented protocol semantics or invariants in the deterministic tier.
@@ -661,14 +661,15 @@ test("init: an account the IDL gives an empty discriminator is its struct alone;
   assert.equal(await space({}), 48);
 });
 
-test("init: a slot no IDL account type is named after is reported, with the types there are", async () => {
+test("init: a slot nothing identifies is reported, with the account types there are", async () => {
   const cwd = await mkTempRepo();
   await writeArtifacts(cwd, [{ soName: "native_vault", idl: nativeVaultIdl({ discriminator: [] }, "user_vault") }]);
   const stderr = await captureStderr(async () => {
     assert.equal(await runInit({ force: false, dir: cwd }), 0);
   });
   assert.match(stderr, /declares no instructions Riptide can map by itself/);
-  assert.match(stderr, /instruction `deposit` — account slot\(s\) `user_vault` could not be resolved from the IDL \(a slot is matched to the IDL account type of the same name; this IDL's types are `Vault`\)/);
+  assert.match(stderr, /instruction `deposit` — account slot\(s\) `user_vault` could not be resolved \(`user_vault` has no seeds, relation, fixed address or type/);
+  assert.match(stderr, /`idl_type` when it holds one of `Vault`/);
 });
 
 function keypairPoolIdl(poolSeat: Record<string, unknown>, swapArgs = ["amount_in"]): unknown {
@@ -725,7 +726,7 @@ test("init: a signer the program never writes stays a wallet, even when a type s
 
 test("init: a created account whose other instructions need more args names those args, not the account", async () => {
   const cwd = await mkTempRepo();
-  await writeArtifacts(cwd, [{ soName: "keypair_pool", idl: keypairPoolIdl({}, ["amount_in", "min_out"]) }]);
+  await writeArtifacts(cwd, [{ soName: "keypair_pool", idl: keypairPoolIdl({}, ["amount_in", "deadline"]) }]);
   assert.equal(await runInit({ force: false, dir: cwd }), 0);
   const adapter = TOML.parse(await readAdapter(cwd, "keypair-pool")) as {
     accounts: { pool: { space: number } };
@@ -734,6 +735,87 @@ test("init: a created account whose other instructions need more args names thos
   // Mapping `swap` by hand still needs the size init worked out.
   assert.equal(adapter.accounts.pool.space, 24);
   const unsupported = adapter.lineage.unsupported_fields.join("\n");
-  assert.match(unsupported, /instruction `swap` — takes 2 args \(`amount_in`, `min_out`\)/);
+  assert.match(unsupported, /instruction `swap` — takes 2 args \(`amount_in`, `deadline`\)/);
   assert.doesNotMatch(unsupported, /`pool` could not be resolved/);
+});
+
+// ---------------------------------------------------------------------------
+// What init says about its own adapter
+// ---------------------------------------------------------------------------
+
+interface InitJson {
+  adapters: Array<{
+    program: string;
+    mapped_instructions: string[];
+    unmapped_instructions: Array<{ instruction: string; reason: string; next: string }>;
+    readiness: { status: string; findings: string[]; setup_gaps: number; next: string };
+  }>;
+}
+
+async function initJson(cwd: string): Promise<InitJson> {
+  let stdout = "";
+  const exit = await runInit(
+    { force: false, dir: cwd, json: true },
+    { stdoutWrite: (chunk) => void (stdout += chunk), stderrWrite: () => undefined }
+  );
+  assert.equal(exit, 0, stdout);
+  return (JSON.parse(stdout) as { data: InitJson }).data;
+}
+
+test("init: an adapter readiness rejects never says it is runnable, and says what to do", async () => {
+  const cwd = await mkTempRepo();
+  // No instruction maps: the only one needs a second account nothing resolves.
+  const idl = nativeVaultIdl({ discriminator: [] }) as { instructions: Array<{ accounts: unknown[] }> };
+  idl.instructions[0]!.accounts.push({ name: "destination", writable: true });
+  await writeArtifacts(cwd, [{ soName: "native_vault", idl }]);
+
+  const [adapter] = (await initJson(cwd)).adapters;
+  assert.equal(adapter!.readiness.status, "rejected");
+  assert.ok(adapter!.readiness.findings.length > 0);
+  assert.match(adapter!.readiness.next, /\S/);
+
+  const body = await readAdapter(cwd, "native-vault");
+  assert.doesNotMatch(body, /runnable|runs as generated/i);
+  assert.match(body, /`riptide readiness` rejects this adapter/);
+});
+
+test("init: an adapter whose tick-0 state init cannot create says setup comes first", async () => {
+  const cwd = await mkMultiProgramRepo();
+  const vault = (await initJson(cwd)).adapters.find((adapter) => adapter.program === "token-vault")!;
+  // `Vault` carries a discriminator, so only the program can create one.
+  assert.equal(vault.readiness.status, "needs_setup");
+  assert.ok(vault.readiness.setup_gaps > 0);
+  const body = await readAdapter(cwd, "token-vault");
+  assert.doesNotMatch(body, /runs as generated/);
+  assert.match(body, /accepts this adapter, but it cannot run yet/);
+});
+
+test("init: an adapter runs as generated only when readiness accepts it and tick 0 is derived", async () => {
+  const cwd = await mkTempRepo();
+  await writeArtifacts(cwd, [{ soName: "native_vault", idl: nativeVaultIdl({ discriminator: [] }) }]);
+  const [adapter] = (await initJson(cwd)).adapters;
+  assert.deepEqual(adapter!.readiness.findings, []);
+  assert.equal(adapter!.readiness.status, "ready");
+  assert.match(await readAdapter(cwd, "native-vault"), /runs as generated/);
+});
+
+test("init: a missing program binary is a rejection, not a warning beside a claim", async () => {
+  const cwd = await mkTempRepo();
+  await writeAnchor(cwd, '[programs.localnet]\nnative_vault = "11111111111111111111111111111111"\n');
+  await mkdir(path.join(cwd, "target", "idl"), { recursive: true });
+  await writeFile(path.join(cwd, "target", "idl", "native_vault.json"), JSON.stringify(nativeVaultIdl({ discriminator: [] })));
+  const [adapter] = (await initJson(cwd)).adapters;
+  assert.equal(adapter!.readiness.status, "rejected");
+  assert.match(adapter!.readiness.findings.join("\n"), /native_vault\.so/);
+});
+
+test("init: every IDL instruction is either mapped or listed with a reason and a next step", async () => {
+  const cwd = await mkMultiProgramRepo();
+  const widget = (await initJson(cwd)).adapters.find((adapter) => adapter.program === "widget-factory")!;
+  assert.deepEqual([...widget.mapped_instructions].sort(), ["craft", "mine"]);
+  assert.deepEqual(widget.unmapped_instructions.map((entry) => entry.instruction).sort(), ["list_for_sale", "swap"]);
+  for (const entry of widget.unmapped_instructions) {
+    assert.match(entry.reason, /\S/);
+    assert.match(entry.next, /\S/);
+  }
 });

@@ -62,6 +62,22 @@ flowchart TB
    Examples: `lending.toml`, `perpetuals.toml`, `amm.toml`,
    `liquid-staking.toml`, `stablecoin.toml`, `resource-grinder.toml`. The
    adapter is the wiring contract and the input to codegen.
+
+   An instruction names its accounts by **slot**, the IDL's name; the adapter
+   names them by **entry**, a key of `[accounts]`. A slot is filled by the
+   entry of its own name unless the mapping's `account_entries = { <slot> =
+   "<entry>" }` names another, as when two instructions put different token
+   accounts in slots of one name. That is a default: a `[[genesis.bindings]]`
+   for the actor wins over it. Only a slot the IDL leaves open can be given an
+   entry; a derived address (a PDA, a fixed address, a `has_one` relation) and
+   a signer seat are refused. `requires`, `[[genesis.bindings]]` and IDL seeds
+   use slot names; `[accounts.<entry>].pda` seeds, `[observations]` and
+   `[[genesis.exports]]` use entry names.
+
+   An instruction that has `account_entries`, `{}` included, leaves out each
+   optional account no entry fills: it sends the program id, Anchor's `None`.
+   One without it sends what 0.13.0 sent, the persona actor in a later signer
+   seat and the default address elsewhere, and `sim generate` warns.
 2. **Guided-sim crate** — the Rust crate `riptide sim generate` scaffolds
    at `.riptide/sim/`. Generated `types.rs` (typed IDL builders),
    `accounts.rs` (address storage) and `executor.rs` (the persona roster and
@@ -312,7 +328,29 @@ These commands are on the envelope. The Skill always passes `--json`; the
 text output without it is a debugging aid for contributors.
 
 - **`init`**: `data` lists the programs, the files created, each
-  adapter and the scaffold warnings. Failures: `init_workspace_exists`,
+  adapter and the scaffold warnings. An adapter's `mappings` says, per
+  mapped instruction, what fills each account slot (`how`, and in `entry`
+  the `[accounts]` entry when one does), the `amount` arg, the `args`
+  sent as a fixed value (a slippage floor such as `min_shares_out`, sent
+  as 0). Each account has its `basis` and `at`, the `file:line` places (or
+  `the IDL`) that declare it. `guess: true` marks one to check: no place
+  declares it, or something it rests on is not fixed by the instruction or is
+  itself a guess, which `basis` names. `at` says what the program declares, not
+  that no other account would pass, and checks inside a handler are not read. A
+  token account, a mint or an account seeded by the actor that each actor may
+  have one of is not mapped unless the program declares whose it is; a data
+  account only named by another's field (`position.market`) is mapped as a
+  guess. Two slots share an entry only when the source gives them the same mint
+  and authority, or the same address; a slot whose account the source leaves open
+  (no mint named, `||`, a constant with no single address, an accounts struct
+  defined twice) is not mapped, and its `reason` names the choices. An
+  instruction whose source was not found has `source_read: false`. Its
+  `unmapped_instructions` covers every other instruction: `reason`,
+  `next`, and `accounts_resolved` when only its args or a decision are
+  missing. Its `readiness` is the verdict `riptide readiness` gives that
+  adapter: `rejected`, `needs_setup` (accepted, with `setup_gaps`
+  accounts to create at tick 0) or `ready`; init claims nothing beyond
+  it. Failures: `init_workspace_exists`,
   `init_no_program_detected`, `init_anchor_toml_unreadable`,
   `init_artifacts_unpaired`, `init_program_not_found`,
   `init_invalid_program_name`, `init_invalid_option`,

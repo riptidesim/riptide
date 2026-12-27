@@ -32,6 +32,7 @@ import {
 import { compareCodePoints } from "../compare.js";
 import { sweepFailures, type SimManifestFinding } from "./manifest.js";
 import type { RunFile, RunProgram, SummaryProvenance } from "./provenance.js";
+import type { AnyPriceCall } from "./slippage-limits.js";
 
 /**
  * Bridge: turn a guided-sim parameter sweep into the three cartography
@@ -475,6 +476,8 @@ export interface EmitCartographyInput {
   actingPersonas?: string[] | null;
   /** The invariants the crate's generated semantic check judges, from its adapter; null when that is not known. */
   checkedInvariants?: string[] | null;
+  /** The instructions sent at any price, from the crate's generated-from.json; null when it does not say. */
+  anyPrice?: AnyPriceCall[] | null;
   /** What the run was verified to come from, so readiness can tell whether the crate still matches it. */
   provenance?: SummaryProvenance;
 }
@@ -581,6 +584,7 @@ export function buildCartographyArtifacts(input: EmitCartographyInput): Cartogra
     surfaceAxes: surface.axes,
     executionHonesty,
     checkedInvariants: input.checkedInvariants ?? null,
+    anyPrice: input.anyPrice ?? null,
     ...(input.simCrate !== undefined ? { simCrate: input.simCrate } : {}),
     ...(input.provenance !== undefined ? { provenance: input.provenance } : {})
   });
@@ -615,6 +619,7 @@ interface SynthesizeSummaryInput {
   surfaceAxes: RiskSurfaceAxis[];
   executionHonesty: ExecutionHonestyReport;
   checkedInvariants: string[] | null;
+  anyPrice: AnyPriceCall[] | null;
   simCrate?: string;
   provenance?: SummaryProvenance;
 }
@@ -959,6 +964,7 @@ function synthesizeCampaignSummary(input: SynthesizeSummaryInput): CampaignSumma
     ...(input.provenance !== undefined ? { guided_sim_provenance: input.provenance } : {}),
     ...withDefined("guided_sim_instructions", exercisedInstructions(input.runDoc)),
     ...withDefined("guided_sim_actors", exercisedActors(input.runDoc)),
+    ...withDefined("guided_sim_any_price", input.anyPrice ?? undefined),
     ...refusalsField(refusedTransactions(input.runDoc)),
     ...withNonEmpty("guided_sim_skips", skippedActions(input.runDoc)),
     ...withNonEmpty("guided_sim_step_checks", stepChecks(input.runDoc)),

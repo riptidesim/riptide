@@ -14,12 +14,22 @@
 // adapter `pda` seed list, an IDL address), never an inference about bytes the
 // program expects.
 
-import type { AccountDefinition, Adapter, PdaDefinition } from "../schemas/adapter.js";
-import { NO_ANCHOR_FACTS, accountsCreatedByInstruction, type AnchorProgramFacts, type AnchorTokenFacts } from "./anchor-source.js";
+import { accountEntryFor, type AccountDefinition, type Adapter, type InstructionMapping, type PdaDefinition } from "../schemas/adapter.js";
+import {
+  NO_ANCHOR_FACTS,
+  accountsCreatedByInstruction,
+  unlistedPdas,
+  type AnchorProgramFacts,
+  type AnchorTokenFacts,
+  type FixedKey,
+  type UnlistedPda
+} from "./anchor-source.js";
 import { actorFillsSignerSeat } from "./signer-seats.js";
 import type { GenericIdl, GenericInstruction, GenericInstructionAccount } from "./idl.js";
 import { pascalCase, snakeCase } from "./render-types.js";
-import { planInstructionResolution } from "./resolve-plan.js";
+import { normalizeName } from "./account-layout.js";
+import { entrySlots, type EntrySlots } from "./entry-slots.js";
+import { eventCpiAccounts, planInstructionResolution } from "./resolve-plan.js";
 import { isWellKnownAddress, wellKnownPubkey } from "./well-known.js";
 
 /** Stable seam identifiers consumed by the agent tier; do not rename in place. */
@@ -118,23 +128,54 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
   // calling it. A token account is the exception: the program creates it
   // empty, an existing one passes `init_if_needed`, and a persona that spends
   // from it needs a funded one, so it stays a gap.
-  const mappedNames = new Set(mapped.map((entry) => normalizeIdlName(entry.idl.name)));
+  const mappings = new Map(mapped.map((entry) => [normalizeName(entry.idl.name), entry.mapping]));
   const createdByMapped = new Map<string, string[]>();
   const creators = new Map<string, string[]>();
   for (const [instruction, accounts] of accountsCreatedByInstruction(anchor)) {
-    const into = mappedNames.has(normalizeIdlName(instruction)) ? createdByMapped : creators;
-    for (const account of accounts) into.set(account, [...(into.get(account) ?? []), instruction].sort());
+    const mapping = mappings.get(normalizeName(instruction));
+    const into = mapping ? createdByMapped : creators;
+    for (const slot of accounts) {
+      const account = mapping ? accountEntryFor(mapping, slot) : slot;
+      into.set(account, [...(into.get(account) ?? []), instruction].sort());
+    }
   }
 
   const gaps = new Map<string, GenesisGap>();
   const tokens = new Map<string, AnchorTokenFacts>();
-  for (const fields of anchor.instructions.values()) {
+  // Another instruction may give this name to a different token account: a mapped one speaks first.
+  const isMapped = ([name]: readonly [string, unknown]) => mappings.has(normalizeName(name));
+  const read = [...anchor.instructions];
+  for (const [, fields] of [...read.filter(isMapped), ...read.filter((entry) => !isMapped(entry))]) {
     for (const field of fields) if (field.token && !tokens.has(field.name)) tokens.set(field.name, field.token);
   }
+  // Where entries share a slot name, or an entry fills a slot of another name,
+  // only the instructions that use the entry say what it holds.
+  const slots = entrySlots(adapter, idl);
+  const entryTokens = new Map<string, AnchorTokenFacts>();
+  const addresses = new Map<string, FixedKey>();
+  for (const { mapping, idl: instruction } of mapped) {
+    const factsOf = <T>(facts: ReadonlyMap<string, readonly T[]>) => [...facts].find(([name]) => normalizeName(name) === normalizeName(instruction.name))?.[1] ?? [];
+    const fields = factsOf(anchor.instructions);
+    for (const fixed of factsOf(anchor.fixed)) {
+      if (fixed.address !== undefined && !fixed.path.includes(".")) addresses.set(accountEntryFor(mapping, fixed.path), fixed);
+    }
+    for (const { name: slot } of instruction.accounts) {
+      const entry = accountEntryFor(mapping, slot);
+      const token = entry !== slot || slots.isShared(slot) ? fields.find((field) => field.name === slot)?.token : undefined;
+      if (token && !entryTokens.has(entry)) entryTokens.set(entry, token);
+    }
+  }
+  const pdas = unlistedPdas(anchor, (instruction, account) =>
+    idl.instructions.some(
+      (entry) =>
+        normalizeName(entry.name) === normalizeName(instruction) &&
+        entry.accounts.some((slot) => normalizeName(slot.name) === normalizeName(account) && slot.pda !== undefined)
+    )
+  );
   const signers = new Set(mapped.flatMap((entry) => entry.idl.accounts.filter((account) => account.signer).map((account) => account.name)));
 
   const addGap = (raw: Omit<GenesisGap, "instructions">, instruction?: string): void => {
-    const gap = withSourceFacts(raw, { creators, createdByMapped, tokens, signers });
+    const gap = withSourceFacts(raw, { creators, createdByMapped, tokens, signers, pdas, entryTokens, addresses, slots });
     const existing = gaps.get(gap.seam);
     if (!existing) {
       gaps.set(gap.seam, { ...gap, instructions: instruction ? [instruction] : [] });
@@ -159,12 +200,15 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
     const derived = new Set(
       plan ? entry.idl.accounts.map((account) => account.name).filter((name) => !plan.free.includes(name)) : []
     );
+    const event = eventCpiAccounts(entry.idl);
     for (const account of entry.idl.accounts) {
-      if (account.signer !== true && createdByMapped.has(account.name) && !tokens.has(account.name)) continue;
-      const classification = classifyInstructionAccount(account, adapter, signerSeen, derived.has(account.name));
+      if (account.name === event?.authority || account.name === event?.program) continue;
+      const bound = accountEntryFor(entry.mapping, account.name);
+      if (account.signer !== true && createdByMapped.has(bound) && !entryTokens.has(bound) && !tokens.has(account.name)) continue;
+      const classification = classifyInstructionAccount(account, bound, adapter, signerSeen, derived.has(account.name));
       if (classification.consumedSigner) signerSeen = true;
       if (classification.gap) {
-        addGap(withResolveRoute(classification.gap, idl), entry.ixName);
+        addGap(withResolveRoute(classification.gap, account.name, idl), entry.ixName);
         continue;
       }
       const name = classification.adapterAccount;
@@ -189,7 +233,21 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
   }
 
   if (gaps.size > 0) {
-    return { kind: "gaps", accounts: [], gaps: sortGaps([...gaps.values()]) };
+    // One account the adapter declares under two names must not be created twice.
+    const twins = (entry: string) =>
+      [...reached.keys()].filter(
+        (other) =>
+          other !== entry &&
+          slots.slotsOf(other).some((slot) => slots.slotsOf(entry).includes(slot)) &&
+          JSON.stringify(reached.get(other)) === JSON.stringify(reached.get(entry))
+      );
+    const all = [...gaps.values()].map((gap) => {
+      const same = gap.account !== undefined && reached.has(gap.account) ? twins(gap.account).sort() : [];
+      return same.length === 0
+        ? gap
+        : { ...gap, reason: `${gap.reason}. ${same.map((name) => `\`${name}\``).join(", ")} ${same.length > 1 ? "fill" : "fills"} the same slot in other instructions: if the program means one account, create it once and use its address for each name` };
+    });
+    return { kind: "gaps", accounts: [], gaps: sortGaps(all) };
   }
 
   const ordered = orderAccountSteps(reached, adapter);
@@ -201,6 +259,7 @@ export function planGenesis(adapter: Adapter, idl: GenericIdl, anchor: AnchorPro
 
 interface MappedInstruction {
   ixName: string;
+  mapping: InstructionMapping;
   idl: GenericInstruction;
 }
 
@@ -232,11 +291,38 @@ function withSourceFacts(
     createdByMapped: ReadonlyMap<string, string[]>;
     tokens: ReadonlyMap<string, AnchorTokenFacts>;
     signers: ReadonlySet<string>;
+    pdas: ReadonlyMap<string, UnlistedPda>;
+    /** What the entries that share a slot name, or have another name than their slot, hold. */
+    entryTokens: ReadonlyMap<string, AnchorTokenFacts>;
+    /** The constant the source fixes an entry's address to. */
+    addresses: ReadonlyMap<string, FixedKey>;
+    slots: EntrySlots;
   }
 ): Omit<GenesisGap, "instructions"> {
   const account = gap.account;
   if (account === undefined || gap.kind === "additional_signer") return gap;
-  const by = source.creators.get(account);
+  // A slot name that stands for several entries says nothing about one of them.
+  const own = source.slots.slotsOf(account).filter((name) => !source.slots.isShared(name));
+  const slot = own.find((name) => source.pdas.has(name) || source.creators.has(name)) ?? own[0];
+  const pda = slot === undefined ? undefined : source.pdas.get(slot);
+  if (pda && slot !== undefined) {
+    const { pdas, creators, ...rest } = source;
+    const by = creators.get(slot) ?? pda.sameAs.flatMap((other) => creators.get(other) ?? []).slice(0, 1);
+    const inner = withSourceFacts(gap, {
+      ...rest,
+      pdas: new Map(),
+      // Its token facts would say to create it at a fresh address.
+      tokens: new Map(),
+      entryTokens: new Map(),
+      creators: by.length > 0 ? new Map([[slot, by]]) : new Map()
+    });
+    const twins = pda.sameAs.length > 0 ? `, the same account as ${pda.sameAs.map((other) => `\`${other}\``).join(", ")}` : "";
+    return {
+      ...inner,
+      reason: `\`${account}\` is the PDA of \`${pda.seeds}\`${twins}. The IDL leaves its seeds out: derive the address in \`init\`, and insert it for \`${account}\`. ${inner.reason}`
+    };
+  }
+  const by = slot === undefined ? undefined : source.creators.get(slot);
   if (by) {
     const names = by.map((name) => `\`${name}\``).join(" or ");
     return {
@@ -244,12 +330,14 @@ function withSourceFacts(
       reason: `${names} creates it (the adapter does not map ${by.length > 1 ? "them" : "it"}): call ${names} in \`init\` at tick 0 so the program writes its own data, rather than allocating the account by hand. Otherwise: ${gap.reason}`
     };
   }
-  const token = source.tokens.get(account);
+  const token = source.entryTokens.get(account) ?? (slot === undefined ? undefined : source.tokens.get(slot));
   if (!token) return gap;
   if (token.kind === "mint") {
+    const fixed = source.addresses.get(account);
+    const where = fixed ? `at \`${fixed.address}\`, the \`${fixed.constant}\` the source requires` : "at a fresh address";
     return {
       ...gap,
-      reason: `\`${account}\` is an SPL token mint the program never creates: create it in \`init\` with \`sim.world.spl_mint(address, mint_authority, supply, decimals)\` at a fresh address, and use that address wherever an instruction takes \`${account}\``
+      reason: `\`${account}\` is an SPL token mint the program never creates: create it in \`init\` with \`sim.world.spl_mint(address, mint_authority, supply, decimals)\` ${where}, and use that address wherever an instruction takes \`${account}\``
     };
   }
   const owner = token.authority ? `\`${token.authority}\`'s` : "an";
@@ -274,17 +362,17 @@ function withSourceFacts(
   };
 }
 
-function withResolveRoute(gap: Omit<GenesisGap, "instructions">, idl: GenericIdl): Omit<GenesisGap, "instructions"> {
+function withResolveRoute(gap: Omit<GenesisGap, "instructions">, slot: string, idl: GenericIdl): Omit<GenesisGap, "instructions"> {
   if (gap.kind !== "program_constrained_address" || gap.account === undefined) return gap;
-  const route = resolveRouteFor(gap.account, idl);
+  const route = resolveRouteFor(slot, idl);
   if (!route) return gap;
   const free = route.free.length > 0 ? route.free.map((name) => `\`${name}\``).join(", ") : "nothing";
   return {
     ...gap,
     reason:
-      `the IDL constrains \`${gap.account}\` (PDA seeds or a \`has_one\` relation), and ` +
+      `the IDL constrains \`${slot}\` (PDA seeds or a \`has_one\` relation), and ` +
       `\`types::${snakeCase(route.instruction)}(program_id).resolve(&sim.world, ${pascalCase(route.instruction)}Free { ... })\` derives it from the IDL ` +
-      `given ${free}; author the tick-0 setup with it and read it back with \`resolved_accounts()?.${snakeCase(gap.account)}.pubkey\`, ` +
+      `given ${free}; author the tick-0 setup with it and read it back with \`resolved_accounts()?.${snakeCase(slot)}.pubkey\`, ` +
       `or declare \`[accounts.${gap.account}].pda\` seeds`
   };
 }
@@ -294,9 +382,9 @@ function mappedInstructions(adapter: Adapter, idl: GenericIdl): MappedInstructio
   const mapped: MappedInstruction[] = [];
   for (const ixName of Object.keys(adapter.instructions).sort()) {
     const idlInstruction = idl.instructions.find(
-      (ix) => normalizeIdlName(ix.name) === normalizeIdlName(ixName)
+      (ix) => normalizeName(ix.name) === normalizeName(ixName)
     );
-    if (idlInstruction) mapped.push({ ixName, idl: idlInstruction });
+    if (idlInstruction) mapped.push({ ixName, mapping: adapter.instructions[ixName]!, idl: idlInstruction });
   }
   return mapped;
 }
@@ -315,6 +403,8 @@ interface AccountClassification {
  */
 function classifyInstructionAccount(
   account: GenericInstructionAccount,
+  /** The `[accounts]` entry the mapping fills this slot from. */
+  name: string,
   adapter: Adapter,
   signerSeen: boolean,
   derivedByResolve: boolean
@@ -325,6 +415,7 @@ function classifyInstructionAccount(
     if (actorFillsSignerSeat(account, { firstSignerSeen: signerSeen, declaredByAdapter: account.name in adapter.accounts })) {
       return { consumedSigner: true };
     }
+    if (account.leftOut && !(account.name in adapter.accounts)) return { consumedSigner: false };
     const why = (account.relations ?? []).length > 0
       ? `the IDL ties it to stored state (\`has_one\` relation to ${account.relations!.map((name) => `\`${name}\``).join(", ")}), so it must be the key the program stored`
       : "the adapter declares it as an account, which has no keypair to sign with";
@@ -341,29 +432,29 @@ function classifyInstructionAccount(
     };
   }
 
-  const definition = adapter.accounts[account.name];
+  const definition = adapter.accounts[name];
   if (definition) {
     if (definition.address !== undefined) {
       if (isWellKnownAddress(definition.address)) return { consumedSigner: false };
       return {
         consumedSigner: false,
-        gap: literalAddressGap(account.name, definition.address)
+        gap: literalAddressGap(name, definition.address)
       };
     }
     if (account.programConstrainedAddress && definition.pda === undefined) {
       return {
         consumedSigner: false,
         gap: {
-          seam: `accounts.${account.name}`,
+          seam: `accounts.${name}`,
           kind: "program_constrained_address",
-          account: account.name,
-          reason: `the IDL constrains \`${account.name}\` to a program-derived address but the adapter declares no \`[accounts.${account.name}].pda\` seeds; genesis cannot reproduce the address the program will check`,
+          account: name,
+          reason: `the IDL constrains \`${account.name}\` to a program-derived address but the adapter declares no \`[accounts.${name}].pda\` seeds; genesis cannot reproduce the address the program will check`,
           file: FLOWS_FILE,
           marker: GENESIS_MARKER
         }
       };
     }
-    return { consumedSigner: false, adapterAccount: account.name };
+    return { consumedSigner: false, adapterAccount: name };
   }
 
   if (account.address !== undefined) {
@@ -372,6 +463,8 @@ function classifyInstructionAccount(
   }
 
   if (wellKnownPubkey(account.name) !== undefined) return { consumedSigner: false };
+
+  if (account.leftOut) return { consumedSigner: false };
 
   if (derivedByResolve) {
     return {
@@ -469,7 +562,7 @@ function classifyAdapterAccount(
       };
     }
   }
-  if (hasAccountDiscriminator(idl, name)) {
+  if (hasAccountDiscriminator(idl, definition.idl_type ?? name)) {
     return {
       seam: `accounts.${name}`,
       kind: "self_initializing_account",
@@ -483,8 +576,8 @@ function classifyAdapterAccount(
 }
 
 function hasAccountDiscriminator(idl: GenericIdl, name: string): boolean {
-  const target = normalizeIdlName(name);
-  const account = idl.accounts.find((entry) => normalizeIdlName(entry.name) === target);
+  const target = normalizeName(name);
+  const account = idl.accounts.find((entry) => normalizeName(entry.name) === target);
   return account?.discriminator !== undefined && account.discriminator.length > 0;
 }
 
@@ -668,11 +761,6 @@ export function normalizeGap(gap: GenesisGap): GenesisGap {
 function byKey(a: [string, unknown], b: [string, unknown]): number {
   return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
 }
-
-function normalizeIdlName(value: string): string {
-  return value.replace(/-/g, "_").toLowerCase();
-}
-
 
 
 function rustIdent(value: string): string {

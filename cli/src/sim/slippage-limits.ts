@@ -1,0 +1,56 @@
+// The arg by which a caller refuses a bad price: the least a call may hand
+// back. Sent as 0, the call takes any price, so a loss in the run may be one a
+// real caller's limit would have refused.
+import type { Adapter } from "../schemas/adapter.js";
+import { argLeaves, type ArgLeaf } from "./arg-leaves.js";
+import type { GenericIdl } from "./idl.js";
+import { sends, type PersonaDefinition } from "./render-flows.js";
+
+/** What a call hands back, which a `min_` arg sets a limit under. */
+const RECEIVED_WORDS = new Set(["out", "output", "received", "credit"]);
+/** A limit, rate, key or time that carries an amount's word is still not an amount. */
+export const NOT_AMOUNT_WORDS = new Set([
+  "min", "max", "minimum", "maximum", "bps", "fee", "fees", "rate", "ratio", "id", "index", "epoch", "slot", "time", "price", "limit", "cap", "expected", "threshold", "multiplier", "factor"
+]);
+const UNSIGNED = new Set(["u8", "u16", "u32", "u64", "u128"]);
+
+/** `min_shares_out`: a minimum rate or price is not one, and neither is a minimum deposit. */
+export function isSlippageLimit(arg: ArgLeaf): boolean {
+  if (typeof arg.type !== "string" || !UNSIGNED.has(arg.type)) return false;
+  const [first, ...rest] = argWords(arg);
+  return (first === "min" || first === "minimum") && rest.some((word) => RECEIVED_WORDS.has(word)) && !rest.some((word) => NOT_AMOUNT_WORDS.has(word));
+}
+
+export function argWords(arg: ArgLeaf): string[] {
+  const name = arg.path.split(".").at(-1)!;
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split("_");
+}
+
+/** An instruction the adapter sends with no limit on its price, and the args that would set one. */
+export interface AnyPriceCall {
+  instruction: string;
+  action: string;
+  args: string[];
+}
+
+/** The mapped instructions whose slippage limit the generated executor sends as 0 for some persona. */
+export function anyPriceCalls(adapter: Adapter, idl: GenericIdl): AnyPriceCall[] {
+  return Object.entries(adapter.instructions).flatMap(([instruction, mapping]) => {
+    const definition = idl.instructions.find((candidate) => candidate.name === instruction);
+    if (!definition) return [];
+    const senders = Object.values(adapter.personas).filter((persona) => sends(persona, mapping.action));
+    const args = argLeaves(definition.args, idl)
+      .filter((arg) => arg.path !== mapping.amount && isSlippageLimit(arg) && isZero(mapping.args?.[arg.path], senders))
+      .map((arg) => arg.path);
+    return args.length > 0 ? [{ instruction, action: mapping.action, args }] : [];
+  });
+}
+
+/** An arg the adapter leaves out is sent as 0. */
+function isZero(value: unknown, senders: PersonaDefinition[]): boolean {
+  if (typeof value === "string" && value.startsWith("@persona.")) {
+    const key = value.slice("@persona.".length);
+    return senders.some((persona) => isZero(persona.persona_args?.[key], []));
+  }
+  return value === undefined || value === false || Number(value) === 0;
+}

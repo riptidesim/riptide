@@ -29,12 +29,12 @@ test("the executor reads a shared and a per-actor observation from their token a
   const adapter = validateAdapter(escrowRaw(), ESCROW);
   const executor = renderExecutor(adapter, ESCROW_IDL);
   // The vault is one account; each actor reads its own token A account.
-  assert.match(executor, /let obs_vault = sim\.accounts\.vault\.try_get\("vault"\);/);
+  assert.match(executor, /let export = sim\.accounts\.vault\.try_get\("vault"\);/);
   assert.match(executor, /\.filter_map\(\|\(idx, agent\)\| sim\.accounts\.maker_token_account_a\.try_agent\(idx\)\.map\(\|account\| \(agent\.agent_id\.clone\(\), account\)\)\)/);
   // An SPL token account's amount sits at byte 64, eight bytes wide.
   // A closed vault leaves `vault_a` unavailable, so no trigger on it fires; a token
   // account that does not exist reads 0 where the adapter says so (`missing = "zero"`).
-  assert.match(executor, /if let Some\(addr\) = obs_vault_bound\.get\(&agent\.agent_id\)\.copied\(\)\.unwrap_or\(obs_vault\) \{\s+if world\.get_account\(&addr\)\.is_none\(\) \{\s+builder = builder\.unavailable\("vault_a"\);\s+\} else if let Some\(value\) = observed_uint\(world, &addr, 64, 8\) \{\s+builder = builder\.observe\("vault_a", ObservationValue::UInt\(value\)\);/);
+  assert.match(executor, /if let Some\(addr\) = obs_vault\.get\(&agent\.agent_id\)\.copied\(\)\.flatten\(\) \{\s+if world\.get_account\(&addr\)\.is_none\(\) \{\s+builder = builder\.unavailable\("vault_a"\);\s+\} else if let Some\(value\) = observed_uint\(world, &addr, 64, 8\) \{\s+builder = builder\.observe\("vault_a", ObservationValue::UInt\(value\)\);/);
   assert.match(executor, /if let Some\(addr\) = obs_maker_token_account_a\.get\(&agent\.agent_id\)\.copied\(\) \{\s+if world\.get_account\(&addr\)\.is_none\(\) \{\s+builder = builder\.observe\("my_a_balance", ObservationValue::UInt\(0\)\);/);
   assert.match(executor, /use riptide_sim::kernel::types::\{[^}]*ObservationValue/);
   // flows.rs hands the declared builder to `observe`, so a later `from` needs no flows.rs change.
@@ -95,10 +95,11 @@ test("an observation read from an address field is a named problem, not a number
 test("a shared role the recipe binds is read, for each actor, from the account its bindings give it", () => {
   const executor = renderExecutor(validateAdapter(escrowRaw(), ESCROW), ESCROW_IDL);
   // Dan is bound to Carla's offer, so his `vault_a` reads Carla's vault, not the exported one of Ana.
-  assert.match(executor, /\.filter_map\(\|\(agent, actor\)\| sim\.bindings\.slot\(actor, "vault"\)\.map\(\|account\| \(agent\.agent_id\.clone\(\), account\)\)\)/);
-  assert.match(executor, /if let Some\(addr\) = obs_vault_bound\.get\(&agent\.agent_id\)\.copied\(\)\.unwrap_or\(obs_vault\) \{/);
-  // An actor whose bindings name different vaults has no one vault to read.
-  assert.match(executor, /if obs_vault_bound\.get\(&agent\.agent_id\) == Some\(&None\) \{\s+builder = builder\.unavailable\("vault_a"\);/);
+  const [makers, takers] = ["refund_offer", "take_offer"].map((instruction) => String.raw`&\[\("${instruction}", "vault"\)\],\s+`);
+  assert.match(executor, new RegExp(String.raw`let obs_vault_seats: \[&\[\(&str, &str\)\]; 4\] = \[\s+${makers}${makers}${takers}${takers}\];`));
+  assert.match(executor, /watched_account\(&sim\.bindings, actor, seats, export\)/);
+  // An actor whose instructions are sent different vaults has no one vault to read.
+  assert.match(executor, /if obs_vault\.get\(&agent\.agent_id\) == Some\(&None\) \{\s+builder = builder\.unavailable\("vault_a"\);/);
   // Every actor of the fixture is bound to its own vault, so none reads the export by default.
   assert.deepEqual(partlyBoundObservations(validateAdapter(escrowRaw(), ESCROW), ESCROW_IDL), []);
 });

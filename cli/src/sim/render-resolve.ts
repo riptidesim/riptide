@@ -54,7 +54,9 @@ export function renderResolve(
     .map((account) => `        let ${local(account)} = free.${names.ident(account)};`)
     .join("\n");
 
-  const usesProgramId = plan.steps.some((step) => step.how === "pda" && step.program.kind === "self");
+  const usesProgramId =
+    plan.steps.some((step) => step.how === "self_program" || (step.how === "pda" && step.program.kind === "self")) ||
+    ix.accounts.some((account) => account.mayBeNone && (account.signer || account.writable));
   const readsWorld = plan.steps.some(
     (step) => step.how === "relation" || (step.how === "pda" && step.seeds.some((seed) => seed.kind === "field"))
   );
@@ -65,6 +67,8 @@ export function renderResolve(
       switch (step.how) {
         case "address":
           return `        let ${target}: Pubkey = "${step.address}".parse().expect("IDL address is valid");`;
+        case "self_program":
+          return `        let ${target} = program_id;`;
         case "relation":
           return `        let ${target} = read_pubkey(world, &${local(step.from)}, ${step.offset}, "${ix.name}", "${step.from}", "${step.account}")?;`;
         case "pda": {
@@ -83,10 +87,11 @@ export function renderResolve(
     .join("\n");
 
   const metas = ix.accounts
-    .map(
-      (account) =>
-        `            ${names.ident(account.name)}: AccountMeta { pubkey: ${local(account.name)}, is_signer: ${account.signer}, is_writable: ${account.writable} },`
-    )
+    .map((account) => {
+      // An optional account left out is the program id, which neither signs nor is written.
+      const flag = (value: boolean) => (value && account.mayBeNone ? `${local(account.name)} != program_id` : String(value));
+      return `            ${names.ident(account.name)}: AccountMeta { pubkey: ${local(account.name)}, is_signer: ${flag(account.signer)}, is_writable: ${flag(account.writable)} },`;
+    })
     .join("\n");
 
   const freeDoc = plan.free.length === 0 ? "none" : plan.free.map((account) => `\`${account}\``).join(", ");
@@ -100,6 +105,7 @@ impl ${names.builderStruct} {
     /// Sets every account of \`${ix.name}\` from \`free\` plus what the IDL declares:
     /// fixed addresses, PDA seeds and \`has_one\` relations. Set the args first;
     /// arg seeds read them. Accounts a seed or relation reads must already exist.
+    /// Pass the program id to leave an optional account out.
     pub fn resolve(self, world: &World, free: ${freeStruct}) -> Result<Self> {
 ${readsWorld ? "" : "        let _ = world;\n"}${usesProgramId ? "        let program_id = self.program_id;\n" : ""}${freeBindings}
 ${derivations}
@@ -124,7 +130,7 @@ function seedExpr(
     case "field":
       return `&${fieldBinding}`;
     case "arg": {
-      const value = `self.data.${ident(seed.arg)}`;
+      const value = `self.data.${seed.arg.split(".").map(ident).join(".")}`;
       switch (seed.type) {
         case "pubkey":
           return `&${value}.to_bytes()`;

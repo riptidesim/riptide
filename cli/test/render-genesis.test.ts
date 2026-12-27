@@ -68,7 +68,7 @@ test("each taker's take_offer is sent against the offer the recipe binds for the
   // make_offer leaves token_program free; the recipe fills in the token program, as actions do.
   assert.match(compiled.genesisRs!, /token_program: Pubkey::from_str\("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"\)/);
   const executor = renderExecutor(adapter, ESCROW_IDL);
-  assert.match(executor, /offer: match self\.bindings\.get\(actor, "take_offer", "offer"\) \{\s+Some\(bound\) => bound,\s+None => self\.offer\.ok_or_else\(\|\| riptide_sim::AccountUnassigned::error\("take_offer", "offer"\)\)\?,/);
+  assert.match(executor, /offer: sent_account\(&self\.bindings, actor, "take_offer", "offer", self\.offer\)\s+\.ok_or_else\(\|\| riptide_sim::AccountUnassigned::error\("take_offer", "offer"\)\)\?,/);
   // `maker` and `vault` are derived from the offer, so the bound ones are checked against it.
   assert.match(executor, /self\.bindings\.check_derived\(actor, "take_offer", "maker", &builder\.resolved_accounts\(\)\?\.maker\.pubkey\)\?;/);
   assert.match(executor, /self\.bindings\.check_derived\(actor, "take_offer", "vault", &builder\.resolved_accounts\(\)\?\.vault\.pubkey\)\?;/);
@@ -100,7 +100,7 @@ test("the fundraiser recipe names the maker refund cannot derive, and leaves the
   // contribute creates the contributor's record on first use, so nothing makes it required.
   const contribute = executor.slice(executor.indexOf("fn build_contribute("), executor.indexOf("fn exec_contribute("));
   assert.doesNotMatch(contribute, /require_account/);
-  assert.match(executor, /maker: match self\.bindings\.get\(actor, "refund", "maker"\)/);
+  assert.match(executor, /maker: sent_account\(&self\.bindings, actor, "refund", "maker", /);
 });
 
 test("a recipe amount the sweep sets reads the run's coordinate, and only an unsigned arg can be swept", () => {
