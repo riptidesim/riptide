@@ -1722,7 +1722,13 @@ export function buildCorrectnessAssessmentModel(
   const scope = resolveCorrectnessScope(evidence, riskPlan);
   const results: RecordedModel = { surface: null, totals: null, correctness: evidence, scope };
   const breaks = describeBreaks(engineEvidence(results));
-  if (breaks !== null && !nonEmpty(inputs.riskPlan?.target_claim)) riskPlan.target_claim = BROKEN_CORRECTNESS_CLAIM;
+  const wrong = breaks !== null ? "an invariant broke in them" : whatFailed(evidence.guided_sim);
+  if (wrong !== null && !nonEmpty(inputs.riskPlan?.target_claim)) {
+    // The default claim says nothing went wrong; here it says what was looked at and what did.
+    riskPlan.target_claim =
+      "Bounded correctness claim: the result covers only the assessed guided-sim flows under the declared, fixed-seed " +
+      `inputs, and ${wrong}.`;
+  }
   const verdict = withoutRefutedSend(results, resolveCorrectnessVerdict(evidence, inputs.verdict), () =>
     resolveCorrectnessVerdict(evidence, undefined)
   );
@@ -1839,10 +1845,11 @@ function resolveCorrectnessVerdict(
   };
 }
 
-/** The default claim where an invariant broke: it says what was looked at, and the finding says what broke. */
-const BROKEN_CORRECTNESS_CLAIM =
-  "Bounded correctness claim: the result covers only the assessed guided-sim flows under the declared, fixed-seed inputs, " +
-  "and an invariant broke in them.";
+function whatFailed(gs: AssessmentGuidedSimEvidence | null): string | null {
+  if (gs === null) return null;
+  if (gs.unexpected_errors > 0 || gs.panics > 0) return "they had unexpected errors or panics";
+  return gs.status === "passed" ? null : "the run did not pass";
+}
 
 function resolveCorrectnessRiskPlan(
   evidence: AssessmentCorrectnessEvidence,

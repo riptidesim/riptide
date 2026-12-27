@@ -86,6 +86,9 @@ its repair in `next`.
   so `assessment.md` said that no accounting-invariant breach was observed. The
   verdict is now `blocked`, and the report names the invariant and the number
   of runs. Assess such a run again if you relied on that verdict.
+- The default headline claim of a run without a sweep no longer says that no
+  unexpected error or panic was observed when there was one, or when the run did
+  not pass.
 - **An interrupted run is never read as a finished one.** Ctrl-C, a kill or a
   closed terminal stops the simulation that `sim run --out` started, which used
   to keep running, and removes temporary folders. The run folder then says the

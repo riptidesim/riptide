@@ -227,9 +227,9 @@ const CLEAN_CORRECTNESS_MD_SHA256 =
 const CLEAN_CORRECTNESS_JSON_SHA256 =
   "3d3fb77af8994ea971fbb8e35f6f4f9f5e79054786ac0bf88bb5df96c3f638f0";
 const FINDING_CORRECTNESS_MD_SHA256 =
-  "7de6b6aaea7f8977910a9482e06e2be57585f811ec2c3c24ba9cb10741f85210";
+  "c3bb203bd4e701b42855885096f81b89db237f6dec45bc82a0306c0156b07cb9";
 const FINDING_CORRECTNESS_JSON_SHA256 =
-  "adcc3542d2090d87e9d416d72287460506df172885e98c2ea5f1aaffe38f446e";
+  "ed19a349a17435c9580049b598182901c255edce9baf1c3358af4fa1f29b9f29";
 
 function renderCorrectness(model: AssessmentModel): { markdown: string; json: string } {
   const narrative = generateAssessmentNarrative(model);

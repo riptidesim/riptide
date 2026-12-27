@@ -79,8 +79,11 @@ function checkUnreported(
     code: "validate_breach_unreported",
     message: `${ASSESSMENT_CONTEXT_FILE} reports no Breach, but the run shows an invariant broke ${list(breaks)}`,
     next:
-      "find the iterations in guided-sim-run.json whose invariant_fires is not empty or whose error says one was violated, report each invariant they name " +
-      `as "breached" and add its Breach (where it is a Gap now, run its Firing Check first), ${rerun}`
+      model.surface !== null && !engine.named
+        ? "run `riptide sim surface` on that run again with this Engine, then `riptide assess`, so the Engine Output names the invariant that broke; " +
+          `then report it as "breached" with its Breach, or as a Gap where its Firing Check does not fire, ${rerun}`
+        : "find the iterations in guided-sim-run.json whose invariant_fires is not empty or whose error says one was violated, report each invariant they name " +
+          `as "breached" and add its Breach, ${rerun}`
   });
 }
 

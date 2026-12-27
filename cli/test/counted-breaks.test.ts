@@ -42,12 +42,13 @@ test("validate: a Gap for one invariant does not excuse a break when another is 
     assert.equal(exitCode, 1, JSON.stringify(claimed));
     assert.deepEqual(codes, ["validate_breach_unreported"], JSON.stringify(claimed));
     assert.match(stdout, /reports no Breach, but the run shows an invariant broke at oracle_price 80 in 2 of 2 runs/);
-    assert.match(stdout, /report each invariant they name as .+breached.+ and add its Breach \(where it is a Gap now, run its Firing Check first\)/);
+    // An invariant that breaks on its own can never pass its Firing Check, so the way out has to be the name.
+    assert.match(stdout, /run `riptide sim surface` on that run again with this Engine, then `riptide assess`/);
   }
   const open = { [LTV]: gap, debt_below_collateral: gap };
   assert.equal((await gate(open, true)).exitCode, 0, "nothing is claimed about any invariant, so none of the claims is wrong");
 
-  // This Engine names the one that broke, so a Gap for that one is enough and one for the other is not.
+  // Surfaced again by this Engine, as the refusal says, the one that broke is named, so a Gap for that one is enough and one for the other is not.
   assert.equal((await gate({ [LTV]: gap, debt_below_collateral: held }, false)).exitCode, 0);
   assert.equal((await gate({ [LTV]: held, debt_below_collateral: gap }, false)).exitCode, 1);
 });
@@ -132,6 +133,7 @@ test("assess: a declared ready_to_send does not stand on runs with an unexpected
   for (const failed of [{ unexpected_errors: 1 }, { panics: 1 }, { status: "failed" }]) {
     const derived = (await assessRun([], undefined, failed)).verdict;
     assert.equal(derived.value, "blocked");
+    assert.doesNotMatch((await assessRun([], undefined, failed)).markdown, /breach was observed/, JSON.stringify(failed));
     assert.deepEqual((await assessRun([], "ready_to_send", failed)).verdict, derived, JSON.stringify(failed));
   }
   const clean = (await assessRun([], "ready_to_send")).verdict;
