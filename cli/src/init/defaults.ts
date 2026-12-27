@@ -20,14 +20,15 @@ import {
   type IdlFacts,
   type IdlInstructionFacts
 } from "./idl-facts.js";
-import { AccountEvidence, sameWhereNamed, signsForItself, type AccountIdentity, type AccountRole, type Evidence, type InstructionAccounts, type SlotMapping } from "./account-evidence.js";
+import { AccountEvidence, signsForItself, type AccountRole, type Evidence, type Grounds, type InstructionAccounts, type SlotMapping } from "./account-evidence.js";
+import { mayBe, sameAccount, type AccountIdentity, type KeyValue } from "./account-identity.js";
 import { ADAPTER_LINEAGE_TEXT_MAX_LEN } from "../schemas/adapter.js";
 import type { ArgLeaf } from "../sim/arg-leaves.js";
 import { argWords, isSlippageLimit, NOT_AMOUNT_WORDS } from "../sim/slippage-limits.js";
 import { NO_ANCHOR_FACTS, type AnchorProgramFacts, type UnlistedPda } from "../sim/anchor-source.js";
 import { DEFAULT_ACTOR_PERSONA } from "./personas-catalog.js";
 
-export interface DefaultedAccount {
+export type DefaultedAccount = Grounds & {
   /** Adapter key: the slot name, or another when a different account has that name. */
   name: string;
   /** The instruction account slot it fills. */
@@ -35,13 +36,12 @@ export interface DefaultedAccount {
   kind: "agent" | "shared";
   space: number;
   holds: AccountRole["holds"];
-  evidence: Evidence;
-  basis: string;
+  is: AccountIdentity;
   /** The instructions whose slot it fills. */
   usedBy: string[];
   /** Fields a mapped instruction can change; empty when only an unmapped one touches the account. */
   observations: Array<{ field: string; type: "int" | "uint" | "bool" | "pubkey" }>;
-}
+};
 
 export interface DefaultedInstruction {
   name: string;
@@ -220,7 +220,7 @@ function whatToDeclare(
   ];
   const unknown = open.some(({ holds }) => holds === undefined) && facts.accounts.length > 0;
   const undecided = undecidedAccounts(instruction, mappings, declared, evidence);
-  const chosen = choices.map(({ slot, fits }): SlotMapping => ({ slot, how: "account", evidence: "guessed", basis: "", entry: `<${fits.map((fit) => fit.entry).join(" or ")}>` }));
+  const chosen = choices.map(({ slot, fits }): SlotMapping => ({ slot, how: "account", evidence: "guessed", basis: "the developer's choice", entry: `<${fits.length === 1 ? `${fits[0]!.entry} or another entry` : fits.map((fit) => fit.entry).join(" or ")}>` }));
   return (
     [
       ...already.map(({ name, kind }) => `\`${name}\` is declared as \`${kind}\`, for the instructions where that is known: check it is the one this instruction should take, or declare another and name it in \`account_entries\``),
@@ -259,8 +259,17 @@ function assumptions(accounts: DefaultedAccount[], instructions: DefaultedInstru
     const same = pdas.get(account.slot)!.sameAs.filter((other) => other > account.name || !accounts.some(({ name }) => name === other));
     for (const other of same) lines.push(`\`${account.name}\` and \`${other}\` have the same seeds: setup must give both names one address.`);
   }
+  for (const account of accounts) {
+    const alike = accounts.filter(({ name, slot, kind, holds }) => name > account.name && slot === account.slot && kind === account.kind && JSON.stringify(holds) === JSON.stringify(account.holds));
+    for (const other of alike) {
+      const what = (one: DefaultedAccount) => `\`${one.name}\` (${identityText(one.is) || "which the source does not say"})`;
+      lines.push(`The source does not say whether ${what(account)} and ${what(other)} are one account: if they are, setup must give both names one address.`);
+    }
+  }
   for (const instruction of instructions) {
-    const guesses = instruction.accounts.filter((mapping) => mapping.evidence === "guessed" && mapping.how !== "account");
+    // A guessed entry has a line of its own above; one another instruction proves does not.
+    const provenElsewhere = (mapping: SlotMapping) => accounts.some(({ name, evidence }) => name === mapping.entry && evidence === "proven");
+    const guesses = instruction.accounts.filter((mapping) => mapping.evidence === "guessed" && (mapping.how !== "account" || provenElsewhere(mapping)));
     const said = guesses.map((mapping) => `\`${mapping.slot}\` ${GUESS_WORDING[mapping.how]} (${mapping.basis})`);
     if (instruction.amount !== undefined) said.push(`\`${instruction.amount}\` is the amount a persona sizes (its name)`);
     if (instruction.floors.length > 0) {
@@ -335,7 +344,7 @@ function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: stri
         );
         return;
       }
-      // The strongest evidence any instruction gives for this reading stands for it.
+      // They are one account whatever each instruction shows of it, so the one that proves it speaks for it.
       const { mapping } = reading.uses.find((use) => use.mapping.evidence === "proven") ?? reading.uses[0]!;
       accounts.push({
         name: entry,
@@ -343,8 +352,8 @@ function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: stri
         kind: role.kind,
         space,
         holds,
-        evidence: mapping.evidence,
-        basis: mapping.basis,
+        is: role.is,
+        ...(mapping.evidence === "proven" ? { evidence: mapping.evidence, basis: mapping.basis, at: mapping.at } : { evidence: mapping.evidence, basis: mapping.basis, ...(mapping.at ? { at: mapping.at } : {}) }),
         usedBy: reading.uses.map((use) => use.instruction),
         observations:
           "decoder" in holds
@@ -356,13 +365,13 @@ function chooseRoles(candidates: Candidate[], facts: IdlFacts, unsupported: stri
       });
     });
     for (const use of unclear) {
-      const fitting = fits.filter(({ reading }) => roleKey(reading.role) === roleKey(use.role) && sameWhereNamed(reading.role.is, use.role.is));
+      const fitting = fits.filter(({ reading }) => roleKey(reading.role) === roleKey(use.role) && mayBe(use.role.is, reading.role.is));
       const named = fitting.map(({ entry, reading }) => {
         const what = identityText(reading.role.is);
         return `\`${entry}\` (${what ? `${what}, ` : ""}in ${reading.uses.map(({ instruction }) => `\`${instruction}\``).join(", ")})`;
       });
       filled.set(useKey(slot, use.instruction), {
-        reason: `fits more than one account${named.length > 0 ? `, ${named.join(" or ")}` : " other instructions take under that name"}, and nothing says which`,
+        reason: `${use.role.is.open!.reason}${named.length > 0 ? `: it could be ${named.join(" or ")}${named.length === 1 ? ", or another" : ""}` : ""}`,
         fits: fitting.map(({ entry, reading }) => ({ entry, role: reading.role }))
       });
     }
@@ -402,48 +411,40 @@ interface Reading {
 
 /**
  * The different accounts one slot name stands for, the most used first, and
- * the uses that fit two of them. A use whose mint, authority or stored key the
- * source does not name is taken for the one account it fits; when it fits two
- * that differ, only the developer knows which it is.
+ * the uses the source leaves open. Uses are one account only when the source
+ * gives them the same values: one that names no mint is not taken for the only
+ * account whose mint is named.
  */
 function distinctReadings(uses: Use[]): { readings: Reading[]; unclear: Use[] } {
-  const readings: Reading[] = [];
-  const unclear: Use[] = [];
-  for (const use of uses) {
-    const like = uses.filter((other) => sameRole(use.role, other.role));
-    if (like.some((a) => like.some((b) => !sameRole(a.role, b.role)))) {
-      unclear.push(use);
-      continue;
-    }
-    // Every clear use that fits this one fits the others that do, so the first is the only one.
-    const reading = readings.find((candidate) => candidate.uses.some((other) => sameRole(use.role, other.role)));
-    if (reading) {
-      reading.uses.push(use);
-      reading.role = { ...reading.role, is: { ...use.role.is, ...reading.role.is } };
-    } else readings.push({ role: use.role, uses: [use] });
+  let readings: Reading[] = [];
+  for (const use of uses.filter(({ role }) => !role.is.open)) {
+    // A use can share one value with one reading and another with a second: then all three are one.
+    const same = readings.filter((reading) => reading.uses.some((other) => sameRole(use.role, other.role)));
+    const parts = [...same, { role: use.role, uses: [use] }];
+    readings = [...readings.filter((reading) => !same.includes(reading)), { role: { ...use.role, is: allSaid(parts.map(({ role }) => role.is)) }, uses: parts.flatMap((part) => part.uses) }];
   }
   const count = (reading: Reading) => reading.uses.filter((use) => use.usable).length;
-  return { readings: readings.sort((a, b) => count(b) - count(a)), unclear };
+  return { readings: readings.sort((a, b) => count(b) - count(a)), unclear: uses.filter(({ role }) => role.is.open) };
 }
 
 function sameRole(left: AccountRole, right: AccountRole): boolean {
-  return roleKey(left) === roleKey(right) && sameWhereNamed(left.is, right.is);
+  return roleKey(left) === roleKey(right) && sameAccount(left.is, right.is);
 }
 
-/** What the source calls an account, by the parts that set it apart. */
-function identityNames(is: AccountIdentity = {}): Array<{ part: keyof AccountIdentity; name: string }> {
-  const { mint, authority, key } = is;
-  return [
-    ...(mint === undefined ? [] : [{ part: "mint" as const, name: mint }]),
-    ...(authority === undefined ? [] : [{ part: "authority" as const, name: authority }]),
-    ...(key === undefined ? [] : [{ part: "key" as const, name: `${key.holder}.${key.field}` }])
-  ];
+const PARTS = ["mint", "authority", "address"] as const;
+
+/** Everything any instruction says of one account. */
+function allSaid(identities: AccountIdentity[]): AccountIdentity {
+  return Object.fromEntries(
+    PARTS.flatMap((part) => {
+      const values = identities.flatMap((is) => is[part] ?? []);
+      return values.length === 0 ? [] : [[part, { ...values[0]!, keys: [...new Set(values.flatMap(({ keys }) => keys))].sort() } satisfies KeyValue]];
+    })
+  );
 }
 
-function identityText(is: AccountIdentity | undefined): string {
-  return identityNames(is)
-    .map(({ part, name }) => (part === "key" ? `the key \`${name}\` stores` : `${part} \`${name}\``))
-    .join(", ");
+function identityText(is: AccountIdentity): string {
+  return PARTS.flatMap((part) => (is[part] && !is[part].keys.includes("actor") ? [part === "address" ? `it is ${is[part].shown}` : `${part} ${is[part].shown}`] : [])).join(", ");
 }
 
 function useKey(slot: string, instruction: string): string {
@@ -453,11 +454,13 @@ function useKey(slot: string, instruction: string): string {
 /** A name for a second account under one slot name: after what sets it apart, else after an instruction that takes it. */
 function freeName(slot: string, reading: Reading, readings: Reading[], taken: Set<string>): string {
   const others = readings.filter((other) => other !== reading);
-  const apart = identityNames(reading.role.is).flatMap(({ part, name }) => {
-    const names = others.flatMap((other) => identityNames(other.role.is).filter((entry) => entry.part === part).map((entry) => entry.name));
-    const short = name.split(".").at(-1)!;
-    if (names.length === 0) return [];
-    return names.some((other) => other.split(".").at(-1) === short) ? [`${slot}_${name.replaceAll(".", "_")}`] : [`${slot}_${short}`];
+  const nameOf = (is: AccountIdentity, part: (typeof PARTS)[number]) => /^`(?:\w+::)*([\w.]+)`/.exec(is[part]?.shown ?? "")?.[1]?.toLowerCase();
+  const last = (name: string) => name.split(".").at(-1)!;
+  const apart = PARTS.flatMap((part) => {
+    const name = nameOf(reading.role.is, part);
+    const names = others.flatMap((other) => nameOf(other.role.is, part) ?? []);
+    if (name === undefined || names.length === 0 || names.includes(name)) return [];
+    return names.some((other) => last(other) === last(name)) ? [`${slot}_${name.replaceAll(".", "_")}`] : [`${slot}_${last(name)}`];
   });
   const user = (reading.uses.find((use) => use.usable) ?? reading.uses[0]!).instruction;
   const names = [...apart, `${slot}_in_${user}`];
@@ -644,7 +647,7 @@ export function renderDefaultAdapter(input: RenderDefaultAdapterInput): string {
 
   const accountBlocks = plan.accounts
     .map(
-      (account) => `# ${account.evidence}: ${account.basis}
+      (account) => `# ${account.evidence}: ${account.basis}${account.at === undefined ? "" : ` (${account.at})`}
 [accounts.${tomlKey(account.name)}]
 kind = "${account.kind}"
 ${[`space = ${account.space}`, ...holdsLines(account)].join("\n")}`

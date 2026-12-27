@@ -23,7 +23,7 @@ interface Mapping {
   amount: string | null;
   args: Record<string, number>;
   source_read: boolean;
-  accounts: Array<{ slot: string; how: string; entry?: string; evidence: string; basis: string }>;
+  accounts: Array<{ slot: string; how: string; entry?: string; evidence: string; basis: string; at?: string }>;
 }
 interface AdapterJson {
   mapped_instructions: string[];
@@ -43,7 +43,10 @@ const field = (from: string, account: string) => ({ kind: "account", path: from,
 const u64 = (name: string) => ({ name, type: "u64" });
 const DISCRIMINATOR = [1, 2, 3, 4, 5, 6, 7, 8];
 
-async function init(idl: Record<string, unknown>, source?: string) {
+const USDC_CONST = `pub const USDC_MINT: Pubkey = pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");`;
+const GEM_CONST = `pub const GEM_MINT: Pubkey = Pubkey::from_str_const("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB");`;
+
+async function init(idl: Record<string, unknown>, source?: string, otherFiles: Record<string, string> = {}) {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "riptide-init-evidence-"));
   await mkdir(path.join(cwd, "target", "deploy"), { recursive: true });
   await mkdir(path.join(cwd, "target", "idl"), { recursive: true });
@@ -55,7 +58,7 @@ async function init(idl: Record<string, unknown>, source?: string) {
   );
   if (source !== undefined) {
     await mkdir(path.join(cwd, "programs", "bank", "src"), { recursive: true });
-    await writeFile(path.join(cwd, "programs", "bank", "src", "lib.rs"), source);
+    for (const [file, text] of Object.entries({ ...otherFiles, "lib.rs": source })) await writeFile(path.join(cwd, "programs", "bank", "src", file), text);
   }
   let stdout = "";
   const exit = await runInit({ force: false, dir: cwd, json: true }, { stdoutWrite: (chunk) => void (stdout += chunk), stderrWrite: () => undefined });
@@ -190,7 +193,7 @@ pub struct MoveFunds<'info> {
     pub user: Signer<'info>,
     #[account(mut, token::mint = deposit_mint, token::authority = vault_state)]
     pub vault_tokens: InterfaceAccount<'info, TokenAccount>,
-    #[account(mut, constraint = user_tokens.owner == user.key() @ BankError::NotYours)]
+    #[account(mut, token::mint = deposit_mint, constraint = user_tokens.owner == user.key() @ BankError::NotYours)]
     pub user_tokens: InterfaceAccount<'info, TokenAccount>,
     pub deposit_mint: InterfaceAccount<'info, Mint>,
     pub token_program: Interface<'info, TokenInterface>,
@@ -431,11 +434,12 @@ test("the lines offered for an instruction whose slot means something else elsew
 #[derive(Accounts)]
 pub struct MoveOut<'info> {
     pub user: Signer<'info>,
-    #[account(mut, constraint = vault_tokens.owner == user.key())]
+    #[account(mut, constraint = vault_tokens.owner == user.key(), constraint = vault_tokens.mint == GEM_MINT)]
     pub vault_tokens: InterfaceAccount<'info, TokenAccount>,
     #[account(mut)]
     pub destination: InterfaceAccount<'info, TokenAccount>,
-}`;
+}
+${GEM_CONST}`;
   const { json } = await init({ ...BANK_IDL, instructions: [deposit, moveOut] }, source);
   const { next } = unmapped(json, "move_out");
   const [, entry] = /account_entries = \{ vault_tokens = "(\w+)" \}/.exec(next)!;
@@ -817,7 +821,7 @@ test("one slot name for token accounts of two mints is two accounts", async () =
   const move = (name: string, mint: string) => ({
     name,
     discriminator: [name.length],
-    accounts: [{ name: "owner", signer: true }, { name: "owner_tokens", writable: true }, { name: "bank_vault", writable: true }, { name: mint }],
+    accounts: [{ name: "owner", signer: true }, { name: "owner_tokens", writable: true }, { name: mint }],
     args: [u64("amount")]
   });
   const struct = (name: string, mint: string) => `
@@ -826,8 +830,6 @@ pub struct ${name}<'info> {
     pub owner: Signer<'info>,
     #[account(mut, token::mint = ${mint}, token::authority = owner)]
     pub owner_tokens: Account<'info, TokenAccount>,
-    #[account(mut)]
-    pub bank_vault: Account<'info, TokenAccount>,
     pub ${mint}: Account<'info, Mint>,
 }`;
   const names = [["stake", "gem_mint"], ["unstake", "gem_mint"], ["deposit", "usdc_mint"]] as const;
@@ -849,8 +851,6 @@ ${names.map(([name, mint]) => struct(camel(name), mint)).join("\n")}`
   assert.deepEqual(toml.instructions.deposit?.account_entries, { owner_tokens: "owner_tokens_usdc_mint" });
   assert.equal(toml.instructions.stake?.account_entries, undefined);
   assert.deepEqual(toml.accounts.owner_tokens_usdc_mint, toml.accounts.owner_tokens);
-  // Its mint is not declared, so nothing shows it is not the same vault.
-  assert.equal(slotOf(json, "deposit", "bank_vault")?.entry, "bank_vault");
 });
 
 // Accounts that store the actor's profile PDA, not the actor's own key.
@@ -955,7 +955,7 @@ pub struct Redeem<'info> {
 
 // Instructions of a bank whose token slots carry one name for several accounts.
 const token = (constraint: string) => `#[account(mut${constraint && `, ${constraint}`})]\n    pub owner_tokens: Account<'info, TokenAccount>,`;
-async function initMoves(moves: Array<{ name: string; account: string; accounts?: object[]; fields?: string }>) {
+async function initMoves(moves: Array<{ name: string; account: string; accounts?: object[]; fields?: string }>, otherFiles: Record<string, string> = { "constants.rs": `${USDC_CONST}\n${GEM_CONST}` }) {
   const camel = (name: string) => name[0]!.toUpperCase() + name.slice(1);
   return init(
     {
@@ -982,7 +982,8 @@ pub struct ${camel(name)}<'info> {
     ${fields}
 }`
   )
-  .join("\n")}`
+  .join("\n")}`,
+    otherFiles
   );
 }
 const mintField = (name: string) => ({ accounts: [{ name }], fields: `pub ${name}: Account<'info, Mint>,` });
@@ -1001,7 +1002,7 @@ test("a token account that fits two entries is left to the developer, with both 
     const { json, toml } = await initMoves(order);
     assert.deepEqual([...json.mapped_instructions].sort(), ["deposit", "stake", "unstake"]);
     const { reason, next } = unmapped(json, "withdraw");
-    assert.match(reason, /`owner_tokens` fits more than one account/);
+    assert.match(reason, /`owner_tokens` is a token account whose mint the source does not name: it could be/);
     for (const [entry, mint] of [["owner_tokens", "gem_mint"], ["owner_tokens_usdc_mint", "usdc_mint"]] as const) {
       assert.ok(entry in toml.accounts, entry);
       assert.match(reason, new RegExp(`\\\`${entry}\\\` \\(mint \\\`${mint}\\\``));
@@ -1021,8 +1022,8 @@ test("two pools' mints are two mints, though both are called `mint`", async () =
 
 test("an optional account the sim would send anyway is not called left out", async () => {
   const { json, toml } = await initMoves([
-    { name: "deposit", account: "token::authority = owner", ...mintField("reward_mint") },
-    { name: "stake", account: "token::authority = owner", accounts: [{ name: "reward_mint", optional: true }], fields: "pub reward_mint: Option<Account<'info, Mint>>," }
+    { name: "deposit", account: "token::mint = reward_mint, token::authority = owner", ...mintField("reward_mint") },
+    { name: "stake", account: "token::mint = USDC_MINT, token::authority = owner", accounts: [{ name: "reward_mint", optional: true }], fields: "pub reward_mint: Option<Account<'info, Mint>>," }
   ]);
   assert.ok("reward_mint" in toml.accounts);
   assert.deepEqual(json.mapped_instructions, ["deposit"]);
@@ -1033,7 +1034,139 @@ test("an optional account the sim would send anyway is not called left out", asy
 
 test("an optional well-known program is the program the sim sends, not left out", async () => {
   const { json } = await initMoves([
-    { name: "deposit", account: "token::authority = owner", accounts: [{ name: "token_program", optional: true }], fields: "pub token_program: Option<Program<'info, Token>>," }
+    { name: "deposit", account: "token::mint = USDC_MINT, token::authority = owner", accounts: [{ name: "token_program", optional: true }], fields: "pub token_program: Option<Program<'info, Token>>," }
   ]);
   assert.equal(slotOf(json, "deposit", "token_program")!.how, "program");
+});
+
+const OWNED = "token::authority = owner";
+
+test("two mints named by constants are two accounts, however the source names them", async () => {
+  for (const mint of [(name: string) => `token::mint = ${name}`, (name: string) => `constraint = owner_tokens.mint == ${name}`, (name: string) => `constraint = constants::${name} == owner_tokens.mint.key()`]) {
+    const { json, toml } = await initMoves([
+      { name: "deposit", account: `${mint("USDC_MINT")}, ${OWNED}` },
+      { name: "stake", account: `${mint("GEM_MINT")}, ${OWNED}` },
+      { name: "unstake", account: `${mint("GEM_MINT")}, ${OWNED}` }
+    ]);
+    assert.deepEqual(json.mapped_instructions, ["deposit", "stake", "unstake"], mint("X"));
+    const entries = json.mapped_instructions.map((name) => slotOf(json, name, "owner_tokens")!.entry!);
+    assert.notEqual(entries[0], entries[1]);
+    assert.equal(entries[1], entries[2]);
+    assert.ok(entries.every((entry) => entry in toml.accounts));
+  }
+});
+
+test("a mint slot fixed to a constant is the account of that constant only", async () => {
+  const mintAt = (constant: string) => ({ accounts: [{ name: "mint" }], fields: `#[account(address = ${constant})]\n    pub mint: Account<'info, Mint>,` });
+  const { json } = await initMoves([
+    { name: "deposit", account: `token::mint = mint, ${OWNED}`, ...mintAt("USDC_MINT") },
+    { name: "stake", account: `token::mint = mint, ${OWNED}`, ...mintAt("GEM_MINT") }
+  ]);
+  for (const slot of ["mint", "owner_tokens"]) assert.notEqual(slotOf(json, "deposit", slot)!.entry, slotOf(json, "stake", slot)!.entry, slot);
+});
+
+test("a constant whose address the source does not settle leaves the account unmapped, naming it", async () => {
+  const twice = `#[cfg(feature = "devnet")]\n${USDC_CONST}\n#[cfg(not(feature = "devnet"))]\n${GEM_CONST.replace("GEM_MINT", "USDC_MINT")}`;
+  for (const constants of ["", twice]) {
+    const { json } = await initMoves([{ name: "deposit", account: `token::mint = USDC_MINT, ${OWNED}` }], { "constants.rs": constants });
+    assert.deepEqual(json.mapped_instructions, []);
+    assert.match(unmapped(json, "deposit").reason, /`owner_tokens` must be `USDC_MINT`, whose address the program's source does not settle \(programs\/bank\/src\/lib\.rs:\d+\)/);
+  }
+});
+
+test("`a || b` is neither a nor b: the account is left to the developer with both named", async () => {
+  const pools = { accounts: [{ name: "pool_a" }, { name: "pool_b" }], fields: "pub pool_a: Account<'info, Pool>,\n    pub pool_b: Account<'info, Pool>," };
+  const either = "constraint = owner_tokens.mint == pool_a.mint || owner_tokens.mint == pool_b.mint";
+  for (const only of ["pool_a", "pool_b"]) {
+    const { json } = await initMoves([
+      { name: "deposit", account: `${either}, ${OWNED}`, ...pools },
+      { name: "stake", account: `token::mint = ${only}.mint, ${OWNED}`, ...pools }
+    ]);
+    assert.deepEqual(json.mapped_instructions, ["stake"], only);
+    assert.match(unmapped(json, "deposit").reason, /`owner_tokens` may be `pool_a\.mint` or `pool_b\.mint` \(programs\/bank\/src\/lib\.rs:\d+\)/);
+  }
+});
+
+test("`a && b` requires both", async () => {
+  const { json } = await initMoves([{ name: "deposit", account: "constraint = (owner_tokens.mint == USDC_MINT) && owner_tokens.owner == owner.key()" }]);
+  assert.equal(slotOf(json, "deposit", "owner_tokens")?.evidence, "proven");
+});
+
+test("an instruction that names no mint does not join the only one named elsewhere", async () => {
+  const { json } = await initMoves([
+    { name: "deposit", account: OWNED },
+    { name: "stake", account: `token::mint = GEM_MINT, ${OWNED}` }
+  ]);
+  assert.deepEqual(json.mapped_instructions, ["stake"]);
+  const { reason, next } = unmapped(json, "deposit");
+  assert.match(reason, /whose mint the source does not name: it could be `owner_tokens` \(mint `GEM_MINT`, in `stake`\), or another/);
+  assert.match(next, /owner_tokens = "<owner_tokens or another entry>"/);
+});
+
+test("an accounts struct defined twice maps nothing, whichever file is read last", async () => {
+  const old = `#[derive(Accounts)]
+pub struct Deposit<'info> {
+    pub owner: Signer<'info>,
+    ${token(`token::mint = GEM_MINT, ${OWNED}`)}
+}`;
+  for (const file of ["a_old.rs", "z_old.rs"]) {
+    const { json } = await initMoves(
+      [
+        { name: "deposit", account: `token::mint = USDC_MINT, ${OWNED}` },
+        { name: "stake", account: `token::mint = USDC_MINT, ${OWNED}` }
+      ],
+      { "constants.rs": `${USDC_CONST}\n${GEM_CONST}`, [file]: old }
+    );
+    assert.deepEqual(json.mapped_instructions, ["stake"], file);
+    const { reason } = unmapped(json, "deposit");
+    assert.match(reason, /`Deposit` is defined at/);
+    assert.ok(reason.includes(`programs/bank/src/${file}:2`) && /src\/lib\.rs:\d+/.test(reason), reason);
+  }
+});
+
+test("a signer under `||` is not the actor", async () => {
+  for (const rule of ["owner.key() == pool.mint || owner.key() == USDC_MINT", "owner.key() == USDC_MINT || owner.key() == pool.mint"]) {
+    const { json } = await initMoves([
+      { name: "close", account: `token::mint = USDC_MINT, ${OWNED}`, accounts: [{ name: "pool" }], fields: `#[account(constraint = ${rule})]\n    pub pool: Account<'info, Pool>,` }
+    ]);
+    assert.deepEqual(json.mapped_instructions, [], rule);
+  }
+});
+
+test("proven names the line that proves it", async () => {
+  const { json, body } = await initMoves([{ name: "deposit", account: `token::mint = USDC_MINT,\n        ${OWNED}` }]);
+  const { evidence, at } = slotOf(json, "deposit", "owner_tokens")!;
+  assert.equal(evidence, "proven");
+  // The source opens with an empty line: `token::mint` is on line 9, `token::authority` on 10.
+  assert.equal(at, "programs/bank/src/lib.rs:10, programs/bank/src/lib.rs:9");
+  assert.ok(body.includes(`(${at})\n[accounts.owner_tokens]`), body);
+  const vault = await init(BANK_IDL, BANK_RS);
+  for (const { instruction, accounts } of vault.json.mappings) {
+    for (const account of accounts) assert.ok(account.evidence !== "proven" || account.at, `${instruction}.${account.slot}`);
+  }
+});
+
+test("a check of an account's own state does not leave open which account it is, but it is not proof either", async () => {
+  const checked = (rule: string) => ({ accounts: [{ name: "pool" }], fields: `#[account(constraint = ${rule})]\n    pub pool: Account<'info, Pool>,` });
+  const move = { name: "deposit", account: `token::mint = USDC_MINT, ${OWNED}` };
+  const own = (await initMoves([{ ...move, ...checked("pool.is_open()") }])).json;
+  assert.equal(slotOf(own, "deposit", "pool")?.evidence, "guessed");
+  assert.match(slotOf(own, "deposit", "pool")!.basis, /`pool\.is_open\(\)`/);
+  const other = (await initMoves([{ ...move, ...checked("is_ours(&pool)") }])).json;
+  assert.match(unmapped(other, "deposit").reason, /`pool` is limited by a constraint init cannot follow \(`is_ours\(&pool\)`/);
+});
+
+test("the same seeds under two different accounts are two addresses", async () => {
+  const under = (pool: string) => ({
+    accounts: [{ name: "pool" }, { name: "pool_vault", writable: true }],
+    fields: `#[account(address = ${pool})]\n    pub pool: Account<'info, Pool>,\n    #[account(mut, seeds = [b"vault", pool.key().as_ref()], bump)]\n    pub pool_vault: Account<'info, TokenAccount>,`
+  });
+  const move = (name: string, pool: string) => ({ name, account: `token::mint = USDC_MINT, ${OWNED}`, ...under(pool) });
+  const { json } = await initMoves([move("deposit", "MAIN_POOL"), move("stake", "SIDE_POOL"), move("unstake", "SIDE_POOL")], {
+    "constants.rs": `${USDC_CONST}\n${USDC_CONST.replace("USDC_MINT", "MAIN_POOL")}\n${GEM_CONST.replace("GEM_MINT", "SIDE_POOL")}`
+  });
+  assert.deepEqual(json.mapped_instructions, ["deposit", "stake", "unstake"], JSON.stringify(json.unmapped_instructions));
+  const entries = json.mapped_instructions.map((name) => slotOf(json, name, "pool_vault")!.entry);
+  assert.notEqual(entries[0], entries[1]);
+  assert.equal(entries[1], entries[2]);
 });

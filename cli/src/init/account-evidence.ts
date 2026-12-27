@@ -5,9 +5,12 @@
 // it into a name or into the absence of a constraint, and says so wherever the
 // mapping is shown. A slot neither covers stays unresolved with its reason: a
 // missing mapping costs the agent a line, a wrong one costs it a run.
+//
+// Which account of its kind a slot takes is its identity (account-identity.ts):
+// the values the source fixes it to. One the source leaves open is ambiguous,
+// and is never mapped, however few accounts there are to choose from.
 
 import {
-  normalizeIdlName,
   observationTypeFor,
   storedKeyNames,
   type IdlAccountFacts,
@@ -15,50 +18,39 @@ import {
   type IdlFacts,
   type IdlInstructionFacts
 } from "./idl-facts.js";
-import { unlistedPdas, type AnchorAccountField, type AnchorProgramFacts, type AnchorTie, type UnlistedPda } from "../sim/anchor-source.js";
+import { unlistedPdas, type AnchorAccountField, type AnchorProgramFacts, type UnlistedPda } from "../sim/anchor-source.js";
 import { WELL_KNOWN_PUBKEYS, wellKnownPubkey } from "../sim/well-known.js";
+import { identity, IdentityReader, lookup, sameName, shownKey, type AccountIdentity, type KeyValue } from "./account-identity.js";
 
 export type Evidence = "proven" | "guessed";
+
+/** Where the IDL, not a line of source, declares it. */
+const IN_IDL = "the IDL";
+
+/** Why init says what it says of an account. Only what a named place declares is proven. */
+export type Grounds = { evidence: "proven"; basis: string; at: string } | { evidence: "guessed"; basis: string; at?: string };
+
+function grounds(evidence: Evidence, basis: string, at: string | undefined): Grounds {
+  return evidence === "proven" && at !== undefined ? { evidence, basis, at } : { evidence: "guessed", basis, ...(at === undefined ? {} : { at }) };
+}
 
 /** What an `[accounts.<slot>]` entry must say for a slot to be filled by it. */
 export interface AccountRole {
   kind: "agent" | "shared";
   /** The IDL account type held, or an SPL preset, or a fixed address. */
   holds: { idlType: string } | { decoder: "spl_token_account" | "spl_mint" } | { address: string };
-  /** What the source says that sets it apart from another account under the same slot name. */
-  is?: AccountIdentity;
+  /** Which account of that kind it is, as the source says. */
+  is: AccountIdentity;
 }
 
-export interface AccountIdentity {
-  /** For a token account, the mint the source names: an account, or the field that stores it (`pool_a.mint`). */
-  mint?: string;
-  /** For a shared token account, its authority, named the same way. */
-  authority?: string;
-  /** The stored key it must be: the field, and the account and IDL type that store it. */
-  key?: { field: string; holder: string; type?: string };
-}
-
-/** Nothing says the two differ: what both name is the same. */
-export function sameWhereNamed(left: AccountIdentity = {}, right: AccountIdentity = {}): boolean {
-  // `usdc_mint`, passed as an account, is what `config.usdc_mint` stores; `pool_a.mint` is not `pool_b.mint`.
-  const samePath = (a: string | undefined, b: string | undefined) =>
-    a === undefined || b === undefined || a === b || (a.includes(".") !== b.includes(".") && lastName(a) === lastName(b));
-  // A position and an order both store their `market`; two accounts of one type store two.
-  const sameKey = ({ key: a }: AccountIdentity, { key: b }: AccountIdentity) =>
-    a === undefined || b === undefined || (a.field === b.field && (a.holder === b.holder || a.type === undefined || a.type !== b.type));
-  return samePath(left.mint, right.mint) && samePath(left.authority, right.authority) && sameKey(left, right);
-}
-
-export interface SlotMapping {
+export type SlotMapping = Grounds & {
   slot: string;
   how: "actor" | "address" | "program" | "derived" | "left_out" | "account";
-  evidence: Evidence;
-  basis: string;
   /** Set for `how: "account"`. */
   role?: AccountRole;
   /** The `[accounts]` entry that fills the slot; set once init has named the entries. */
   entry?: string;
-}
+};
 
 export interface SlotProblem {
   slot: string;
@@ -79,6 +71,7 @@ export interface InstructionAccounts {
 const SETUP_NEXT = "call it in tick-0 setup or from a hand-authored flow, not as a persona action";
 
 const TOKEN_ACCOUNT = { decoder: "spl_token_account" } as const;
+const UNNAMED_MINT = "is a token account whose mint the source does not name";
 
 /** Fields that make an account one user's. `authority` alone does not: shared state stores one too. */
 const OWNER_FIELDS = new Set(["owner", "user", "trader", "player", "wallet", "delegate", "borrower", "depositor", "staker"]);
@@ -100,6 +93,8 @@ export class AccountEvidence {
   /** PDAs the source seeds and the IDL leaves out, by slot name. */
   readonly pdas: ReadonlyMap<string, UnlistedPda>;
 
+  private readonly identities: IdentityReader;
+
   constructor(
     private readonly facts: IdlFacts,
     private readonly source: AnchorProgramFacts
@@ -107,11 +102,17 @@ export class AccountEvidence {
     this.pdas = unlistedPdas(source, (instruction, account) =>
       facts.instructions.some((entry) => sameName(entry.name, instruction) && entry.accounts.some((slot) => sameName(slot.name, account) && slot.seeds !== undefined))
     );
+    this.identities = new IdentityReader(source, (instruction, slot) => {
+      const field = this.field(instruction, slot);
+      const listed = instruction.accounts.find((account) => account.name === slot);
+      return { isToken: field?.token !== undefined, type: listed && this.dataType(instruction, listed)?.type.name, seeds: listed?.seeds ? undefined : field?.seeds };
+    });
     for (const account of facts.accounts) this.usage.set(account.name, this.typeUsage(account));
   }
 
   instruction(instruction: IdlInstructionFacts): InstructionAccounts {
     const withheld =
+      this.unknownStruct(instruction) ??
       this.signsAsNewAccount(instruction) ??
       this.privilegedSigner(instruction) ??
       this.createsOnce(instruction) ??
@@ -124,7 +125,7 @@ export class AccountEvidence {
     for (const slot of instruction.accounts) {
       const found = this.slot(slot, instruction);
       if ("reason" in found) problems.push(found);
-      else mappings.push(this.withStoredKey(this.withUnlistedSeeds(found), instruction));
+      else mappings.push(this.withUnlistedSeeds(found));
     }
     return { mappings, problems, ...(withheld ? { withheld } : {}) };
   }
@@ -134,15 +135,16 @@ export class AccountEvidence {
     return pda ? { ...mapping, basis: `${mapping.basis}; at a PDA of \`${pda.seeds}\`, which the IDL leaves out` } : mapping;
   }
 
-  private withStoredKey(mapping: SlotMapping, instruction: IdlInstructionFacts): SlotMapping {
-    if (!mapping.role) return mapping;
-    const stored = this.tiesOf(instruction, mapping.slot).find(
-      ({ other }) => other.includes(".") && base(other) !== mapping.slot && !this.field(instruction, base(other))?.token
-    )?.other;
-    if (stored === undefined) return mapping;
-    const holder = instruction.accounts.find((slot) => slot.name === base(stored));
-    const type = holder && this.dataType(instruction, holder)?.type.name;
-    return { ...mapping, role: { ...mapping.role, is: { ...mapping.role.is, key: { field: lastName(stored), holder: base(stored), ...(type ? { type } : {}) } } } };
+  /** A constraint that calls a method of the account itself: what it accepts is in that method. */
+  private ownCheck(instruction: IdlInstructionFacts, slot: string): string | undefined {
+    return lookup(this.source.unread, instruction.name)?.find(({ text }) => new RegExp(`(?<![\\w.])${slot}\\.(?!key\\(|to_account_info\\()\\w+\\(`).test(text))?.text;
+  }
+
+  private unknownStruct(instruction: IdlInstructionFacts): { reason: string; next: string } | undefined {
+    const why = lookup(this.source.ambiguous, instruction.name);
+    return why === undefined
+      ? undefined
+      : { reason: `its accounts struct is not certain: ${why}`, next: "rename or remove the one this program does not compile, then run `riptide init` again" };
   }
 
   /** Reads accounts the IDL does not list, so the mapped list may be short. */
@@ -168,14 +170,14 @@ export class AccountEvidence {
   // ---------- one slot ----------
 
   private slot(slot: IdlAccountSlot, instruction: IdlInstructionFacts): SlotMapping | SlotProblem {
-    const at = (how: SlotMapping["how"], evidence: Evidence, basis: string): SlotMapping => ({ slot: slot.name, how, evidence, basis });
+    const by = (how: SlotMapping["how"], evidence: Evidence, basis: string): SlotMapping => ({ slot: slot.name, how, ...grounds(evidence, basis, IN_IDL) });
 
-    if (slot.address !== undefined) return at("address", "proven", "the IDL fixes its address");
+    if (slot.address !== undefined) return by("address", "proven", "the IDL fixes its address");
     if (slot.signer && !(slot.optional && slot.name !== actorSlot(instruction))) return this.signer(slot, instruction);
     // The generated sim sends a program it knows by name, optional or not.
-    if (slot.optional && wellKnownPubkey(slot.name) === undefined) return at("left_out", "guessed", "the IDL makes it optional; the handler may still need it");
+    if (slot.optional && wellKnownPubkey(slot.name) === undefined) return by("left_out", "guessed", "the IDL makes it optional; the handler may still need it");
     if (this.facts.derivedAccounts.get(instruction.name)?.has(slot.name)) {
-      return at("derived", "proven", slot.seeds ? "PDA seeds in the IDL" : slot.relations.length > 0 ? `\`has_one\` on \`${slot.relations[0]}\`` : "the program's own id");
+      return by("derived", "proven", slot.seeds ? "PDA seeds in the IDL" : slot.relations.length > 0 ? `\`has_one\` on \`${slot.relations[0]}\`` : "the program's own id");
     }
 
     const field = this.field(instruction, slot.name);
@@ -183,7 +185,7 @@ export class AccountEvidence {
     if (program) return program;
     const data = this.dataType(instruction, slot);
     if (data) return this.dataAccount(slot, instruction, data);
-    if (field?.token) return field.token.kind === "mint" ? this.mint(slot, "proven", "a `Mint` in the source") : this.tokenAccount(slot, instruction, field);
+    if (field?.token) return field.token.kind === "mint" ? this.mint(slot, instruction, "a `Mint` in the source") : this.tokenAccount(slot, instruction, field);
 
     if (field) {
       const held = field.holds.kind === "data" ? `\`${field.holds.type}\`, which is no account type of this IDL` : undefined;
@@ -198,10 +200,10 @@ export class AccountEvidence {
       };
     }
     // Without source, a name is all a token slot has.
-    if (/(^|_)mint$/.test(slot.name)) return this.mint(slot, "guessed", "its name");
+    if (/(^|_)mint$/.test(slot.name)) return this.mint(slot, instruction, "its name");
     const signer = instruction.accounts.find((other) => other.signer && slot.name.startsWith(`${other.name}_`));
     if (signer && /_(token_account|ata)$/.test(slot.name)) {
-      return role(slot, { kind: "agent", holds: { decoder: "spl_token_account" } }, "guessed", `its name: \`${signer.name}\`'s token account`);
+      return role(slot, { kind: "agent", holds: TOKEN_ACCOUNT, is: { open: { reason: UNNAMED_MINT, choices: [] } } }, { evidence: "guessed", basis: `its name: \`${signer.name}\`'s token account` });
     }
     return { slot: slot.name, reason: "has no seeds, relation, fixed address or type in the IDL that says what it is" };
   }
@@ -215,9 +217,9 @@ export class AccountEvidence {
     const own = this.tiesOf(instruction, slot.name).find(
       ({ other }) => other.includes(".") && !this.field(instruction, base(other))?.token
     );
-    if (own) return { slot: slot.name, how: "actor", evidence: "proven", basis: `it must be \`${own.other}\`, the actor's own record` };
+    if (own) return { slot: slot.name, how: "actor", evidence: "proven", basis: `it must be \`${own.other}\`, the actor's own record`, at: own.at };
     if (instruction.accounts.some((other) => seedsNaming(other, slot.name))) {
-      return { slot: slot.name, how: "actor", evidence: "proven", basis: "a PDA of this instruction is seeded by it" };
+      return { slot: slot.name, how: "actor", evidence: "proven", basis: "a PDA of this instruction is seeded by it", at: IN_IDL };
     }
     return {
       slot: slot.name,
@@ -241,37 +243,52 @@ export class AccountEvidence {
         : `\`Program<${declared.type}>\` in the source`;
     // A well-known name needs no `[accounts]` entry; another one carries the address.
     return wellKnown
-      ? { slot: slot.name, how: "program", evidence, basis }
-      : role(slot, { kind: "shared", holds: { address } }, evidence, basis);
+      ? { slot: slot.name, how: "program", ...grounds(evidence, basis, field?.at) }
+      : role(slot, { kind: "shared", holds: { address }, is: {} }, grounds(evidence, basis, field?.at));
   }
 
-  private mint(slot: IdlAccountSlot, evidence: Evidence, basis: string): SlotMapping {
-    return role(slot, { kind: "shared", holds: { decoder: "spl_mint" } }, evidence, basis);
+  /** A mint any caller may choose is still a guess: only its handler shows whether it takes another. */
+  private mint(slot: IdlAccountSlot, instruction: IdlInstructionFacts, basis: string): SlotMapping {
+    const address = this.identities.of(instruction, slot.name);
+    return role(
+      slot,
+      { kind: "shared", holds: { decoder: "spl_mint" }, is: identity({ address }) },
+      address.keys.length > 0
+        ? grounds("proven", `${basis}, and it must be ${address.shown}`, address.at)
+        : { evidence: "guessed", basis: `${basis}, which no constraint fixes: init uses one for every instruction that takes \`${slot.name}\`` }
+    );
   }
 
   private tokenAccount(slot: IdlAccountSlot, instruction: IdlInstructionFacts, field: AnchorAccountField): SlotMapping | SlotProblem {
-    const owner = this.tiesOf(instruction, `${slot.name}.owner`)[0]?.other;
-    const mint = this.tiesOf(instruction, `${slot.name}.mint`)[0]?.other;
-    const token = (kind: AccountRole["kind"], evidence: Evidence, basis: string): SlotMapping =>
-      role(
-        slot,
-        {
-          kind,
-          holds: { decoder: "spl_token_account" },
-          is: { ...(mint ? { mint } : {}), ...(owner && kind === "shared" ? { authority: owner } : {}) }
-        },
-        evidence,
-        basis
-      );
+    const address = this.identities.of(instruction, slot.name);
+    const mint = this.identities.of(instruction, `${slot.name}.mint`);
+    const authority = this.identities.of(instruction, `${slot.name}.owner`);
+    if (authority.open) return { slot: slot.name, reason: `is a token account whose authority ${authority.open.reason}`, holds: TOKEN_ACCOUNT };
 
-    const stored = this.tiesOf(instruction, slot.name).find(({ other }) => other.includes("."))?.other;
+    const token = (whose: { kind: AccountRole["kind"]; evidence: Evidence }, basis: string, at?: string): SlotMapping => {
+      const named = mint.keys.length > 0 ? ` and ${mint.shown} its mint` : "";
+      // An address says which account it is by itself; else it takes a mint, whoever owns it.
+      const nameless = address.keys.length === 0 && mint.keys.length === 0 && !mint.open;
+      const is = identity({ address, mint, authority });
+      return role(
+        slot,
+        { kind: whose.kind, holds: TOKEN_ACCOUNT, is: nameless && !is.open ? { ...is, open: { reason: UNNAMED_MINT, choices: [] } } : is },
+        grounds(whose.evidence, `${basis}${named}`, joined(at, address.at, mint.at))
+      );
+    };
+
+    const owner = this.tiesOf(instruction, `${slot.name}.owner`)[0];
+    const stored = this.tiesOf(instruction, slot.name).find(({ other }) => other.includes(".") && base(other) !== slot.name);
     const holder = owner ?? stored;
     if (holder !== undefined) {
-      const basis = owner ? `the source makes \`${owner}\` its authority` : `it must be \`${stored}\``;
-      const whose = this.whose(holder.split(".")[0]!, instruction);
-      if (!whose) return { slot: slot.name, reason: `is a token account of \`${holder}\`, and whose that is is not declared`, holds: TOKEN_ACCOUNT };
-      return token(whose.kind, whose.evidence, basis);
+      const whose = this.whose(base(holder.other), instruction);
+      if (!whose) return { slot: slot.name, reason: `is a token account of \`${holder.other}\`, and whose that is is not declared`, holds: TOKEN_ACCOUNT };
+      return token(whose, owner ? `the source makes \`${owner.other}\` its authority` : `it must be \`${holder.other}\``, holder.at);
     }
+    if (authority.keys.length > 0) return token({ kind: "shared", evidence: "proven" }, `the source makes ${authority.shown} its authority`, authority.at);
+    if (address.keys.length > 0) return token({ kind: "shared", evidence: "proven" }, `it must be ${address.shown}`, address.at);
+    const between = this.betweenHolders(instruction, address);
+    if (between) return token(between, `it is one of ${address.open!.choices.map(shownKey).join(" or ")}`);
     if (field.token?.kind === "token_account" && field.token.authority) {
       return {
         slot: slot.name,
@@ -280,9 +297,16 @@ export class AccountEvidence {
       };
     }
     const actor = actorSlot(instruction);
-    if (actor && slot.name.startsWith(`${actor}_`)) return token("agent", "guessed", `a \`TokenAccount\` in the source, \`${actor}\`'s by its name`);
-    if (SHARED_TOKEN_NAME.test(slot.name)) return token("shared", "guessed", "a `TokenAccount` in the source, the program's by its name");
+    if (actor && slot.name.startsWith(`${actor}_`)) return token({ kind: "agent", evidence: "guessed" }, `a \`TokenAccount\` in the source, \`${actor}\`'s by its name`);
+    if (SHARED_TOKEN_NAME.test(slot.name)) return token({ kind: "shared", evidence: "guessed" }, "a `TokenAccount` in the source, the program's by its name");
     return { slot: slot.name, reason: "is a token account with no declared authority: whose is not known", holds: TOKEN_ACCOUNT };
+  }
+
+  /** Whose an account that may be one of several stored keys is, when all of them are held the same way. */
+  private betweenHolders(instruction: IdlInstructionFacts, address: KeyValue): { kind: AccountRole["kind"]; evidence: Evidence } | undefined {
+    const kinds = new Set((address.open?.choices ?? []).map((choice) => this.whose(base(choice), instruction)?.kind));
+    const [kind] = kinds;
+    return kinds.size === 1 && kind ? { kind, evidence: "guessed" } : undefined;
   }
 
   // ---------- program data accounts ----------
@@ -290,16 +314,18 @@ export class AccountEvidence {
   private dataAccount(
     slot: IdlAccountSlot,
     instruction: IdlInstructionFacts,
-    data: { type: IdlAccountFacts; evidence: Evidence; basis: string }
+    data: { type: IdlAccountFacts } & Grounds
   ): SlotMapping | SlotProblem {
     if (slot.foreignPda) return { slot: slot.name, reason: `holds a \`${data.type.name}\` that another program owns` };
     const whose = this.whoseData(slot, instruction, data.type);
     if ("reason" in whose) return { slot: slot.name, reason: whose.reason, holds: { idlType: data.type.name } };
+    const address = this.identities.of(instruction, slot.name);
+    const check = this.ownCheck(instruction, slot.name);
+    const must = `${address.keys.length > 0 ? `; it must be ${address.shown}` : ""}${check ? `; init does not read \`${check}\`` : ""}`;
     return role(
       slot,
-      { kind: whose.kind, holds: { idlType: data.type.name } },
-      data.evidence === "proven" ? whose.evidence : "guessed",
-      `${data.basis}; ${whose.basis}`
+      { kind: whose.kind, holds: { idlType: data.type.name }, is: identity({ address }) },
+      grounds(data.evidence === "proven" && !check ? whose.evidence : "guessed", `${data.basis}; ${whose.basis}${must}`, joined(data.at, whose.at, address.at))
     );
   }
 
@@ -309,17 +335,17 @@ export class AccountEvidence {
     instruction: IdlInstructionFacts,
     type: IdlAccountFacts,
     depth = 0
-  ): { kind: AccountRole["kind"]; evidence: Evidence; basis: string } | { reason: string } {
+  ): { kind: AccountRole["kind"]; evidence: Evidence; basis: string; at?: string } | { reason: string } {
     const usage = this.usage.get(type.name)!;
-    if (usage.singleton) return { kind: "shared", evidence: "proven", basis: "its seeds are constants, so there is one" };
+    if (usage.singleton) return { kind: "shared", evidence: "proven", basis: "its seeds are constants, so there is one", at: IN_IDL };
 
     const actor = actorSlot(instruction);
     const tie = instruction.accounts
       .filter((other) => other.signer)
       .flatMap((signer) => this.storedKeyTies(instruction, slot.name, signer.name))
       // An account its admin signs for is the program's, not one per signer.
-      .find((field) => !PRIVILEGED_NAME.test(lastName(field)));
-    if (tie) return { kind: "agent", evidence: this.ownsByField(type, tie) ?? "guessed", basis: `\`${slot.name}.${tie}\` must be the signer` };
+      .find(({ field }) => !PRIVILEGED_NAME.test(lastName(field)));
+    if (tie) return { kind: "agent", evidence: this.ownsByField(type, tie.field) ?? "guessed", basis: `\`${slot.name}.${tie.field}\` must be the signer`, at: tie.at };
 
     const keys = storedKeyNames(type.fields, this.facts);
     const owner = keys.find((field) => OWNER_FIELDS.has(field));
@@ -327,7 +353,7 @@ export class AccountEvidence {
     if (through) {
       const owns = OWNER_FIELDS.has(lastName(through.key));
       return owns || owner
-        ? { kind: "agent", evidence: owns ? through.evidence : "guessed", basis: `\`${through.key}\` must be \`${through.account}\`, the actor's own` }
+        ? { kind: "agent", evidence: owns ? through.evidence : "guessed", basis: `\`${through.key}\` must be \`${through.account}\`, the actor's own`, at: through.at }
         : { reason: `is a \`${type.name}\` whose \`${through.key}\` must be \`${through.account}\`, the actor's own: whether each actor has one is not declared` };
     }
 
@@ -349,7 +375,8 @@ export class AccountEvidence {
     return {
       kind: "shared",
       evidence: seeded ? "proven" : "guessed",
-      basis: seeded ? "no signer or owner is in its seeds" : `\`${type.name}\` stores no owner init recognizes`
+      basis: seeded ? "no signer or owner is in its seeds" : `\`${type.name}\` stores no owner init recognizes`,
+      ...(seeded ? { at: IN_IDL } : {})
     };
   }
 
@@ -358,12 +385,12 @@ export class AccountEvidence {
     instruction: IdlInstructionFacts,
     slot: string,
     depth: number
-  ): { key: string; account: string; evidence: Evidence } | undefined {
+  ): { key: string; account: string; evidence: Evidence; at: string } | undefined {
     for (const account of instruction.accounts) {
       if (account.signer || account.name === slot) continue;
-      const key = this.tiesOf(instruction, account.name).find(({ other }) => other.startsWith(`${slot}.`))?.other;
+      const key = this.tiesOf(instruction, account.name).find(({ other }) => other.startsWith(`${slot}.`));
       const whose = key === undefined ? undefined : this.whose(account.name, instruction, depth + 1);
-      if (whose?.kind === "agent") return { key: key!, account: account.name, evidence: whose.evidence };
+      if (whose?.kind === "agent") return { key: key!.other, account: account.name, evidence: whose.evidence, at: key!.at };
     }
     return undefined;
   }
@@ -402,17 +429,17 @@ export class AccountEvidence {
   private dataType(
     instruction: IdlInstructionFacts,
     slot: IdlAccountSlot
-  ): { type: IdlAccountFacts; evidence: Evidence; basis: string } | undefined {
+  ): ({ type: IdlAccountFacts } & Grounds) | undefined {
     const field = this.field(instruction, slot.name);
     if (field && field.holds.kind !== "unchecked") {
       const type = field.holds.kind === "data" ? this.type(field.holds.type) : undefined;
-      return type && { type, evidence: "proven", basis: `\`Account<${type.name}>\` in the source` };
+      return type && { type, evidence: "proven", basis: `\`Account<${type.name}>\` in the source`, at: field.at };
     }
     for (const other of instruction.accounts) {
       for (const seed of other.seeds ?? []) {
         if (seed.kind !== "account" || seed.type === undefined || !seed.path.startsWith(`${slot.name}.`)) continue;
         const type = this.type(seed.type);
-        if (type) return { type, evidence: "proven", basis: `a PDA seed in the IDL reads \`${seed.path}\` of a \`${type.name}\`` };
+        if (type) return { type, evidence: "proven", basis: `a PDA seed in the IDL reads \`${seed.path}\` of a \`${type.name}\``, at: IN_IDL };
       }
     }
     if (field) return undefined;
@@ -422,7 +449,10 @@ export class AccountEvidence {
 
   /** What the source requires of this signer in a constraint init cannot follow. */
   private unreadRule(instruction: IdlInstructionFacts, signer: string): string | undefined {
-    return lookup(this.source.unread, instruction.name)?.find((constraint) => constraint.names.has(signer))?.text;
+    return (
+      lookup(this.source.unread, instruction.name)?.find((constraint) => constraint.names.has(signer))?.text ??
+      lookup(this.source.fixed, instruction.name)?.find((key) => key.path === signer)?.constant
+    );
   }
 
   private typeUsage(type: IdlAccountFacts): { seeded: boolean; singleton: boolean; perUser: boolean; opaque: boolean; usedUntied: boolean } {
@@ -519,10 +549,10 @@ export class AccountEvidence {
         // Anyone can own a token account: it neither restricts the signer nor vouches for it.
         if (holder === signer || this.field(instruction, holder.name)?.token) continue;
         const type = this.dataType(instruction, holder)?.type;
-        const field = this.storedKeyTies(instruction, holder.name, signer.name).find(
-          (stored) => !(type && (seedsNaming(holder, signer.name) || this.ownsByField(type, stored)))
+        const tie = this.storedKeyTies(instruction, holder.name, signer.name).find(
+          ({ field }) => !(type && (seedsNaming(holder, signer.name) || this.ownsByField(type, field)))
         );
-        if (field) return { signer: signer.name, key: `${holder.name}.${field}` };
+        if (tie) return { signer: signer.name, key: `${holder.name}.${tie.field}` };
       }
     }
     return undefined;
@@ -575,17 +605,15 @@ export class AccountEvidence {
   // ---------- lookups ----------
 
   /** The keys `holder` stores that must equal the account `slot`, by field path. */
-  private storedKeyTies(instruction: IdlInstructionFacts, holder: string, slot: string): string[] {
-    return this.tiesOf(instruction, slot).flatMap(({ other }) => {
+  private storedKeyTies(instruction: IdlInstructionFacts, holder: string, slot: string): Array<{ field: string; at: string }> {
+    return this.tiesOf(instruction, slot).flatMap(({ other, at }) => {
       const [account, ...field] = other.split(".");
-      return account === holder && field.length > 0 ? [field.join(".")] : [];
+      return account === holder && field.length > 0 ? [{ field: field.join("."), at }] : [];
     });
   }
 
-  private tiesOf(instruction: IdlInstructionFacts, path: string): Array<{ other: string }> {
-    const relations = instruction.accounts.flatMap((slot) => slot.relations.map((holder): AnchorTie => [`${holder}.${slot.name}`, slot.name]));
-    const declared = [...relations, ...(lookup(this.source.ties, instruction.name) ?? [])];
-    return declared.flatMap(([left, right]) => (left === path ? [{ other: right }] : right === path ? [{ other: left }] : []));
+  private tiesOf(instruction: IdlInstructionFacts, path: string): Array<{ other: string; at: string }> {
+    return this.identities.tiesOf(instruction, path);
   }
 
   private fields(instruction: IdlInstructionFacts): readonly AnchorAccountField[] | undefined {
@@ -620,16 +648,14 @@ function pubkeyFields(type: IdlAccountFacts): string[] {
   return type.fields.filter((field) => observationTypeFor(field.type) === "pubkey").map((field) => field.name.toLowerCase());
 }
 
-function role(slot: IdlAccountSlot, value: AccountRole, evidence: Evidence, basis: string): SlotMapping {
-  return { slot: slot.name, how: "account", evidence, basis, role: value };
+function role(slot: IdlAccountSlot, value: AccountRole, why: Grounds): SlotMapping {
+  return { slot: slot.name, how: "account", ...why, role: value };
 }
 
-function lookup<T>(map: ReadonlyMap<string, T>, name: string): T | undefined {
-  return map.get(name) ?? [...map].find(([key]) => sameName(key, name))?.[1];
-}
-
-function sameName(left: string, right: string): boolean {
-  return normalizeIdlName(left) === normalizeIdlName(right);
+/** The places that together declare it. */
+function joined(...places: Array<string | undefined>): string | undefined {
+  const named = [...new Set(places.flatMap((place) => place?.split(", ") ?? []))];
+  return named.length === 0 ? undefined : named.join(", ");
 }
 
 /** `usdc_mint` for `config.usdc_mint`: the key an account stores under the name another passes it by. */

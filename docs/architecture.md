@@ -333,7 +333,12 @@ text output without it is a debugging aid for contributors.
   the `[accounts]` entry when one does), the `amount` arg, the `args`
   sent as a fixed value (a slippage floor such as `min_shares_out`, sent
   as 0), and whether each is `proven` (the IDL or the program's source
-  declares it) or `guessed` (read into a name), with its `basis`. An
+  declares it) or `guessed` (read into a name), with its `basis`. A proven
+  account has `at`, the `file:line` places (or `the IDL`) that declare it.
+  Two slots share an entry only when the source gives them the same mint and
+  authority, or the same address; a slot whose account the source leaves open
+  (no mint named, `||`, a constant with no single address, an accounts struct
+  defined twice) is not mapped, and its `reason` names the choices. An
   instruction whose source was not found has `source_read: false` and is
   never `proven` as a whole. Its
   `unmapped_instructions` covers every other instruction: `reason`,

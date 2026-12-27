@@ -32,6 +32,14 @@ export interface AnchorAccountField {
   seeds?: string;
   /** What the field's Rust type says the account is. */
   holds: AnchorHolds;
+  /** Where it is declared, as `file:line`. */
+  at: string;
+}
+
+/** One Rust file, by the name a reader of init's output would open it under. */
+export interface AnchorSource {
+  file: string;
+  text: string;
 }
 
 export type AnchorHolds =
@@ -45,19 +53,41 @@ export type AnchorHolds =
   /** `UncheckedAccount`, `AccountInfo`, or a type this reader does not know. */
   | { kind: "unchecked" };
 
-/**
- * Two keys the program requires to be equal (or accepts, where a constraint
- * lists alternatives), as dotted paths: an account's own
- * address (`owner`) or a key it stores (`position.owner`). From `has_one`,
- * `address`, `constraint = a == b`, and token `authority` and `mint`.
- */
-export type AnchorTie = readonly [string, string];
+// Every key constraint (`has_one`, `address`, `constraint = a == b`, a token's
+// `authority` and `mint`) becomes exactly one of the three below, each with the
+// line it is on. Nothing is dropped: a constraint this reader cannot follow is
+// what makes an account ambiguous, so losing it would make a guess look proven.
 
-/** A constraint this reader could not turn into a tie. */
+/**
+ * Two keys the program requires to be equal, as dotted paths: an account's own
+ * address (`owner`) or a key it stores (`position.owner`).
+ */
+export interface AnchorTie {
+  left: string;
+  right: string;
+  at: string;
+}
+
+/** A key the program requires to be a constant. */
+export interface FixedKey {
+  path: string;
+  /** As the source writes it: `constants::USDC_MINT`. */
+  constant: string;
+  /** Its value; undefined when the program's source does not define it, or defines it twice. */
+  address?: string;
+  at: string;
+}
+
+/** A constraint this reader could not turn into one required key. */
 export interface UnreadConstraint {
   text: string;
   /** The account it is on and the names in it, to see which accounts it restricts. */
   names: ReadonlySet<string>;
+  /** The keys it may limit, as dotted paths. Empty for `a != b`, which says only what a key is not. */
+  paths: readonly string[];
+  /** For `a == b || a == c`, the pairs it accepts. */
+  choices: ReadonlyArray<readonly [string, string]>;
+  at: string;
 }
 
 export interface AnchorProgramFacts {
@@ -65,8 +95,12 @@ export interface AnchorProgramFacts {
   instructions: ReadonlyMap<string, readonly AnchorAccountField[]>;
   /** Per instruction name, the keys its constraints tie together. */
   ties: ReadonlyMap<string, readonly AnchorTie[]>;
+  /** Per instruction name, the keys its constraints fix to a constant. */
+  fixed: ReadonlyMap<string, readonly FixedKey[]>;
   /** Per instruction name, the constraints not read: what they require is unknown. */
   unread: ReadonlyMap<string, readonly UnreadConstraint[]>;
+  /** Per instruction name, why its accounts struct is not known: two definitions share a name. */
+  ambiguous: ReadonlyMap<string, string>;
   /** Instructions whose handler reads accounts neither the struct nor the IDL lists. */
   readsRemaining: ReadonlySet<string>;
   /** Names of values some handler refuses when they are zero. */
@@ -78,7 +112,9 @@ export interface AnchorProgramFacts {
 export const NO_ANCHOR_FACTS: AnchorProgramFacts = {
   instructions: new Map(),
   ties: new Map(),
+  fixed: new Map(),
   unread: new Map(),
+  ambiguous: new Map(),
   readsRemaining: new Set(),
   nonZero: new Set(),
   mustEqual: new Map()
@@ -89,6 +125,7 @@ interface StructField {
   name: string;
   field: Omit<AnchorAccountField, "name">;
   ties: AnchorTie[];
+  fixed: Array<Omit<FixedKey, "address">>;
   unread: UnreadConstraint[];
   /** The struct a nested group reuses, when the type names one. */
   group: string;
@@ -100,44 +137,112 @@ interface StructField {
  * the instruction delegates to (`save_offer(ctx)`, every module's
  * `handler(ctx)`) is never read as one.
  */
-export function readAnchorFacts(sources: readonly string[], instructions: readonly string[]): AnchorProgramFacts {
+export function readAnchorFacts(sources: readonly AnchorSource[], instructions: readonly string[]): AnchorProgramFacts {
   const declared = new Set(instructions.map(instructionKey));
-  const code = sources.map(stripComments);
-  const structs = new Map<string, StructField[]>();
+  const code = sources.map(({ file, text }): AnchorSource => ({ file, text: stripComments(text) }));
+  const definitions = new Map<string, StructDefinition[]>();
   const readers = new Set<string>();
+  const taken = new Map<string, Set<string>>();
   for (const source of code) {
-    for (const [name, fields] of accountsStructs(source)) structs.set(name, fields);
-    for (const { struct, body } of contextFunctions(source)) if (/\bremaining_accounts\b/.test(body)) readers.add(struct);
-  }
-  const read = new Map<string, AnchorAccountField[]>();
-  const ties = new Map<string, AnchorTie[]>();
-  const unread = new Map<string, UnreadConstraint[]>();
-  const readsRemaining = new Set<string>();
-  for (const source of code) {
-    for (const { name, struct } of contextFunctions(source)) {
-      if (!declared.has(instructionKey(name)) || !structs.has(struct)) continue;
-      const flat = flattenAccountNodes(structNodes(struct, structs, 0));
-      read.set(
-        name,
-        flat.map((account): AnchorAccountField => {
-          const { token, ...field } = account.item.field;
-          return { name: account.name, ...field, ...(token ? { token: flatToken(token, (key) => flatPath(flat, account.path.slice(0, -1), key)) } : {}) };
-        })
-      );
-      ties.set(
-        name,
-        flat.flatMap((account) =>
-          account.item.ties.map(([left, right]): AnchorTie => {
-            const scope = account.path.slice(0, -1);
-            return [flatPath(flat, scope, left), flatPath(flat, scope, right)];
-          })
-        )
-      );
-      unread.set(name, flat.flatMap((account) => account.item.unread));
-      if (readers.has(struct)) readsRemaining.add(name);
+    for (const [name, definition] of accountsStructs(source)) definitions.set(name, [...(definitions.get(name) ?? []), definition]);
+    for (const { name, struct, body } of contextFunctions(source.text)) {
+      if (/\bremaining_accounts\b/.test(body)) readers.add(struct);
+      if (declared.has(instructionKey(name))) taken.set(name, (taken.get(name) ?? new Set()).add(struct));
     }
   }
-  return { instructions: read, ties, unread, readsRemaining, nonZero: new Set(code.flatMap(refusedZeros)), mustEqual: new Map(code.flatMap(requiredEquals)) };
+  const constants = pubkeyConstants(code);
+  const read = new Map<string, AnchorAccountField[]>();
+  const ties = new Map<string, AnchorTie[]>();
+  const fixed = new Map<string, FixedKey[]>();
+  const unread = new Map<string, UnreadConstraint[]>();
+  const ambiguous = new Map<string, string>();
+  const readsRemaining = new Set<string>();
+  for (const [name, structs] of taken) {
+    const known = [...structs].filter((struct) => definitions.has(struct));
+    if (known.length === 0) continue;
+    // Which of two the program compiles is for its modules to say, and they are not read.
+    const unsure =
+      known.length > 1
+        ? `functions named \`${name}\` take ${known.map((struct) => `\`${struct}\` (${definitions.get(struct)![0]!.at})`).join(" and ")}`
+        : definedTwice(known[0]!, definitions, 0);
+    if (unsure !== undefined) {
+      ambiguous.set(name, unsure);
+      continue;
+    }
+    const flat = flattenAccountNodes(structNodes(known[0]!, definitions, 0));
+    const flatIn = (account: FlatAccount<StructField>) => (key: string) => flatPath(flat, account.path.slice(0, -1), key);
+    read.set(
+      name,
+      flat.map((account): AnchorAccountField => {
+        const { token, ...field } = account.item.field;
+        return { name: account.name, ...field, ...(token ? { token: flatToken(token, flatIn(account)) } : {}) };
+      })
+    );
+    ties.set(
+      name,
+      flat.flatMap((account) => account.item.ties.map((tie) => ({ ...tie, left: flatIn(account)(tie.left), right: flatIn(account)(tie.right) })))
+    );
+    fixed.set(
+      name,
+      flat.flatMap((account) =>
+        account.item.fixed.map((key): FixedKey => {
+          const address = constants.get(key.constant.split("::").at(-1)!);
+          return { ...key, path: flatIn(account)(key.path), ...(address ? { address } : {}) };
+        })
+      )
+    );
+    unread.set(
+      name,
+      flat.flatMap((account) =>
+        account.item.unread.map((constraint) => ({
+          ...constraint,
+          paths: constraint.paths.map(flatIn(account)),
+          choices: constraint.choices.map(([left, right]) => [flatIn(account)(left), flatIn(account)(right)] as const)
+        }))
+      )
+    );
+    if (readers.has(known[0]!)) readsRemaining.add(name);
+  }
+  const texts = code.map(({ text }) => text);
+  return {
+    instructions: read,
+    ties,
+    fixed,
+    unread,
+    ambiguous,
+    readsRemaining,
+    nonZero: new Set(texts.flatMap(refusedZeros)),
+    mustEqual: new Map(texts.flatMap(requiredEquals))
+  };
+}
+
+interface StructDefinition {
+  fields: StructField[];
+  at: string;
+}
+
+/** Where `struct`, or a group nested in it, has more than one definition. */
+function definedTwice(struct: string, definitions: ReadonlyMap<string, StructDefinition[]>, depth: number): string | undefined {
+  const found = definitions.get(struct) ?? [];
+  if (found.length > 1) return `\`${struct}\` is defined at ${found.map(({ at }) => at).join(" and at ")}`;
+  if (depth >= 8) return undefined;
+  for (const { group } of found[0]?.fields ?? []) {
+    const nested = definitions.has(group) ? definedTwice(group, definitions, depth + 1) : undefined;
+    if (nested !== undefined) return nested;
+  }
+  return undefined;
+}
+
+/** `const USDC_MINT: Pubkey = pubkey!("...")`, by name; a name with two values (one per cluster, say) has none. */
+function pubkeyConstants(sources: readonly AnchorSource[]): ReadonlyMap<string, string | undefined> {
+  const values = new Map<string, string | undefined>();
+  for (const { text } of sources) {
+    for (const [, name, value] of text.matchAll(/\b(?:const|static)\s+([A-Z]\w*)\s*:\s*(?:\w+\s*::\s*)*Pubkey\s*=\s*([^;]*);/g)) {
+      const address = /^(?:\w+\s*::\s*)*(?:pubkey!|from_str_const)\s*\(\s*"([1-9A-HJ-NP-Za-km-z]{32,44})"\s*,?\s*\)$/.exec(value!.trim())?.[1];
+      values.set(name!, values.has(name!) && values.get(name!) !== address ? undefined : address);
+    }
+  }
+  return values;
 }
 
 /** `require!(ticket.round == current_round)` and `require_eq!`: `current_round` is `ticket.round`, whichever side it is on. */
@@ -166,10 +271,10 @@ function refusedZeros(source: string): string[] {
   return checks.map((check) => check[1]!);
 }
 
-function structNodes(struct: string, structs: ReadonlyMap<string, StructField[]>, depth: number): AccountNode<StructField>[] {
-  return structs.get(struct)!.map((field) =>
-    structs.has(field.group) && depth < 8
-      ? { name: field.name, members: structNodes(field.group, structs, depth + 1) }
+function structNodes(struct: string, definitions: ReadonlyMap<string, StructDefinition[]>, depth: number): AccountNode<StructField>[] {
+  return definitions.get(struct)![0]!.fields.map((field) =>
+    definitions.has(field.group) && depth < 8
+      ? { name: field.name, members: structNodes(field.group, definitions, depth + 1) }
       : { name: field.name, item: field }
   );
 }
@@ -216,7 +321,9 @@ export async function readAnchorProgramFacts(idlPath: string): Promise<AnchorPro
   if (!program) return NO_ANCHOR_FACTS;
   const files = await rustFiles(program);
   return readAnchorFacts(
-    await Promise.all(files.map((file) => readFile(file, "utf8").catch(() => ""))),
+    await Promise.all(
+      files.map(async (file) => ({ file: path.relative(root, file).replaceAll(path.sep, "/"), text: await readFile(file, "utf8").catch(() => "") }))
+    ),
     instructions
   );
 }
@@ -328,56 +435,66 @@ async function rustFiles(dir: string): Promise<string[]> {
   return nested.flat().sort();
 }
 
+/** Comments become spaces, so every line keeps its number. */
 function stripComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+  return source.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " ")).replace(/\/\/[^\n]*/g, " ");
 }
 
-/** `#[derive(Accounts)] pub struct Name { ... }` → its fields. */
-function accountsStructs(source: string): Map<string, StructField[]> {
-  const structs = new Map<string, StructField[]>();
+/** `#[derive(Accounts)] pub struct Name { ... }` → its fields, one entry per definition. */
+function accountsStructs({ file, text }: AnchorSource): Array<[string, StructDefinition]> {
+  const at = (offset: number) => `${file}:${text.slice(0, offset).split("\n").length}`;
+  const structs: Array<[string, StructDefinition]> = [];
   // The first struct after a derive that names `Accounts`: matching any derive
   // would let one on a private item swallow the accounts struct after it.
   const header = /#\[derive\([^)]*\bAccounts\b[^)]*\)\][\s\S]*?\bstruct\s+(\w+)/g;
-  for (let match = header.exec(source); match; match = header.exec(source)) {
-    const open = source.indexOf("{", header.lastIndex);
+  for (let match = header.exec(text); match; match = header.exec(text)) {
+    const open = text.indexOf("{", header.lastIndex);
     if (open < 0) continue;
-    const close = matching(source, open, "{", "}");
+    const close = matching(text, open, "{", "}");
     if (close < 0) continue;
-    structs.set(match[1]!, topLevelItems(source.slice(open + 1, close), true).flatMap(structField));
+    const items = itemSpans(text.slice(open + 1, close), true);
+    structs.push([match[1]!, { at: at(header.lastIndex), fields: items.flatMap((item) => structField(item.text, (offset) => at(open + 1 + item.start + offset))) }]);
   }
   return structs;
 }
 
-function structField(item: string): StructField[] {
+function structField(item: string, at: (offset: number) => string): StructField[] {
   // Anchor takes a private field like a public one.
   const declaration = /^\s*(?:pub\s*(?:\([^)]*\)\s*)?)?(\w+)\s*:\s*([\s\S]+)$/.exec(withoutAttributes(item));
   if (!declaration) return [];
-  const constraints: string[] = [];
+  const constraints: Constraint[] = [];
   const attribute = /#\[account\(/g;
   for (let match = attribute.exec(item); match; match = attribute.exec(item)) {
     const open = match.index + match[0].length - 1;
     const close = matching(item, open, "(", ")");
     if (close < 0) break;
-    constraints.push(...topLevelItems(item.slice(open + 1, close), false));
+    constraints.push(...itemSpans(item.slice(open + 1, close), false).map(({ text, start }) => ({ text, at: at(open + 1 + start) })));
     attribute.lastIndex = close;
   }
   const name = declaration[1]!;
   const type = declaration[2]!;
-  const createsOnce = constraints.includes("init");
-  const token = tokenFacts(type, constraints);
-  const seeds = constraints.flatMap((constraint) => /^seeds\s*=\s*\[([\s\S]*)\]$/.exec(constraint)?.[1]?.trim() ?? [])[0];
+  const texts = constraints.map(({ text }) => text);
+  const createsOnce = texts.includes("init");
+  const token = tokenFacts(type, texts);
+  const seeds = texts.flatMap((constraint) => /^seeds\s*=\s*\[([\s\S]*)\]$/.exec(constraint)?.[1]?.trim() ?? [])[0];
   return [{
     name,
     field: {
-      creates: createsOnce || constraints.includes("init_if_needed"),
+      creates: createsOnce || texts.includes("init_if_needed"),
       createsOnce,
       ...(token ? { token } : {}),
       ...(seeds ? { seeds: seeds.replace(/\s+/g, " ").replace(/,$/, "").trim() } : {}),
-      holds: holdsOf(type)
+      holds: holdsOf(type),
+      at: at(item.search(new RegExp(`\\b${name}\\s*:(?!:)[^:]`)))
     },
-    ...constraintTies(name, constraints, token),
+    ...keyConstraints(name, constraints, token !== undefined && token.kind === "token_account"),
     group: type.replace(/<[\s\S]*$/, "").trim()
   }];
+}
+
+interface Constraint {
+  text: string;
+  at: string;
 }
 
 function withoutAttributes(item: string): string {
@@ -419,39 +536,78 @@ function holdsOf(type: string): AnchorHolds {
   }
 }
 
-function constraintTies(
-  name: string,
-  constraints: string[],
-  token: AnchorTokenFacts | undefined
-): { ties: AnchorTie[]; unread: UnreadConstraint[] } {
-  const ties: AnchorTie[] = [];
-  const unread: UnreadConstraint[] = [];
-  const tie = (left: string, right: string): boolean => {
-    const [a, b] = [keyPath(left), keyPath(right)];
-    if (a && b) ties.push([a, b]);
-    return a !== undefined && b !== undefined;
+/** A key as a constraint writes it: a path to an account or a stored key, or a constant. */
+type KeyTerm = { path: string } | { constant: string };
+
+function keyConstraints(name: string, constraints: readonly Constraint[], isToken: boolean): Pick<StructField, "ties" | "fixed" | "unread"> {
+  const read: Pick<StructField, "ties" | "fixed" | "unread"> = { ties: [], fixed: [], unread: [] };
+  /** `left == right`, or false when either is no plain key. */
+  const equal = (left: string, right: string, at: string): boolean => {
+    const [a, b] = [keyTerm(left), keyTerm(right)];
+    if (!a || !b) return false;
+    if ("path" in a && "path" in b) read.ties.push({ left: a.path, right: b.path, at });
+    else if ("path" in a && "constant" in b) read.fixed.push({ path: a.path, constant: b.constant, at });
+    else if ("constant" in a && "path" in b) read.fixed.push({ path: b.path, constant: a.constant, at });
+    else return false;
+    return true;
   };
-  for (const constraint of constraints) {
-    const match = /^(has_one|address|constraint)\s*=\s*([\s\S]+)$/.exec(constraint);
+  const skip = (text: string, at: string, paths: readonly string[], choices: UnreadConstraint["choices"] = []) =>
+    void read.unread.push({ text: text.replace(/\s+/g, " ").trim(), names: new Set([name, ...(text.match(/\b[a-z_]\w*/g) ?? [])]), paths, choices, at });
+  const condition = (text: string, at: string): void => {
+    const inner = unwrapped(text);
+    const either = splitOutside(inner, "||");
+    if (either.length > 1) {
+      const pairs = either.map((part) => splitOutside(unwrapped(part), "==").map(keyTerm));
+      const choices = pairs.flatMap(([a, b, more]) => (a && b && !more ? [[termText(a), termText(b)] as const] : []));
+      return skip(inner, at, keyPathsIn(inner), choices);
+    }
+    const all = splitOutside(inner, "&&");
+    if (all.length > 1) return all.forEach((part) => condition(part, at));
+    const sides = splitOutside(inner, "==");
+    if (sides.length === 2 && equal(sides[0]!, sides[1]!, at)) return;
+    skip(inner, at, splitOutside(inner, "!=").length === 2 ? [] : keyPathsIn(inner));
+  };
+  for (const { text, at } of constraints) {
+    const match = /^(has_one|address|constraint|(?:associated_token|token)::(?:authority|mint))\s*=\s*([\s\S]+)$/.exec(text);
     if (!match) continue;
     const value = match[2]!.replace(/\s@\s[\s\S]*$/, "").trim();
-    const read =
-      match[1] === "has_one"
-        ? tie(`${name}.${value}`, value)
-        : match[1] === "address"
-          ? tie(name, value)
-          : value
-              .split(/&&|\|\|/)
-              .map((part) => part.split("=="))
-              .map((sides) => sides.length === 2 && tie(sides[0]!, sides[1]!))
-              .every(Boolean);
-    if (!read) unread.push({ text: value.replace(/\s+/g, " "), names: new Set([name, ...(value.match(/\b[a-z_]\w*/g) ?? [])]) });
+    const key = match[1]!;
+    if (key === "constraint") condition(value, at);
+    else if (key === "has_one") equal(`${name}.${value}`, value, at) || skip(value, at, [`${name}.${value}`, ...keyPathsIn(value)]);
+    else if (key === "address") equal(name, value, at) || skip(value, at, [name, ...keyPathsIn(value)]);
+    else if (isToken) {
+      const path = `${name}.${key.endsWith("mint") ? "mint" : "owner"}`;
+      if (!equal(path, value, at)) skip(value, at, [path, ...keyPathsIn(value)]);
+    }
   }
-  if (token?.kind === "token_account") {
-    if (token.authority) tie(`${name}.owner`, token.authority);
-    if (token.mint) tie(`${name}.mint`, token.mint);
+  return read;
+}
+
+function termText(term: KeyTerm): string {
+  return "path" in term ? term.path : term.constant;
+}
+
+/** `(a == b)` is `a == b`. */
+function unwrapped(text: string): string {
+  let inner = text.trim();
+  while (inner.startsWith("(") && matching(inner, 0, "(", ")") === inner.length - 1) inner = inner.slice(1, -1).trim();
+  return inner;
+}
+
+function splitOutside(text: string, operator: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    if ("([{".includes(text[index]!)) depth += 1;
+    else if (")]}".includes(text[index]!)) depth -= 1;
+    else if (depth === 0 && text.startsWith(operator, index)) {
+      parts.push(text.slice(start, index));
+      start = index + operator.length;
+      index = start - 1;
+    }
   }
-  return { ties, unread };
+  return [...parts, text.slice(start)];
 }
 
 /** A PDA the source seeds and the IDL does not describe, since Anchor leaves out seeds it cannot express. */
@@ -481,15 +637,30 @@ export function unlistedPdas(
   );
 }
 
-/** `*vault.key().as_ref()` is `vault`; an expression that is no plain path is undefined. */
-function keyPath(expression: string): string | undefined {
-  const path = expression
+const KEY_CALLS = /\.(?:key|as_ref|to_account_info|to_bytes|load|clone)\(\)\??/g;
+
+/**
+ * Every path in `text`, `vault` for `vault.key()` and for `is_ours(&vault)`.
+ * `vault.is_open()` compares it with nothing, so it says what state the vault
+ * is in and not which vault it is.
+ */
+function keyPathsIn(text: string): string[] {
+  return [...text.replace(/\s+/g, "").replace(KEY_CALLS, "").matchAll(/(?<![\w.:])([a-z_]\w*(?:\.[a-z_]\w*)*)(?!\w|::|!)(\(\)?)?/g)].flatMap(([, path, called]) => {
+    const keys = called === "()" ? "" : called ? path!.split(".").slice(0, -1).join(".") : path!;
+    return keys === "" ? [] : [keys];
+  });
+}
+
+/** `*vault.key().as_ref()` is the path `vault`; an expression that is neither a plain path nor a constant is undefined. */
+function keyTerm(expression: string): KeyTerm | undefined {
+  const term = expression
     .replace(/\s+/g, "")
     .replace(/^[&*(]+/, "")
     .replace(/\)+$/, (close) => (expression.includes("(") ? close : ""))
-    .replace(/\.(?:key|as_ref|to_account_info|to_bytes|load|clone)\(\)\??/g, "")
+    .replace(KEY_CALLS, "")
     .replace(/\)$/, "");
-  return /^[a-z_]\w*(?:\.[a-z_]\w*)*$/.test(path) ? path : undefined;
+  if (/^[a-z_]\w*(?:\.[a-z_]\w*)*$/.test(term)) return { path: term };
+  return /^(?:\w+::)*[A-Z][A-Z0-9_]*$/.test(term) ? { constant: term } : undefined;
 }
 
 function tokenFacts(type: string, constraints: string[]): AnchorTokenFacts | undefined {
@@ -550,7 +721,16 @@ function matching(text: string, open: number, opener: string, closer: string): n
  * brackets so a `>=` inside a constraint cannot unbalance it.
  */
 function topLevelItems(text: string, angles: boolean): string[] {
-  const items: string[] = [];
+  return itemSpans(text, angles).map((item) => item.text);
+}
+
+/** The same items, each with where its trimmed text starts. */
+function itemSpans(text: string, angles: boolean): Array<{ text: string; start: number }> {
+  const items: Array<{ text: string; start: number }> = [];
+  const push = (from: number, to: number) => {
+    const raw = text.slice(from, to);
+    items.push({ text: raw.trim(), start: from + raw.length - raw.trimStart().length });
+  };
   let depth = 0;
   let angle = 0;
   let start = 0;
@@ -561,11 +741,10 @@ function topLevelItems(text: string, angles: boolean): string[] {
     else if (angles && depth === 0 && char === "<") angle += 1;
     else if (angles && depth === 0 && char === ">") angle -= 1;
     else if (char === "," && depth === 0 && angle === 0) {
-      items.push(text.slice(start, index).trim());
+      push(start, index);
       start = index + 1;
     }
   }
-  const last = text.slice(start).trim();
-  if (last.length > 0) items.push(last);
+  if (text.slice(start).trim().length > 0) push(start, text.length);
   return items;
 }

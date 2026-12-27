@@ -33,14 +33,18 @@ Declaration.
 `riptide init --json` returns, per adapter, what it mapped and what it did not:
 
 - `mappings`: each mapped instruction with what fills each account slot.
-  `evidence = "proven"` means the IDL or the program's source declares it. For
-  every `guessed` one, read the handler and confirm or correct it before a run
+  `evidence = "proven"` means the IDL or the program's source declares it, at
+  the lines in `at`. For every `guessed` one, read the handler and confirm or correct it before a run
   relies on it; `[lineage].inferred_assumptions` lists the same guesses.
 - `unmapped_instructions`: every other instruction with its `reason` and
   `next`. When `accounts_resolved` is true, `next` holds the `[instructions]`
   line that maps it: fill in each `<type>` value, then add its `[actions]`
   entry and a persona weight. One withheld because only a stored key may sign
   belongs in setup or a hand-authored flow.
+  A slot the source leaves open is never mapped: a token account with no mint
+  named, `a == b || a == c`, a constant whose address is not in the source, an
+  accounts struct defined twice. `reason` names the line and the entries it
+  could be; read the handler and choose.
 - `readiness`: `rejected`, `needs_setup` or `ready`, the same verdict
   `riptide readiness` gives.
 

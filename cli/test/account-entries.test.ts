@@ -82,6 +82,8 @@ async function load(deposit: Record<string, unknown>, { instructions, ...extra }
   return { adapter, adapterPath, cwd };
 }
 
+const rust = (...texts: string[]) => texts.map((text, index) => ({ file: `src/${index}.rs`, text }));
+
 test("each instruction is sent the account its mapping names for the slot", async () => {
   const { adapter, adapterPath, cwd } = await load({ account_entries: { owner_tokens: "owner_usdc" } });
   assert.deepEqual(argLiteralProblems(adapter, IDL), []);
@@ -95,7 +97,7 @@ test("each instruction is sent the account its mapping names for the slot", asyn
 
 test("the setup gap of each entry names the mint its own instructions take", async () => {
   const { adapter } = await load({ account_entries: { owner_tokens: "owner_usdc" } });
-  const anchor = readAnchorFacts([SOURCE], ["deposit", "stake"]);
+  const anchor = readAnchorFacts(rust(SOURCE), ["deposit", "stake"]);
   const { gaps } = planGenesis(adapter, IDL, anchor);
   const gap = (account: string) => gaps.find((entry) => entry.account === account)!;
   assert.match(gap("owner_usdc").reason, /for `bank\.usdc`/);
@@ -114,7 +116,7 @@ pub struct OpenUsdc<'info> {
     #[account(init, payer = owner, token::mint = bank.usdc, token::authority = owner)]
     pub owner_tokens: Account<'info, TokenAccount>,
 }`;
-  const { gaps } = planGenesis(adapter, IDL, readAnchorFacts([source], ["deposit", "stake", "open_usdc"]));
+  const { gaps } = planGenesis(adapter, IDL, readAnchorFacts(rust(source), ["deposit", "stake", "open_usdc"]));
   const reason = gaps.find((entry) => entry.account === "owner_tokens")!.reason;
   assert.doesNotMatch(reason, /open_usdc/);
   assert.match(reason, /for `bank\.gem`/);
