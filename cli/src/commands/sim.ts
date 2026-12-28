@@ -57,7 +57,8 @@ import {
   type RunFile,
   RUN_PROVENANCE_FILE,
   RUN_PROVENANCE_SCHEMA,
-  type RunProvenance
+  type RunProvenance,
+  simCargoEnv
 } from "../sim/provenance.js";
 import { claimRunFolder, describeUnfinished, releaseRunFolder, unfinishedRun, UNFINISHED_RUN_FILE, waitForRun } from "../sim/unfinished-run.js";
 import { onInterrupt, signalExit, type Interrupt } from "../interrupt.js";
@@ -1609,7 +1610,7 @@ function spawnCargo(
     const child = spawn("cargo", args, {
       cwd,
       stdio: output === "show" && !io.injected ? "inherit" : ["ignore", "pipe", "pipe"],
-      env: { ...process.env }
+      env: simCargoEnv(cwd)
     });
     session.children.add(child);
     child.stdout?.setEncoding("utf8").on("data", handle(io.stdout));

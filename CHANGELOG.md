@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed
+
+- **`riptide sim` could run another project's simulation.** With a target or
+  build folder shared between projects (`CARGO_TARGET_DIR`, or `target-dir` /
+  `build-dir` in a cargo config), two sim crates of the same name overwrite each
+  other, and cargo takes the other's binary as fresh: the run, with the other
+  project's program, was reported as this one's. Riptide now builds each sim crate
+  in a folder of its own: its `target/`, or a subfolder of the shared one.
+  This covers a folder shared through the variable or those config keys, and
+  projects whose `target/` links lead to one folder.
+  Releases from 0.12.0 on are affected (0.12.0 and 0.13.0 on npm); with those,
+  unset the variable and the config key, or remove the link.
+
 ### Stricter on purpose
 
 These were accepted by Engine 0.13.0 and are refused now. Each refusal names

@@ -23,6 +23,7 @@ before(async () => {
   await writeFile(
     path.join(tools, "cargo"),
     `#!/bin/sh
+[ "$1" = metadata ] && exit 101
 if [ "$1" = build ]; then
   eval "$BUILD"
   built=\${CARGO_TARGET_DIR:-$PWD/target}/release
