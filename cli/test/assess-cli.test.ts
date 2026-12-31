@@ -141,7 +141,7 @@ test("assess cli: --input file folds Risk Plan / verdict over campaign defaults"
   await writeFile(
     inputPath,
     JSON.stringify({
-      verdict: "ready_to_send",
+      verdict: "needs_guided_sim",
       riskPlan: { target_claim: "Custom bounded claim for the lending cartography sweep." }
     }),
     "utf8"
@@ -153,7 +153,7 @@ test("assess cli: --input file folds Risk Plan / verdict over campaign defaults"
       verdict: { value: string };
       risk_plan: { target_claim: string };
     };
-    assert.equal(model.verdict.value, "ready_to_send");
+    assert.equal(model.verdict.value, "needs_guided_sim");
     assert.equal(model.risk_plan.target_claim, "Custom bounded claim for the lending cartography sweep.");
   } finally {
     await rm(root, { recursive: true, force: true });

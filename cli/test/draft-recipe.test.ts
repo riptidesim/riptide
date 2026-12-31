@@ -57,6 +57,9 @@ test("the escrow and fundraiser drafts fail only on what their decisions name", 
     )
   );
 
+  // The IDL lists a PDA as writable whether an instruction creates it or changes it.
+  assert.ok(escrow.draft.decisions.some((decision) => /`offer`.* may be created by `make_offer`/.test(decision)), escrow.draft.decisions.join("\n"));
+
   const fundraiser = drafted("fundraiser", "fundraiser");
   assert.deepEqual(fundraiser.problems, [
     "genesis.exports: an action reads [accounts].maker, but no export or binding gives it to any actor; export it, or bind it per actor under [[genesis.bindings]]",

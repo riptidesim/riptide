@@ -62,6 +62,22 @@ flowchart TB
    Examples: `lending.toml`, `perpetuals.toml`, `amm.toml`,
    `liquid-staking.toml`, `stablecoin.toml`, `resource-grinder.toml`. The
    adapter is the wiring contract and the input to codegen.
+
+   An instruction names its accounts by **slot**, the IDL's name; the adapter
+   names them by **entry**, a key of `[accounts]`. A slot is filled by the
+   entry of its own name unless the mapping's `account_entries = { <slot> =
+   "<entry>" }` names another, as when two instructions put different token
+   accounts in slots of one name. That is a default: a `[[genesis.bindings]]`
+   for the actor wins over it. Only a slot the IDL leaves open can be given an
+   entry; a derived address (a PDA, a fixed address, a `has_one` relation) and
+   a signer seat are refused. `requires`, `[[genesis.bindings]]` and IDL seeds
+   use slot names; `[accounts.<entry>].pda` seeds, `[observations]` and
+   `[[genesis.exports]]` use entry names.
+
+   An instruction that has `account_entries`, `{}` included, leaves out each
+   optional account no entry fills: it sends the program id, Anchor's `None`.
+   One without it sends what 0.13.0 sent, the persona actor in a later signer
+   seat and the default address elsewhere, and `sim generate` warns.
 2. **Guided-sim crate** — the Rust crate `riptide sim generate` scaffolds
    at `.riptide/sim/`. Generated `types.rs` (typed IDL builders),
    `accounts.rs` (address storage) and `executor.rs` (the persona roster and
@@ -308,11 +324,46 @@ runner follows one IO contract, defined in `cli/src/contract/`:
   }
   ```
 
+- **Whole files.** An output is written beside its place and renamed into it
+  (`cli/src/whole-files.ts`; `files.rs` in the runtime), and files that belong
+  together are all on disk before the first is renamed. A kill or a full disk
+  leaves the earlier file, or none. A file that could not be written is
+  `<command>_write_failed`, exit 2, and `next` says whether to free space or
+  change the folder.
+- **Interrupts.** `sim run`, `sim debug` and the PDF step of `assess` stop the
+  processes they started on SIGINT, SIGTERM or SIGHUP, remove their temporary
+  folder, say on stderr where they had got to, and end with that signal; stdout
+  stays empty. SIGKILL allows none of that: the next run removes the folder,
+  and the sim ends at its next iteration, when it can no longer print. Nothing
+  resumes a run.
+
 These commands are on the envelope. The Skill always passes `--json`; the
 text output without it is a debugging aid for contributors.
 
 - **`init`**: `data` lists the programs, the files created, each
-  adapter and the scaffold warnings. Failures: `init_workspace_exists`,
+  adapter and the scaffold warnings. An adapter's `mappings` says, per
+  mapped instruction, what fills each account slot (`how`, and in `entry`
+  the `[accounts]` entry when one does), the `amount` arg, the `args`
+  sent as a fixed value (a slippage floor such as `min_shares_out`, sent
+  as 0). Each account has its `basis` and `at`, the `file:line` places (or
+  `the IDL`) that declare it. `guess: true` marks one to check: no place
+  declares it, or something it rests on is not fixed by the instruction or is
+  itself a guess, which `basis` names. `at` says what the program declares, not
+  that no other account would pass, and checks inside a handler are not read. A
+  token account, a mint or an account seeded by the actor that each actor may
+  have one of is not mapped unless the program declares whose it is; a data
+  account only named by another's field (`position.market`) is mapped as a
+  guess. Two slots share an entry only when the source gives them the same mint
+  and authority, or the same address; a slot whose account the source leaves open
+  (no mint named, `||`, a constant with no single address, an accounts struct
+  defined twice) is not mapped, and its `reason` names the choices. An
+  instruction whose source was not found has `source_read: false`. Its
+  `unmapped_instructions` covers every other instruction: `reason`,
+  `next`, and `accounts_resolved` when only its args or a decision are
+  missing. Its `readiness` is the verdict `riptide readiness` gives that
+  adapter: `rejected`, `needs_setup` (accepted, with `setup_gaps`
+  accounts to create at tick 0) or `ready`; init claims nothing beyond
+  it. Failures: `init_workspace_exists`,
   `init_no_program_detected`, `init_anchor_toml_unreadable`,
   `init_artifacts_unpaired`, `init_program_not_found`,
   `init_invalid_program_name`, `init_invalid_option`,
@@ -352,27 +403,66 @@ text output without it is a debugging aid for contributors.
   `assessment-context.json`: an Assessment is never overwritten, so the
   rerun renders into a new directory beside it), `assess_out_not_latest`
   (the `--out` directory sorts before an Assessment already beside it, which
-  would break the Delta's pairing by name), `assess_failed`.
+  would break the Delta's pairing by name), `assess_run_unfinished` (a run
+  folder holds `run-unfinished.json`), `assess_pdf_failed` (the browser printed
+  no PDF; the Assessment itself is written), `assess_write_failed`,
+  `assess_failed`.
 - **`delta <previous-dir> <current-dir>`**: the deterministic comparison of
   two Assessments of the same declared region, read from both Engine Outputs
   and Assessment Contexts. The region is the Depth plus the swept axes,
-  bins, seed policy and run budget (a correctness Assessment's guided-sim
-  iteration count). `data` is the `delta-cli.v1` result: both directories
+  bins, seed policy, run budget (a correctness Assessment's guided-sim
+  iteration count) and flows per run when recorded. `data` is the `delta-cli.v1` result: both directories
   and digests, the region, and `data.delta`, which the Skill copies verbatim
   into the rerun's Assessment Context: `previous` (the earlier directory's
   name), `metric_moves` (every Engine Output figure and invariant outcome
   that changed, sorted by metric), `gaps_opened`, `gaps_closed` and
-  `new_instructions` (each with whether it was exercised). Failures:
-  `delta_same_assessment`, `delta_assessment_invalid` (with every problem
+  `new_instructions` (each with whether it was exercised). Beside it,
+  `data.breaches` (`breach-comparison.v1`) lists every invariant at each
+  tested value that did not hold on both sides, by kind: `added`, `fixed`,
+  `unchanged`, `broke_not_judged_before`, `held_not_judged_before`,
+  `no_longer_judged`, `never_judged` or `same_gap`. Its `verdict` is `added`, `broke-now`,
+  `not-judged` or `clear`. What counts as held is decided in one place,
+  `assess/verdict.ts`, for the HTML report, the comparison page, `data.breaches`,
+  the exit status and the gate: the Firing Check fired, the invariant is not a
+  Gap, every run at the value judged it, and no planned run is missing. Anything
+  less is not judged. `assess/evidence.ts` reads the files for it, and is the
+  only code that does: a record that lost a field, does not add up, or
+  disagrees with the surface, the totals or the checks after flow steps is
+  handed on as not judged, with the reason. What no check of one file against
+  itself can show is a record changed in two places that still add up. A result both sides leave open for
+  one Gap, documented with the same reason, is `same_gap` and does not stop the
+  verdict from being `clear`. `program_changed` / `simulation_changed` say whether the
+  loaded binaries and the sim crate's inputs differ (`null` when not
+  recorded). It reads the Engine Output's `value_outcomes`, which `sim
+  surface` records in the campaign summary as `guided_sim_value_outcomes`: per
+  value and invariant, the runs it broke, held and was not judged in. Any sign of a
+  break counts: one that only a run's error or the totals show, and that no
+  named break explains, leaves every invariant at that value, or at every value
+  when none is known, not judged. A run the
+  end-of-run check stopped still counts for the invariants of the generated
+  check that its error does not name as unjudged. An
+  Assessment without `value_outcomes` falls back to the Breaches its Assessment Context
+  names, and leaves what that cannot settle not judged.
+  `--html <file>` also writes the comparison as a page.
+  `--fail-on-added-breach` exits 3 unless the verdict is `clear`. Wrong
+  arguments exit 2 with `delta_arguments_invalid`, in the envelope under
+  `--json`. Two Assessments are of the same program when the program
+  ids one run loaded include all of the other's; without ids, when family and
+  protocol name match. Failures: `delta_same_assessment`,
+  `delta_not_an_assessment`, `delta_program_mismatch`, `delta_breach_added`,
+  `delta_breach_not_judged_before`, `delta_breach_not_judged`,
+  `delta_arguments_invalid`, `delta_assessment_invalid` (with every problem
   as `data.problems`, including `delta_engine_output_unsupported`), `delta_region_mismatch` (with both regions),
-  `delta_failed`.
+  `delta_write_failed`, `delta_failed`.
 - **`validate`**: the gate the Skill runs on whatever it delivers. It
-  recognises the output from the one agent-written file in the directory
-  and reads only. An **Assessment** (`assessment-context.json`, or Engine
+  recognises the output from the one agent-written file in the directory.
+  It reads only, except that `--html` writes `assessment.html` or
+  `blocker-report.html` there once the gate passes: one file with no network
+  requests, outside the byte-hash gate. An **Assessment** (`assessment-context.json`, or Engine
   Output with no sidecar): `assessment.json` still matches its own
   `assessment_digest` (Engine Output is never edited),
   `assessment-context.json` is a valid `assessment-context.v1` Assessment
-  Context (versions, Depth, Scope Declaration, Coverage, Gaps, family,
+  Context (versions, of which `engine_version` is an exact `x.y.z`, Depth, Scope Declaration, Coverage, Gaps, family,
   invariants, Breaches and the Delta) with at least one exercised instruction and a Gap for every
   unexercised instruction and actor. Every Floor Invariant of the family is
   reported with `floor` provenance and no other invariant is; an invariant
@@ -416,7 +506,8 @@ text output without it is a debugging aid for contributors.
   `validate_floor_invariant_missing`, `validate_invariant_provenance_mismatch`,
   `validate_invariant_not_fired`, `validate_breach_missing`,
   `validate_breach_invariant_mismatch`, `validate_breach_replay_missing`,
-  `validate_breach_replay_unpinned`, `validate_breach_causal_trace_missing`,
+  `validate_breach_replay_unpinned`, `validate_breach_unreported`,
+  `validate_breach_unevidenced`, `validate_breach_causal_trace_missing`,
   `validate_breach_causal_trace_uncited`, `validate_report_invariant_unlisted`,
   `validate_report_breach_unlisted`, `validate_delta_missing`,
   `validate_delta_previous_mismatch`, `validate_delta_mismatch`,
@@ -425,7 +516,8 @@ text output without it is a debugging aid for contributors.
   `validate_output_schema_invalid`, `validate_report_missing`,
   `validate_report_section_missing`, `validate_report_section_order`,
   `validate_report_engine_output_unlinked`, `validate_report_gap_unnamed`,
-  `validate_report_risk_surface`, `validate_failed`.
+  `validate_report_risk_surface`, `validate_write_failed` (the gate passed and
+  `--html` could not write the page), `validate_failed`.
 
 - **`sim generate`**: `data` names the crate, adapter, IDL and manifests,
   and carries the `setup-gaps.json` report as `setup_gaps`.
@@ -477,9 +569,17 @@ text output without it is a debugging aid for contributors.
   followed when the check came after one rather than the flow), its transactions grouped by tick as
   `ticks` (`init`, each flow step with its index and flow, `between` steps,
   `end`), and the verbose `log`; a failing seed is a successful replay.
-  With `--out`, `sim run` first removes the directory's previous run and
-  provenance, then, after the run, writes `run-provenance.json` beside
-  `guided-sim-run.json`: the run's sha256, the path to the crate, its
+  With `--out`, `sim run` first writes `run-unfinished.json`, naming its
+  process, and removes the directory's previous run and provenance. The runner
+  writes to a temporary folder in the crate's `target`, or in the directory
+  itself when the crate is read-only; once it has ended, and
+  if it exited 0 the crate is seen unchanged, the command puts `guided-sim-run.json` and
+  `run-provenance.json` in the directory and removes `run-unfinished.json`.
+  Until then that file keeps a second run out, or says how the run ended, and
+  `assess` refuses the directory, and a Workspace that holds it, instead of
+  passing over it for another run or an earlier surface. A run started in
+  another container or before a restart does not keep a new one out: whether
+  it still runs cannot be told. `run-provenance.json` records the run's sha256, the path to the crate, its
   package name and a digest of the crate's inputs (manifests, lockfile,
   toolchain, `src/` and path dependencies such as the runtime, all the way
   down, and the `[[sim.accounts]]` snapshots), and, from the dep-info cargo
@@ -499,7 +599,11 @@ text output without it is a debugging aid for contributors.
   inputs changed while it ran), `sim_run_sources_unknown` (cargo wrote no
   dep-info for the crate's single binary, so the sources it was built from
   cannot be recorded), `sim_runner_failed` (the runner stopped
-  before any iteration failed), `sim_cargo_unavailable`.
+  before any iteration failed), `sim_runner_killed` (a signal ended it, exit
+  128 plus its number), `sim_run_result_missing` (it exited 0 and wrote no
+  whole run document), `sim_run_out_busy` (another run is writing to `--out`),
+  `sim_run_write_failed`, `sim_run_unexpected_error`, `sim_cargo_unavailable`
+  (no cargo, or no toolchain behind it).
 - **`sim run --firing-check`**: instead of the simulation, runs init and
   the flows on one seed, then, per invariant the sim's `#[violations]`
   method declares (`src/violations.rs`), injects its violation and runs the
@@ -525,7 +629,7 @@ text output without it is a debugging aid for contributors.
   was written), `sim_surface_crate_mismatch`, `sim_surface_sweep_missing`,
   `sim_sweep_invalid`, `sim_surface_run_stale` (the crate changed since the
   run), `sim_surface_axes_mismatch` (the run swept other axes than the
-  manifest declares), `sim_surface_failed`.
+  manifest declares), `sim_surface_write_failed`, `sim_surface_failed`.
 - **`sim fork`**: `data` names the address, cluster, snapshot path and
   whether the cache was reused. Failures: `sim_fork_cache_invalid`,
   `sim_fork_fetch_failed`, `sim_fork_account_not_found`, `sim_fork_failed`.

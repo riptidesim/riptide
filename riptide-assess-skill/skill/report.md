@@ -144,7 +144,9 @@ row per P0 flow (`priority`, `flow`, `status`, `evidence_tier`, `commands`,
 `covered by guided sim`, `blocked`, `out of scope` or `not assessed`. The
 `verdict` value is one of `ready_to_send`, `needs_guided_sim`,
 `needs_campaign_tuning`, `needs_fix`, `blocked` or `unsupported`; leave it
-out to let the Engine derive it. `needs_fix` means an adversary can reach the
+out to let the Engine derive it. The Engine replaces a declared
+`ready_to_send` when any run broke an invariant, failed or panicked.
+`needs_fix` means an adversary can reach the
 region where an invariant fires, so no parameter keeps the protocol out of it. Every line must be backed
 by what ran; the input adds protocol nouns and figures, never new Breaches.
 See [`./examples/assessment-input.json`](./examples/assessment-input.json).
@@ -310,7 +312,13 @@ Replace the Engine's `assessment.md` with the composed report, in this order:
    account that was gone and the persona that tried: an offer gone after
    another taker closed it is the program working; an account gone for every
    persona from the first step is a setup mistake. Fix that and rerun, or list
-   it as not exercised with a Gap saying why.
+   it as not exercised with a Gap saying why. When it lists calls sent at any
+   price and a Breach whose runs landed one, set that limit in the adapter to
+   what a real caller would accept, `riptide sim generate` and rerun: a Breach
+   that stays does not need a call without a limit. If you leave the limit at
+   0, say so in the Causal Trace. The list covers what the adapter sends under a
+   name such as `min_amount_out`, not a limit with another name and not a
+   transaction `flows.rs` builds by hand; check those yourself.
 3. `## Gaps` — each Gap with its reason and unblock.
 4. `## Invariants` — every invariant by its ID, labelled Floor Invariant or
    agent-authored, with its Firing Check result and outcome.
@@ -352,7 +360,11 @@ transactions were sent as, that it reports every Floor Invariant of its family
 with `floor` provenance and no other invariant as `floor`, that no invariant
 is `held` or `breached` without a `fired` Firing Check, that every
 `breached` invariant has a Breach carrying its exact pinned replay command and
-a Causal Trace that cites ticks, and that `assessment.md` opens with the five
+a Causal Trace that cites ticks, that no invariant the run shows broke is
+`held`, left out, or a Gap though its Firing Check fired
+(`validate_breach_unreported`), that every Breach is at a tested value and
+seed where the run shows that invariant broke (`validate_breach_unevidenced`),
+and that `assessment.md` opens with the five
 required sections, names every invariant under `## Invariants`, gives every
 Breach's replay command under `## Breaches` and cites the digest. On a rerun
 of the previous Assessment's region it also requires the Delta against that
@@ -360,6 +372,22 @@ Assessment, identical to what `riptide delta` computes, and a `## Delta`
 section naming it. A failure lists every problem under
 `data.problems`, each with a `code` and a `next` repair; fix them all and
 rerun the gate. Never declare completion on a failing gate.
+
+`data.invariants.not_judged` lists each invariant reported as `held` that the
+Engine Output cannot confirm at every tested value: a run there did not
+finish or is missing, the check could not read a value, it is also a Gap, or the
+surface predates the per-value record. `data.invariants.held` counts the others.
+The gate passes, but say so beside that invariant under
+`## Invariants`. For an old surface, `riptide sim surface` on the same run
+records what is missing.
+
+Once the gate passes, run it again with `--html`: it also writes the output as
+one self-contained page beside the report, `assessment.html` or
+`blocker-report.html`, and names it in `data.html`. The page opens with what
+broke, the first tested value it broke at and its replay command, and says when
+a result was not judged. An
+Out-of-Scope Note has no page (`data.html` is `null`). Never edit the page:
+fix the source and run the gate again.
 
 ### Delivery
 
@@ -375,10 +403,12 @@ complete:
    summary; or, when nothing breached, the Firing-Checked invariants that held
    and the structural reason each held.
 4. Gaps, each with its unblock.
-5. On a rerun, the Delta: the previous Assessment, the metrics that moved,
-   the Gaps opened and closed, and the Coverage of new instructions.
-6. Paths: `assessment.md`, `assessment.json`, `assessment-context.json`, the
-   brief, and the evidence pack (`campaign-summary.md`,
+5. On a rerun, the Delta: the previous Assessment, the Breaches added, fixed
+   and unchanged at each tested value and any result not judged
+   (`data.breaches` from `riptide delta`),
+   the metrics that moved, the Gaps opened and closed, and the Coverage of new instructions.
+6. Paths: `assessment.html` first, then `assessment.md`, `assessment.json`,
+   `assessment-context.json`, the brief, and the evidence pack (`campaign-summary.md`,
    `retention-manifest.json`, `retained/`, any `rerun.sh`).
 7. The exact rerun commands, verbatim from the Engine Output's reproduction
    block: every `sim run`, `sim surface` and `assess` invocation with its

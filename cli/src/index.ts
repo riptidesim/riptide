@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { Command } from "commander";
+import { Command, CommanderError } from "commander";
 
 import { createAssessCommand } from "./commands/assess.js";
 import { createDeltaCommand } from "./commands/delta.js";
@@ -46,6 +46,8 @@ function addRootCommand(command: Command, summary: string): void {
 }
 
 program.parseAsync(process.argv).catch((error: unknown) => {
+  // A command that reports its own argument errors has already done so, and set the exit code.
+  if (error instanceof CommanderError) return;
   // Default: message-first, action-oriented stderr line. The throwing
   // sites already structure their messages with file + field + expected
   // + actual + next-step hints; the renderer just keeps stack-trace

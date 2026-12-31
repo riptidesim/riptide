@@ -4,12 +4,18 @@
 // every required assessment.md section), an Out-of-Scope Note or a Blocker
 // Report (schema-valid, required sections, no risk surface).
 
-import { stat } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { Command } from "commander";
 
-import { validateOutput } from "../assess/outputs.js";
+import { ASSESSMENT_CONTEXT_FILE, ENGINE_OUTPUT_FILE, type AssessmentContext } from "../assess/context.js";
+import type { AssessmentModel } from "../assess/model.js";
+import { generateAssessmentNarrative } from "../assess/narrative.js";
+import { BLOCKER_REPORT_FILE, validateOutput, type BlockerReport, type OutputKind } from "../assess/outputs.js";
+import { renderBlockerReportHtml } from "../assess/render-blocker-html.js";
+import { renderAssessmentHtml } from "../assess/render-html.js";
+import { renderAssessmentMarkdown } from "../assess/render-markdown.js";
 import {
   errorEnvelope,
   oneLineMessage,
@@ -19,8 +25,10 @@ import {
   type CommandError,
   type CommandIO
 } from "../contract/index.js";
+import { WriteFailure, writeWhole } from "../whole-files.js";
 
 export interface ValidateOptions {
+  html?: boolean;
   json?: boolean;
 }
 
@@ -33,6 +41,7 @@ export function createValidateCommand(deps: CommandIO = {}): Command {
       "<assessment-dir>",
       "Directory holding an Assessment, an Out-of-Scope Note or a Blocker Report"
     )
+    .option("--html", "Once the gate passes, also write the Assessment or Blocker Report as one self-contained HTML page in the directory", false)
     .option("--json", "Emit the result as a command envelope", false)
     .action(async (dir: string, options: ValidateOptions) => {
       const exitCode = await runValidate(dir, options, deps);
@@ -62,14 +71,20 @@ export async function runValidate(
     } else {
       const validation = await validateOutput(path.resolve(cwd, dir), label);
       if (validation.ok) {
+        const html = options.html ? await writeHtml(path.resolve(cwd, dir), validation.result.kind) : undefined;
+        const page = html ? path.join(label, html) : null;
         if (options.json) {
           stdout(
             renderEnvelope(
-              successEnvelope("validate", { schema_version: "validate-cli.v1", ...validation.result })
+              successEnvelope("validate", {
+                schema_version: "validate-cli.v1",
+                ...validation.result,
+                ...(options.html ? { html: page } : {})
+              })
             )
           );
         } else {
-          stdout(`riptide validate: PASS ${label} (${validation.result.kind})\n`);
+          stdout(`riptide validate: PASS ${label} (${validation.result.kind})\n${page ? `  html: ${page}\n` : ""}`);
         }
         return 0;
       }
@@ -77,10 +92,11 @@ export async function runValidate(
       kind = validation.kind;
     }
   } catch (error) {
+    const unwritten = error instanceof WriteFailure ? error : null;
     const failure: CommandError = {
-      code: "validate_failed",
-      message: oneLineMessage(error instanceof Error ? error.message : String(error)),
-      next: `check that ${label} and its files are readable, then rerun \`riptide validate ${label} --json\``
+      code: unwritten ? "validate_write_failed" : "validate_failed",
+      message: (unwritten ? `${label} passed, but its page was not written: ` : "") + oneLineMessage(error instanceof Error ? error.message : String(error)),
+      next: unwritten ? `${unwritten.next}, then rerun \`riptide validate ${label} --html --json\`` : `check that ${label} and its files are readable, then rerun \`riptide validate ${label} --json\``
     };
     if (options.json) stdout(renderEnvelope(errorEnvelope("validate", failure)));
     else stderr(`riptide validate: ${failure.message}\n  next: ${failure.next}\n`);
@@ -96,6 +112,21 @@ export async function runValidate(
     );
   }
   return 1;
+}
+
+/** Write the page for an output the gate just passed; null for an Out-of-Scope Note, which has none. */
+async function writeHtml(dir: string, kind: OutputKind): Promise<string | null> {
+  const read = async <T>(file: string) => JSON.parse(await readFile(path.join(dir, file), "utf8")) as T;
+  if (kind === "out-of-scope-note") return null;
+  if (kind === "blocker-report") {
+    writeWhole(path.join(dir, "blocker-report.html"), renderBlockerReportHtml(await read<BlockerReport>(BLOCKER_REPORT_FILE)));
+    return "blocker-report.html";
+  }
+  const model = await read<AssessmentModel>(ENGINE_OUTPUT_FILE);
+  const context = await read<AssessmentContext>(ASSESSMENT_CONTEXT_FILE);
+  const markdown = renderAssessmentMarkdown(model, generateAssessmentNarrative(model));
+  writeWhole(path.join(dir, "assessment.html"), renderAssessmentHtml(markdown, model, { context }));
+  return "assessment.html";
 }
 
 async function isDirectory(dir: string): Promise<boolean> {

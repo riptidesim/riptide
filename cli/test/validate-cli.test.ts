@@ -90,7 +90,7 @@ function problemOf(envelope: Envelope, code: string): { code: string; message: s
 }
 
 /** A Workspace with surfaced guided-sim evidence and Engine Output rendered into `.riptide/assessment`. */
-async function renderedWorkspace(input: object = PINNED_INPUT, run: object = {}): Promise<string> {
+async function renderedWorkspace(input: object = PINNED_INPUT, run: object = {}, breaks = true): Promise<string> {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "riptide-validate-"));
   const simDir = path.join(cwd, ".riptide", "sim");
   const runDir = path.join(simDir, "artifacts", "smoke");
@@ -128,7 +128,7 @@ async function renderedWorkspace(input: object = PINNED_INPUT, run: object = {})
       { label: "deposit_collateral", ok: true },
       { label: "liquidate", ok: true }
     ],
-    ...(index === 3 ? { invariant_fires: ["solvency"] } : {})
+    ...(breaks && index === 3 ? { invariant_fires: ["utilization_bound"] } : {})
   }));
   await writeFile(
     path.join(runDir, "guided-sim-run.json"),
@@ -223,7 +223,7 @@ test("validate --json: a complete Assessment passes the gate", async () => {
     },
     gaps: 3,
     family: "lending",
-    invariants: { floor: 2, agent: 1, held: 1, breached: 1, gap: 1 },
+    invariants: { floor: 2, agent: 1, held: 1, breached: 1, gap: 1, not_judged: [] },
     breaches: 1,
     delta_previous: null
   });
@@ -572,7 +572,7 @@ function iterationsSending(sent: Array<{ instruction: string; ok: boolean }>): o
       { label: "liquidate", ok: true },
       ...sent.map(({ instruction, ok }) => ({ label: `step_${instruction}`, ok, instructions: [instruction] }))
     ],
-    ...(index === 3 ? { invariant_fires: ["solvency"] } : {})
+    ...(index === 3 ? { invariant_fires: ["utilization_bound"] } : {})
   }));
 }
 
@@ -797,7 +797,7 @@ test("validate --json: a composed report lists every Breach with its replay comm
 });
 
 test("validate --json: an Assessment with no Breach needs no Breaches section", async () => {
-  const cwd = await renderedWorkspace();
+  const cwd = await renderedWorkspace(PINNED_INPUT, {}, false);
   await writeFile(assessmentFile(cwd, "assessment-context.json"), await readFile(EXAMPLE_CONTEXT, "utf8"));
   await editContext(cwd, (context) => {
     context.invariants[2].outcome = "held";

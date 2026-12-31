@@ -30,6 +30,30 @@ output and run scratch (`target/`, `runs/`, `last-run.json`) so the rest of
 narrows them, scaffold all of them and record the chosen target in the Scope
 Declaration.
 
+`riptide init --json` returns, per adapter, what it mapped and what it did not:
+
+- `mappings`: each mapped instruction with what fills each account slot.
+  `at` names the lines, or the IDL, that declare it, and `basis` what they say:
+  what the program declares, not that no other account would pass, and nothing
+  of checks inside the handler. For every one with `guess: true`, read the
+  handler and confirm or correct it before a run relies on it;
+  `[lineage].inferred_assumptions` lists the same guesses.
+- `unmapped_instructions`: every other instruction with its `reason` and
+  `next`. When `accounts_resolved` is true, `next` holds the `[instructions]`
+  line that maps it: fill in each `<type>` value, then add its `[actions]`
+  entry and a persona weight. One withheld because only a stored key may sign
+  belongs in setup or a hand-authored flow.
+  A slot the source leaves open is never mapped: a token account with no mint
+  named, `a == b || a == c`, a constant whose address is not in the source, an
+  accounts struct defined twice. `reason` names the line and the entries it
+  could be; read the handler and choose.
+- `readiness`: `rejected`, `needs_setup` or `ready`, the same verdict
+  `riptide readiness` gives.
+
+Init reads the source under `programs/` for account types and constraints, so
+run it in the program's own repo when there is one: from the IDL alone it
+resolves fewer accounts and guesses more of them.
+
 A thin init scaffold is normal input, not an unfinished user task. Own
 adapter, persona, flow, sweep and invariant authoring from it.
 
@@ -95,6 +119,10 @@ crate.
   `sim generate` refuses a persona that can send the action without the value
   (it would send 0 or false), or with one that does not fit the arg's type.
 
+  A field of an args struct is named by its path, and quoted as a key:
+  `amount = "args.amount_in"`, `args = { "args.min_out" = 0 }`. An enum arg
+  takes the name of a variant without fields, and an option takes `"none"`.
+
   Write an integer above 9007199254740991 as a decimal string
   (`max_amount_in = "18446744073709551615"`): TOML numbers that large are
   rounded when read, so the adapter refuses them.
@@ -103,6 +131,20 @@ crate.
 - Do not omit setup-heavy accounts just because generated setup fills their
   bytes later. Declare bindings for accounts like `price_update_v2`,
   `receipt_mint`, reserve vault/token accounts and per-agent token accounts.
+- An account named unlike the IDL type it holds declares
+  `idl_type = "<Type>"`, so `space = "auto"`, `[observations.auto]` and the
+  tick-0 discriminator use that type.
+- A slot is filled by the `[accounts.<name>]` entry of its own name. When two
+  instructions put different accounts in slots of one name (a deposit's
+  `owner_tokens` holds USDC, a stake's holds the staked token), declare an entry
+  for each and name it in the mapping's `account_entries`:
+  `deposit = { action = "deposit", amount = "amount", account_entries = { owner_tokens = "owner_tokens_usdc" } }`.
+- An optional account with no entry is left out only when the mapping has
+  `account_entries`; `account_entries = {}` is enough. Without it the sim sends
+  the persona actor in a second signer seat and the default address elsewhere,
+  as 0.13.0 did, and `sim generate` warns.
+- An account inside a nested account group is named by its own slot name, or
+  `<group>_<name>` when two slots of the instruction share one.
 - An account that holds no data, such as a PDA that only signs (a pool
   authority), declares `space = 0`: genesis records its address and
   allocates nothing. Never pad it with a placeholder size.
@@ -367,12 +409,13 @@ Every key a trigger compares must be observed. Declare it read from an
 account and the generated sim reads it, with no Rust: `[observations.vault_a]
 type = "uint", from = "vault.amount"` reads the `vault` role's `amount` through
 its decoder or the IDL layout. A per-actor role (`kind = "agent"`) reads the
-deciding actor's own account, and so does a shared role the recipe binds:
-the account the actor's `[[genesis.bindings]]` give that slot, else the
-export. Bind that slot for every actor whose trigger reads it: `generate`
-warns about actors left reading the export, which may be another actor's
-account, and when an actor's bindings name two accounts for it the
-observation is unavailable. While an account does not exist (never
+deciding actor's own account. A role the recipe binds, per actor or shared,
+reads the account that actor's own actions are sent: the one its
+`[[genesis.bindings]]` give the slot, else the export. Bind a shared role's
+slot for every actor whose trigger reads it: `generate` warns about actors
+left reading the export, which may be another actor's account. When an actor's
+actions are sent two different accounts for the role, the observation is
+unavailable, and `generate` names them. While an account does not exist (never
 created, or closed) its observation is unavailable and no trigger on it
 fires; add `missing = "zero"` when a missing account means 0, as a token
 balance does.

@@ -33,7 +33,7 @@ framing rules the gates cannot check, so following them is on you.
    stepped them: the sweep tested only the authored flows, and the Assessment
    must frame its population as those flows, not as users acting. It warns
    too when an actor's trigger key had no value in any run (the account read
-   never existed, or the actor's bindings name more than one account for it):
+   never existed, or the actor's instructions are sent more than one account for it):
    that trigger never fired for that actor, so the Assessment must not claim
    the actor responded to it.*
 3. **Determinism.** Fixed seeds, fixed amounts, no wall clock, no network. The

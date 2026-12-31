@@ -123,6 +123,17 @@ test("sim debug reports the replayed iteration's parameters, metrics and invaria
   ]);
 });
 
+/** `main`, first writing `doc` as its run document to the folder `--out` names, as the runner does. */
+function writingMain(main: string, doc: string): string {
+  return main.replace(
+    "fn main() {",
+    () =>
+      "fn main() {\n    let args: Vec<String> = std::env::args().collect();\n" +
+      '    let out = &args[args.iter().position(|arg| arg == "--out").unwrap() + 1];\n' +
+      `    std::fs::write(format!("{out}/guided-sim-run.json"), ${JSON.stringify(doc)}).unwrap();`
+  );
+}
+
 /** A sweep whose iterations error (not invariant fires): the runner keeps going and exits 0. */
 function erroringSweepMain(failing: number[]): string {
   const body = [0, 1].flatMap((iteration) => {
@@ -185,10 +196,7 @@ test("a sim debug replay never writes the [sim.metrics] file a run keeps", async
 
 test("a run whose every iteration errored records no provenance, so sim surface will not build on it", async () => {
   // The runner writes its run artifact even then: only provenance says the run is evidence.
-  const main = erroringSweepMain([0, 1]).replace(
-    "fn main() {",
-    'fn main() {\n    std::fs::create_dir_all("artifacts/sweep").unwrap();\n    std::fs::write("artifacts/sweep/guided-sim-run.json", "{}").unwrap();'
-  );
+  const main = writingMain(erroringSweepMain([0, 1]), "{}");
   const cwd = await sweepCrate(main);
   const { envelope } = await drive(cwd, (io) =>
     runSimRun(".riptide/sim", { out: ".riptide/sim/artifacts/sweep", json: true }, io)
@@ -219,14 +227,7 @@ test("a sweep whose every iteration broke an Error invariant is evidence, not a 
   const fires = JSON.stringify({
     iterations: [0, 1].map((iteration) => ({ iteration, seed: `ab${iteration}`, status: "failed", invariant_fires: ["solvent"] }))
   });
-  const main = erroringSweepMain([0, 1])
-    .replace(
-      "fn main() {",
-      'fn main() {\n    std::fs::create_dir_all("artifacts/sweep").unwrap();\n    std::fs::write("artifacts/sweep/guided-sim-run.json", ' +
-        JSON.stringify(fires) +
-        ").unwrap();"
-    )
-    .replaceAll("init failed: airdrop exceeds admin balance", "invariant `solvent` violated at tick 0");
+  const main = writingMain(erroringSweepMain([0, 1]), fires).replaceAll("init failed: airdrop exceeds admin balance", "invariant `solvent` violated at tick 0");
   const cwd = await sweepCrate(main);
   const { envelope } = await drive(cwd, (io) =>
     runSimRun(".riptide/sim", { out: ".riptide/sim/artifacts/sweep", json: true }, io)
@@ -407,12 +408,10 @@ function setupFailingMain(): string {
       first_failure: { stage: "init", status: "returned_error", failure_message: "expect @pool.pool_account_a (2n7b): holds 0, not 5" }
     }))
   });
-  return erroringSweepMain([0, 1])
-    .replaceAll("init failed: airdrop exceeds admin balance", "expect @pool.pool_account_a (2n7b): holds 0, not 5")
-    .replace(
-      "fn main() {",
-      `fn main() {\n    std::fs::create_dir_all("artifacts/sweep").unwrap();\n    std::fs::write("artifacts/sweep/guided-sim-run.json", ${JSON.stringify(doc)}).unwrap();`
-    );
+  return writingMain(erroringSweepMain([0, 1]), doc).replaceAll(
+    "init failed: airdrop exceeds admin balance",
+    "expect @pool.pool_account_a (2n7b): holds 0, not 5"
+  );
 }
 
 test("a run stopped in init is a setup failure, not evidence about the program", async () => {

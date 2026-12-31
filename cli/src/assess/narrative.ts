@@ -1,4 +1,5 @@
 import { partitionBoundsByControl, type RiskSurfaceAxisBound } from "../campaign/surface.js";
+import { describeBreaks, engineEvidence } from "./evidence.js";
 import { analyzeProtocolSettings } from "./protocol-settings.js";
 
 import {
@@ -92,23 +93,24 @@ export const generateAssessmentNarrative: NarrativeProvider = (rawModel) => {
  */
 function generateCorrectnessNarrative(model: AssessmentModel): AssessmentNarrative {
   const gs = model.correctness?.guided_sim ?? null;
-  const findings = buildCorrectnessFindings(model, gs);
-  const nonFindings = buildCorrectnessNonFindings(gs);
+  const breaks = describeBreaks(engineEvidence(model));
+  const findings = [...buildBreakFindings(model, gs, breaks), ...buildCorrectnessFindings(model, gs)];
+  const nonFindings = breaks === null ? buildCorrectnessNonFindings(gs) : [];
   return {
     schema: ASSESSMENT_NARRATIVE_SCHEMA,
-    executive_summary: buildCorrectnessExecutiveSummary(model, gs),
+    executive_summary: buildCorrectnessExecutiveSummary(model, gs, breaks),
     headline_claim: model.risk_plan.target_claim,
     main_finding: findings.length > 0 ? findings[0]!.title : "No finding under the declared inputs.",
     main_limit: buildMainLimit(model),
     findings,
     non_findings: nonFindings,
-    recommendation: buildCorrectnessRecommendation(gs)
+    recommendation: buildCorrectnessRecommendation(gs, breaks)
   };
 }
 
 type GuidedSim = NonNullable<AssessmentCorrectnessEvidence["guided_sim"]>;
 
-function buildCorrectnessExecutiveSummary(model: AssessmentModel, gs: GuidedSim | null): string[] {
+function buildCorrectnessExecutiveSummary(model: AssessmentModel, gs: GuidedSim | null, breaks: string | null): string[] {
   const verdict = `Verdict — ${humanVerdict(model.verdict.value)}: ${model.verdict.rationale}`;
   if (!gs) {
     return [
@@ -128,7 +130,28 @@ function buildCorrectnessExecutiveSummary(model: AssessmentModel, gs: GuidedSim 
       "properties — not a parameter-failure gradient, so the report leads with the coverage matrix rather than a heatmap."
     : `${gs.unexpected_errors} unexpected error(s) and ${gs.panics} panic(s) were observed across the assessed flows; ` +
       "see the finding below.";
+  if (breaks !== null) return [whatRan, verdict, `${breaks}; see the finding below.`, model.claim_boundary];
   return [whatRan, verdict, evidence, model.claim_boundary];
+}
+
+function buildBreakFindings(model: AssessmentModel, gs: GuidedSim | null, breaks: string | null): AssessmentFinding[] {
+  if (!gs || breaks === null) return [];
+  return [
+    {
+      title: "An invariant broke in the guided-sim run",
+      severity: "P0",
+      affected_flow: "assessed guided-sim flows",
+      evidence_tier: "guided sim",
+      observed: `${breaks}.`,
+      why_it_matters:
+        "The program reached a state that its own invariant rules out, under the declared inputs; it must be resolved " +
+        "before this evidence can support sending.",
+      recommended: "Replay the seed that broke it, fix the cause, then re-run the guided sim and reassess.",
+      reproduction_command: model.reproduction.commands[0] ?? null,
+      artifacts: [gs.path],
+      hashes: gs.sha256 ? [`guided-sim-run.json sha256 ${gs.sha256}`] : []
+    }
+  ];
 }
 
 function buildCorrectnessFindings(model: AssessmentModel, gs: GuidedSim | null): AssessmentFinding[] {
@@ -170,10 +193,16 @@ function buildCorrectnessNonFindings(gs: GuidedSim | null): AssessmentNonFinding
   ];
 }
 
-function buildCorrectnessRecommendation(gs: GuidedSim | null): AssessmentRecommendation {
+function buildCorrectnessRecommendation(gs: GuidedSim | null, breaks: string | null): AssessmentRecommendation {
+  const next =
+    breaks !== null
+      ? "Replay the seed that broke the invariant, fix the cause"
+      : gs && (gs.unexpected_errors > 0 || gs.panics > 0)
+        ? "Resolve the unexpected error or panic observed in the guided-sim run"
+        : null;
   const statement =
-    gs && (gs.unexpected_errors > 0 || gs.panics > 0)
-      ? "Resolve the unexpected error or panic observed in the guided-sim run, then re-run the guided sim and reassess."
+    next !== null
+      ? `${next}, then re-run the guided sim and reassess.`
       : "Extend the guided-sim flow set (and its negative controls) to cover flows outside the current coverage matrix " +
         "before relying on this evidence beyond the assessed scope.";
   return { kind: "none", primary_axis: null, statement, threshold: 0, bounds: [] };

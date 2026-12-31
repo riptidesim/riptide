@@ -38,11 +38,6 @@ export function recipeIdlProblems(
     }
     stepInstruction.set(step.id, instruction);
 
-    const composite = instruction.accounts.filter((account) => account.composite).map((account) => account.name);
-    if (composite.length > 0) {
-      problems.push(`${where}: \`${instruction.name}\` takes nested account groups (${composite.join(", ")}), which a recipe cannot bind yet`);
-    }
-
     const seats = instruction.accounts.filter((account) => account.signer);
     for (const seat of seats) {
       if (!Object.prototype.hasOwnProperty.call(step.signers, seat.name) && !seat.optional) {

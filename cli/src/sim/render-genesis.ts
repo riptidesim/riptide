@@ -16,7 +16,7 @@ import {
 } from "../schemas/genesis.js";
 import { AccountLayouts } from "./account-layout.js";
 import { definedTypeOf, type GenericIdl, type GenericInstruction, type GenericTypeRef } from "./idl.js";
-import { argRustType, executorAccountRoles, findIdlInstruction } from "./render-flows.js";
+import { argRustType, boundEntries, executorAccountRoles, findIdlInstruction } from "./render-flows.js";
 import { wellKnownPubkey } from "./well-known.js";
 import { pascalCase, rustIdent, rustTypeName } from "./render-types.js";
 import { renderSemantics } from "./render-invariants.js";
@@ -112,7 +112,7 @@ function compileProblems(adapter: Adapter, genesis: Genesis, idl: GenericIdl): s
   // ever given is a recipe mistake.
   const executor = executorAccountRoles(adapter, idl);
   const semantic = semanticAccountRoles(adapter, idl);
-  const bound = new Set(genesis.bindings.flatMap((binding) => Object.keys(binding.accounts)));
+  const bound = new Set(boundEntries(adapter).map((binding) => binding.entry));
   const exported = new Map(genesis.exports.map((entry) => [entry.role, entry]));
   for (const role of new Set([...executor.shared, ...semantic.shared])) {
     const entry = exported.get(role);

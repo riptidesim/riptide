@@ -16,6 +16,7 @@ import {
   type ScaffoldResult,
   type ScaffoldedAdapter
 } from "../init/index.js";
+import type { AdapterReadiness } from "../init/readiness.js";
 import { PROTOCOL_CHOICES, type Protocol } from "../init/personas-catalog.js";
 import {
   errorEnvelope,
@@ -110,6 +111,7 @@ export async function runInit(options: InitOptions, deps: InitDeps = {}): Promis
       if (adapter?.kind === "defaults") {
         stderr(dim(`    ${describeDefaults(adapter)}\n`));
       }
+      if (adapter) stderr(dim(`    ${describeReadiness(adapter.readiness)}\n`));
     }
     for (const warning of result.warnings) {
       stderr(chalk.yellow(`  warning: ${warning}\n`));
@@ -176,6 +178,16 @@ export interface InitResultJson {
     mapped_instructions: string[];
     declared_accounts: string[];
     gaps: number;
+    mappings: {
+      instruction: string;
+      amount: string | null;
+      /** Args sent as a fixed value. */
+      args: Record<string, number>;
+      source_read: boolean;
+      accounts: { slot: string; how: string; entry?: string; guess: boolean; basis: string; at?: string }[];
+    }[];
+    unmapped_instructions: { instruction: string; accounts_resolved: boolean; reason: string; next: string }[];
+    readiness: { status: string; findings: string[]; setup_gaps: number; next: string };
   }[];
   warnings: string[];
 }
@@ -190,7 +202,26 @@ function initResultJson(result: ScaffoldResult): InitResultJson {
       kind: adapter.kind,
       mapped_instructions: adapter.mappedInstructions,
       declared_accounts: adapter.declaredAccounts,
-      gaps: adapter.gaps
+      gaps: adapter.gaps,
+      mappings: adapter.mapped.map((entry) => ({
+        instruction: entry.name,
+        amount: entry.amount ?? null,
+        args: Object.fromEntries(entry.floors.map((name) => [name, 0])),
+        source_read: entry.sourceRead,
+        accounts: entry.accounts.map(({ slot, how, entry: account, guess, basis, at }) => ({ slot, how, ...(account ? { entry: account } : {}), guess, basis, ...(at ? { at } : {}) }))
+      })),
+      unmapped_instructions: adapter.unmapped.map((entry) => ({
+        instruction: entry.instruction,
+        accounts_resolved: entry.accountsResolved,
+        reason: entry.reason,
+        next: entry.next
+      })),
+      readiness: {
+        status: adapter.readiness.status,
+        findings: adapter.readiness.findings,
+        setup_gaps: adapter.readiness.setupGaps,
+        next: adapter.readiness.next
+      }
     })),
     warnings: result.warnings
   };
@@ -218,6 +249,17 @@ function describeDefaults(adapter: ScaffoldedAdapter): string {
     parts.push(`${count(adapter.gaps, "gap")} recorded under [lineage]`);
   }
   return parts.join(", ");
+}
+
+function describeReadiness(readiness: AdapterReadiness): string {
+  switch (readiness.status) {
+    case "rejected":
+      return `readiness rejects it: ${readiness.findings[0]?.split("\n")[0]}`;
+    case "needs_setup":
+      return `readiness accepts it; ${count(readiness.setupGaps, "tick-0 setup gap")} before it can run`;
+    case "ready":
+      return "readiness accepts it; tick 0 is derived";
+  }
 }
 
 function count(value: number, noun: string): string {

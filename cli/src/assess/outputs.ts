@@ -17,6 +17,7 @@ import {
   checkEngineVersion,
   checkGapsCover,
   checkSections,
+  engineVersion,
   parseVersioned,
   readOptional,
   sectionBody,
@@ -63,7 +64,7 @@ export const OutOfScopeNoteSchema = z
   .object({
     schema_version: z.literal(OUT_OF_SCOPE_NOTE_SCHEMA_VERSION),
     skill_version: text,
-    engine_version: text,
+    engine_version: engineVersion,
     target: text,
     classification: z
       .object({ verdict: z.literal("not-economic-protocol"), evidence: z.array(text).min(1), override: text })
@@ -76,7 +77,7 @@ export const BlockerReportSchema = z
   .object({
     schema_version: z.literal(BLOCKER_REPORT_SCHEMA_VERSION),
     skill_version: text,
-    engine_version: text,
+    engine_version: engineVersion,
     depth: z.enum(DEPTHS),
     scope_declaration: z.array(z.object({ assumption: text, reason: text, override: text }).strict()),
     blocker: z.object({ command: text, error: text }).strict(),
@@ -84,6 +85,8 @@ export const BlockerReportSchema = z
     gaps: z.array(z.object({ subject: text, reason: text, unblock: text }).strict()).min(1)
   })
   .strict();
+
+export type BlockerReport = z.infer<typeof BlockerReportSchema>;
 
 export type OutputKind = "assessment" | "out-of-scope-note" | "blocker-report";
 

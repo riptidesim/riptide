@@ -75,8 +75,10 @@ pub struct Contribute<'info> {
 }
 `;
 
+const rust = (...texts: string[]) => texts.map((text, index) => ({ file: `src/${index}.rs`, text }));
+
 test("init and init_if_needed accounts are read per instruction from Anchor source", () => {
-  const created = accountsCreatedByInstruction(readAnchorFacts([LIB_RS, INSTRUCTIONS_RS], IDL_INSTRUCTIONS));
+  const created = accountsCreatedByInstruction(readAnchorFacts(rust(LIB_RS, INSTRUCTIONS_RS), IDL_INSTRUCTIONS));
   assert.deepEqual([...(created.get("initialize") ?? [])].sort(), ["fundraiser", "vault"]);
   assert.deepEqual([...(created.get("contribute") ?? [])], ["contributor_account"]);
 });
@@ -113,14 +115,14 @@ pub fn save_offer(context: Context<MakeOffer>, id: u64) -> Result<()> { Ok(()) }
 pub fn withdraw_and_close_vault(ctx: Context<TakeOffer>) -> Result<()> { Ok(()) }
 pub fn handler(ctx: Context<TakeOffer>) -> Result<()> { Ok(()) }`;
 
-  const created = accountsCreatedByInstruction(readAnchorFacts([lib, helpers], ["makeOffer", "take_offer"]));
+  const created = accountsCreatedByInstruction(readAnchorFacts(rust(lib, helpers), ["makeOffer", "take_offer"]));
 
   assert.deepEqual([...created.keys()].sort(), ["make_offer", "take_offer"]);
   assert.deepEqual([...(created.get("take_offer") ?? [])], ["taker_token_account_a"]);
 });
 
 test("source that is not Anchor yields nothing, so setup gaps stay as they are", () => {
-  assert.equal(readAnchorFacts(["fn main() {}"], IDL_INSTRUCTIONS).instructions.size, 0);
+  assert.equal(readAnchorFacts(rust("fn main() {}"), IDL_INSTRUCTIONS).instructions.size, 0);
 });
 
 async function fundraiserRepo(): Promise<string> {
@@ -221,7 +223,7 @@ test("an account a mapped instruction creates is no setup gap; one an unmapped i
 });
 
 test("token accounts and mints the program never creates get the runtime helper that creates them", async () => {
-  const facts = readAnchorFacts([LIB_RS, INSTRUCTIONS_RS], IDL_INSTRUCTIONS);
+  const facts = readAnchorFacts(rust(LIB_RS, INSTRUCTIONS_RS), IDL_INSTRUCTIONS);
   const contribute = facts.instructions.get("contribute")!;
   assert.deepEqual(contribute.find((field) => field.name === "mint_to_raise")?.token, { kind: "mint" });
   assert.deepEqual(contribute.find((field) => field.name === "contributor_ata")?.token, {
@@ -254,6 +256,52 @@ test("token accounts and mints the program never creates get the runtime helper 
   assert.match(ata, /sim\.world\.spl_associated_token_account\(/);
 });
 
+test("a token account's setup note describes the mapped instruction's account, not a namesake's", async () => {
+  // Both call the slot `owner_tokens`, for different mints; only `stake` is mapped.
+  const source = `
+    pub fn deposit(ctx: Context<Deposit>) -> Result<()> { Ok(()) }
+    pub fn stake(ctx: Context<Stake>) -> Result<()> { Ok(()) }
+    ${["Deposit", "Stake"]
+      .map(
+        (name) => `#[derive(Accounts)]
+    pub struct ${name}<'info> {
+        pub owner: Signer<'info>,
+        #[account(mut, token::mint = ${name === "Stake" ? "gem_mint" : "usdc_mint"}, token::authority = owner)]
+        pub owner_tokens: Account<'info, TokenAccount>,
+    }`
+      )
+      .join("\n")}`;
+  const instruction = (name: string) => ({
+    name,
+    discriminator: [name.length],
+    accounts: [{ name: "owner", signer: true }, { name: "owner_tokens", writable: true }],
+    args: []
+  });
+  const root = await mkdtemp(path.join(os.tmpdir(), "riptide-setup-note-"));
+  const rawIdl = { instructions: [instruction("deposit"), instruction("stake")], accounts: [], types: [] };
+  await writeFile(path.join(root, "bank.json"), JSON.stringify(rawIdl));
+  const idl = GenericIdlSchema.parse(rawIdl);
+  const note = (mapped: string) => {
+    const adapter = validateAdapter(
+      {
+        protocol: "generic",
+        program_so: "bank.so",
+        idl_path: path.join(root, "bank.json"),
+        accounts: { owner_tokens: { kind: "agent", space: 165, decoder: "spl_token_account" } },
+        instructions: { [mapped]: { action: mapped } },
+        state_mapping: { "owner_tokens.amount": "balance" },
+        actions: { [mapped]: { takes: [] } },
+        observations: { balance: "uint" },
+        personas: { user: { action_rate_multiplier: 1, action_weights: { [mapped]: 1 }, triggers: [] } }
+      },
+      path.join(root, "bank.toml")
+    );
+    return planGenesis(adapter, idl, readAnchorFacts(rust(source), ["deposit", "stake"])).gaps.find((gap) => gap.account === "owner_tokens")!.reason;
+  };
+  assert.match(note("deposit"), /SPL token account for `usdc_mint`/);
+  assert.match(note("stake"), /SPL token account for `gem_mint`/);
+});
+
 test("a token account a mapped instruction creates empty still needs a funded one: the gap stays", async () => {
   // As in an AMM swap: the trader's input token account is `init_if_needed`,
   // so the program creates it empty, and a swap from it needs a balance.
@@ -261,7 +309,7 @@ test("a token account a mapped instruction creates empty still needs a funded on
     "#[account(mut, associated_token::mint = mint_to_raise, associated_token::authority = contributor)]",
     "#[account(init_if_needed, payer = contributor, associated_token::mint = mint_to_raise, associated_token::authority = contributor)]"
   );
-  const facts = readAnchorFacts([LIB_RS, source], IDL_INSTRUCTIONS);
+  const facts = readAnchorFacts(rust(LIB_RS, source), IDL_INSTRUCTIONS);
   assert.deepEqual([...accountsCreatedByInstruction(facts).get("contribute")!].sort(), ["contributor_account", "contributor_ata"]);
 
   const root = await fundraiserRepo();

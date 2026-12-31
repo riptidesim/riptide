@@ -209,7 +209,7 @@ test("assess render: correctness HTML mirrors the degrade — no heatmap widget,
 
   // The note renders; no heatmap <figure> is built (the surface-less shape has none).
   assert.match(html, /correctness-dominated assessment/);
-  assert.match(html, /<h2 class="rt-h2">Coverage &amp; Limits<\/h2>/);
+  assert.match(html, /<h3 class="rt-h2">Coverage &amp; Limits<\/h3>/);
   assert.match(html, /no signal in this campaign; not safety/);
   assert.doesNotMatch(html, /<figure class="rt-heatmap">/);
   assert.doesNotMatch(html, /Failure-rate heatmap<\/h3>/);

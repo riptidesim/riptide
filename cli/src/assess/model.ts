@@ -22,7 +22,13 @@ import type {
 import type { JsonScalar } from "../campaign/schema.js";
 import type { ExecutionHonestyReport } from "../sim/honesty-gates.js";
 import { effectiveControl, RISK_SURFACE_HASH_PREFIX } from "../campaign/surface.js";
-import { exercisedActors, exercisedInstructions, refusedTransactions, skippedActions } from "../sim/cartography.js";
+import {
+  exercisedActors,
+  exercisedInstructions,
+  refusedTransactions,
+  skippedActions,
+  valueOutcomeRuns
+} from "../sim/cartography.js";
 import {
   analyzeProtocolSettings,
   type ProtocolSettingsAnalysis,
@@ -30,7 +36,11 @@ import {
 } from "./protocol-settings.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 import { compareCodePoints } from "../compare.js";
+import { describeBreaks, engineEvidence, type RecordedModel } from "./evidence.js";
+import { valueOutcomes, type ValueOutcomes } from "../campaign/value-outcomes.js";
 import { changedGenerationInputs } from "../sim/generated-from.js";
+import type { AnyPriceLanded } from "../sim/slippage-limits.js";
+import { describeUnfinished, unfinishedRun, waitForRun } from "../sim/unfinished-run.js";
 import { changedRunFile, crateInputsSha256, RUN_PROVENANCE_SCHEMA } from "../sim/provenance.js";
 
 /**
@@ -205,6 +215,14 @@ export interface AssessmentModel {
    * models. The surface-less analogue of {@link AssessmentModel.surface}.
    */
   correctness?: AssessmentCorrectnessEvidence;
+  /**
+   * Additive, optional: which invariant broke at which tested value, from the
+   * campaign summary. Absent when the summary has none, and on models rendered
+   * before it existed. A run without a sweep has it on its guided-sim evidence.
+   */
+  value_outcomes?: ValueOutcomes;
+  /** Additive, optional: what the guided-sim run executed, so two Assessments can be told to test the same program. */
+  tested?: AssessmentTested;
   /** Retained evidence, in the manifest's declared label order. */
   retained_evidence: AssessmentRetainedEvidence[];
   /** Optional attached run/pack evidence (ingest-only references). */
@@ -221,6 +239,13 @@ export interface AssessmentModel {
    * without this field)}`)`.
    */
   assessment_digest: string;
+}
+
+export interface AssessmentTested {
+  /** Every program the run loaded, by id. */
+  programs: Array<{ program_id: string; sha256: string }>;
+  /** Digest of the sim crate's inputs: equal means the simulation itself did not change. */
+  sim_inputs_sha256: string;
 }
 
 /**
@@ -307,6 +332,13 @@ export interface AssessmentScope {
   instructions_exercised?: string[];
   /** The actors a successful transaction of the run was sent as; absent when the run predates it. */
   actors_exercised?: string[];
+  /**
+   * The calls the run landed that the adapter sends with a slippage limit of 0,
+   * those it may have landed (`unclear`: the transaction does not say who sent
+   * it), and where an invariant broke in runs that landed one. Absent when the
+   * Engine Output does not record it, as for a run without a sweep.
+   */
+  any_price?: AnyPriceLanded;
   /** Transactions the program refused that the sim did not declare as expected; absent when none. */
   refusals?: GuidedSimRefusal[];
   /** Persona actions skipped before sending because an account they read was gone; absent when none. */
@@ -703,6 +735,8 @@ export interface AssessmentGuidedSimEvidence {
   actors_exercised?: string[];
   refusals?: GuidedSimRefusal[];
   skips?: GuidedSimSkip[];
+  /** Which invariants broke in the run, as one value with no coordinate. Absent on models rendered before it existed. */
+  value_outcomes?: ValueOutcomes;
 }
 
 /** A run-collection evidence reference (ingest-only). */
@@ -862,7 +896,8 @@ export type AssessmentIngestErrorCode =
   | "assess_artifacts_inconsistent"
   | "assess_surface_digest_mismatch"
   | "assess_honesty_gates_blocked"
-  | "assess_artifacts_drifted";
+  | "assess_artifacts_drifted"
+  | "assess_run_unfinished";
 
 export class AssessmentIngestError extends Error {
   /** A short, actionable next step rendered after the message. */
@@ -1033,6 +1068,8 @@ export async function ingestAssessmentWorkspace(
   options: IngestAssessmentOptions
 ): Promise<AssessmentModel> {
   const root = path.resolve(options.campaignRoot);
+  refuseUnfinishedRun(root, options.campaignRootLabel ?? options.campaignRoot);
+  await refuseUnfinishedRuns(root, options.campaignRootLabel ?? options.campaignRoot);
   if (await fileExists(path.join(root, CAMPAIGN_SUMMARY_FILE))) {
     return ingestAssessment(options);
   }
@@ -1112,7 +1149,11 @@ async function ingestGuidedSimEvidence(root: string, label: string): Promise<Ass
     } catch {
       continue;
     }
-    const doc = parseJson<GuidedSimRunDocument>(raw, GUIDED_SIM_FILE);
+    const doc = parseJson<GuidedSimRunDocument>(
+      raw,
+      path.posix.join(label.split(path.sep).join("/"), "sim", "artifacts", entry.name, GUIDED_SIM_FILE),
+      "The run that wrote it was cut short: rerun it with `riptide sim run <sim-dir> --out <that folder> --json`, or delete that folder, then assess again."
+    );
     if (isSweepRun(doc)) await refuseSweepAsRun(label, path.join(artifactsDir, entry.name), entry.name);
     validateGuidedSimRun(doc, entry.name);
     candidates.push({
@@ -1130,6 +1171,30 @@ async function ingestGuidedSimEvidence(root: string, label: string): Promise<Ass
     path: chosen.relPath,
     sha256: chosen.sha256
   });
+}
+
+/**
+ * Refuse a workspace with an unfinished run in it: leaving that run out would
+ * assess another one, or a surface built earlier, as if it were the latest.
+ */
+async function refuseUnfinishedRuns(root: string, label: string): Promise<void> {
+  const names = await readdir(path.join(root, SIM_ARTIFACTS_DIR)).catch(() => []);
+  for (const name of names.sort(compareCodePoints)) {
+    refuseUnfinishedRun(path.join(root, SIM_ARTIFACTS_DIR, name), path.posix.join(label.split(path.sep).join("/"), "sim", "artifacts", name));
+  }
+}
+
+/** Refuse a folder whose result was removed for a run that has not written its own. */
+function refuseUnfinishedRun(runDir: string, label: string): void {
+  const run = unfinishedRun(runDir);
+  if (run === null) return;
+  throw new AssessmentIngestError(
+    `the run in ${label} ${describeUnfinished(run)}, so that folder has no result to assess.`,
+    run.state !== "running"
+      ? `rerun it with \`riptide sim run <sim-dir> --out ${label} --json\`, or delete ${label} to assess without it, then rerun \`riptide assess --json\``
+      : waitForRun(label, "rerun `riptide assess --json`"),
+    "assess_run_unfinished"
+  );
 }
 
 /**
@@ -1400,9 +1465,19 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
   const campaign = resolveCampaignReference(summary);
   const totals = resolveTotals(summary);
   const highlights = surfaceHighlights(surface);
-  const verdict = withoutUnprovenSend(summary, resolveVerdict(summary, surface, highlights, inputs.verdict));
   const riskPlan = resolveRiskPlan(summary, inputs.riskPlan);
   const scope = resolveScope(summary, surface, riskPlan);
+  const results = {
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_value_outcomes
+      ? { value_outcomes: summary.guided_sim_value_outcomes }
+      : {}),
+    ...testedBlock(summary)
+  };
+  const verdict = withoutRefutedSend(
+    { surface, totals, scope, ...results },
+    withoutUnprovenSend(summary, resolveVerdict(summary, surface, highlights, inputs.verdict)),
+    () => resolveVerdict(summary, surface, highlights, undefined)
+  );
   const coverage = inputs.coverage
     ? sortCoverageRows(inputs.coverage)
     : deriveCoverageRows(summary, riskPlan, input.campaignRootLabel);
@@ -1441,6 +1516,7 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
     ...(isGuidedSimDerived(summary) && summary.execution_honesty
       ? { execution_honesty: summary.execution_honesty }
       : {}),
+    ...results,
     reproduction,
     claim_boundary: ASSESSMENT_CLAIM_BOUNDARY
   };
@@ -1451,6 +1527,19 @@ export function buildAssessmentModel(input: BuildAssessmentInput): CartographyAs
 
   const digest = assessmentDigestOf(document);
   return { ...document, assessment_digest: digest };
+}
+
+function testedBlock(summary: CampaignSummaryJson): { tested?: AssessmentTested } {
+  const provenance = summary.guided_sim_provenance;
+  if (!isGuidedSimDerived(summary) || !provenance?.programs) return {};
+  return {
+    tested: {
+      programs: provenance.programs
+        .map(({ program_id, sha256 }) => ({ program_id, sha256 }))
+        .sort((a, b) => compareCodePoints(a.program_id, b.program_id)),
+      sim_inputs_sha256: provenance.inputs_sha256
+    }
+  };
 }
 
 /** The self-digest of an assessment document: its canonical JSON without `assessment_digest`, domain-prefixed. */
@@ -1589,18 +1678,25 @@ export function summarizeGuidedSimRun(
 /**
  * What the run's transactions evidence, read by the same extractors a sweep's
  * summary uses, so a single-run Assessment is checked against the same Coverage
- * evidence: instructions and actors (an empty list when the run could name
+ * evidence: the invariants that broke, instructions and actors (an empty list when the run could name
  * them and sent nothing), refusals and skips (absent when none).
  */
 function transactionEvidence(
   doc: GuidedSimRunDocument
-): Pick<AssessmentGuidedSimEvidence, "instructions_exercised" | "actors_exercised" | "refusals" | "skips"> {
+): Pick<AssessmentGuidedSimEvidence, "value_outcomes" | "instructions_exercised" | "actors_exercised" | "refusals" | "skips"> {
   const run = doc as unknown as Parameters<typeof exercisedInstructions>[0];
   const instructions = exercisedInstructions(run);
   const actors = exercisedActors(run);
   const refusals = refusedTransactions(run);
   const skips = skippedActions(run);
+  // A runtime that records `evidence` records every invariant that broke; from
+  // an older one, no break recorded is not the same as none.
+  const judged = run.evidence !== undefined || run.iterations.some((entry) => entry.invariant_fires || entry.step_checked_invariants);
+  const outcomes = judged
+    ? valueOutcomes({ axes: [], ...valueOutcomeRuns(run, null), planned: run.iterations_requested ?? null })
+    : undefined;
   return {
+    ...(outcomes ? { value_outcomes: outcomes } : {}),
     ...(instructions !== undefined ? { instructions_exercised: instructions } : {}),
     ...(actors !== undefined ? { actors_exercised: actors } : {}),
     ...(refusals.length > 0 ? { refusals } : {}),
@@ -1622,13 +1718,24 @@ export function buildCorrectnessAssessmentModel(
   const inputs = input.inputs ?? {};
   const evidence = normalizeCorrectnessEvidence(input.evidence);
   const protocol = resolveCorrectnessProtocol(input.protocolName, inputs.protocol, input.assessmentDateFallback);
-  const verdict = resolveCorrectnessVerdict(evidence, inputs.verdict);
   const riskPlan = resolveCorrectnessRiskPlan(evidence, inputs.riskPlan);
   const scope = resolveCorrectnessScope(evidence, riskPlan);
+  const results: RecordedModel = { surface: null, totals: null, correctness: evidence, scope };
+  const breaks = describeBreaks(engineEvidence(results));
+  const wrong = breaks !== null ? "an invariant broke in them" : whatFailed(evidence.guided_sim);
+  if (wrong !== null && !nonEmpty(inputs.riskPlan?.target_claim)) {
+    // The default claim says nothing went wrong; here it says what was looked at and what did.
+    riskPlan.target_claim =
+      "Bounded correctness claim: the result covers only the assessed guided-sim flows under the declared, fixed-seed " +
+      `inputs, and ${wrong}.`;
+  }
+  const verdict = withoutRefutedSend(results, resolveCorrectnessVerdict(evidence, inputs.verdict), () =>
+    resolveCorrectnessVerdict(evidence, undefined)
+  );
   const coverage = inputs.coverage
     ? sortCoverageRows(inputs.coverage)
     : deriveCorrectnessCoverageRows(input.campaignRootLabel, evidence, riskPlan);
-  const simulations = inputs.simulations ?? deriveCorrectnessSimulations(input.campaignRootLabel, evidence);
+  const simulations = inputs.simulations ?? deriveCorrectnessSimulations(input.campaignRootLabel, evidence, breaks);
   const reproduction = resolveCorrectnessReproduction(
     input.campaignRootLabel,
     evidence,
@@ -1738,6 +1845,12 @@ function resolveCorrectnessVerdict(
   };
 }
 
+function whatFailed(gs: AssessmentGuidedSimEvidence | null): string | null {
+  if (gs === null) return null;
+  if (gs.unexpected_errors > 0 || gs.panics > 0) return "they had unexpected errors or panics";
+  return gs.status === "passed" ? null : "the run did not pass";
+}
+
 function resolveCorrectnessRiskPlan(
   evidence: AssessmentCorrectnessEvidence,
   overrides: AssessmentInputs["riskPlan"]
@@ -1794,7 +1907,8 @@ function resolveCorrectnessScope(
 
 function deriveCorrectnessSimulations(
   campaignRootLabel: string,
-  evidence: AssessmentCorrectnessEvidence
+  evidence: AssessmentCorrectnessEvidence,
+  breaks: string | null
 ): AssessmentSimulation[] {
   const gs = evidence.guided_sim;
   if (!gs) return [];
@@ -1812,7 +1926,7 @@ function deriveCorrectnessSimulations(
       // Concise command; the evidence path lives in the Retained-evidence column
       // rather than being duplicated inline (R3.1/R3.2).
       command: "riptide sim run (guided)",
-      result,
+      result: breaks === null ? result : `${breaks}; ${result}`,
       retained_evidence: guidedSimPath,
       hashes: gs.sha256 ? [`guided-sim-run.json sha256 ${gs.sha256}`] : [],
       notes: `Status ${gs.status} over ${gs.iterations} iteration(s).`
@@ -2476,6 +2590,25 @@ function withoutUnprovenSend(summary: CampaignSummaryJson, verdict: AssessmentVe
 }
 
 /**
+ * An Assessment is never ready to send while a run shows something went wrong,
+ * whether the verdict was derived or declared: a declared one gives way to the
+ * derived one, and that to `blocked` where it did not see a broken invariant.
+ * Where there is no evidence to derive from, a declared one stands.
+ */
+function withoutRefutedSend(
+  results: RecordedModel,
+  verdict: AssessmentVerdictBlock,
+  derive: () => AssessmentVerdictBlock
+): AssessmentVerdictBlock {
+  if (verdict.value !== "ready_to_send") return verdict;
+  const derived = verdict.source === "declared" ? derive() : verdict;
+  if (derived.value !== "ready_to_send" && derived.value !== "unsupported") return derived;
+  const breaks = describeBreaks(engineEvidence(results));
+  if (breaks === null) return verdict;
+  return { value: "blocked", source: "derived", rationale: `${breaks}. Resolve it before this can be sent.` };
+}
+
+/**
  * Deterministic verdict derivation when the caller does not declare one. The
  * mapping is conservative and bounded: incomplete evidence blocks; failures
  * with a representable safe region invite tuning; a clean surface over real
@@ -2707,6 +2840,7 @@ function resolveScope(
     ...(isGuidedSimDerived(summary) && summary.guided_sim_actors
       ? { actors_exercised: [...summary.guided_sim_actors].sort((a, b) => compareCodePoints(a, b)) }
       : {}),
+    ...(isGuidedSimDerived(summary) && summary.guided_sim_any_price_landed ? { any_price: summary.guided_sim_any_price_landed } : {}),
     ...(isGuidedSimDerived(summary) && summary.guided_sim_refusals?.length
       ? { refusals: summary.guided_sim_refusals }
       : {}),
@@ -3229,13 +3363,17 @@ async function readArtifact<T>(
   return parseJson<T>(raw, fileLabel);
 }
 
-function parseJson<T>(raw: string, fileLabel: string): T {
+function parseJson<T>(
+  raw: string,
+  fileLabel: string,
+  hint = "Regenerate the campaign artifacts; assessment ingestion does not repair malformed JSON."
+): T {
   try {
     return JSON.parse(raw) as T;
   } catch (err) {
     throw new AssessmentIngestError(
       `${fileLabel} is not valid JSON: ${errMessage(err)}.`,
-      "Regenerate the campaign artifacts; assessment ingestion does not repair malformed JSON.",
+      hint,
       "assess_artifact_malformed"
     );
   }

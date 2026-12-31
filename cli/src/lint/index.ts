@@ -17,7 +17,7 @@ import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
-import { inferAdapterRuntime } from "../schemas/adapter.js";
+import { accountEntryFor, inferAdapterRuntime } from "../schemas/adapter.js";
 import { defaultFixturesRoot } from "../adapter/resolve.js";
 import { monorepoRootFromModule } from "../orchestrator/index.js";
 
@@ -53,6 +53,8 @@ function deriveRepoRootFromAdapterPath(adapterPath: string): string | null {
   return null;
 }
 import type { Adapter, AdapterLineage, AccountOwner } from "../schemas/adapter.js";
+import { argLeavesFromRawIdl } from "../sim/arg-leaves.js";
+import { flattenIdlAccounts } from "../sim/instruction-accounts.js";
 import { accountCoveredWithoutBinding, derivedAccountsFromRawIdl } from "../sim/account-coverage.js";
 import { lintSemantics } from "./semantics.js";
 import { lintSemanticsBreadth } from "./semantics_breadth.js";
@@ -300,6 +302,7 @@ export function lintAdapterAgainstJsonIdl(
 ): CoverageReport {
   const idlInstructionsByName = new Map(idl.instructions.map((ix) => [ix.name, ix]));
   const idlAccountsByName = new Map(idl.accounts.map((a) => [a.name, a]));
+  const idlAccountOf = (role: string) => findIdlAccount(idlAccountsByName, adapter.accounts[role]?.idl_type ?? role);
   const logicalObservations = new Set(Object.values(adapter.state_mapping));
 
   // --- instruction + arg checks ---
@@ -340,11 +343,29 @@ export function lintAdapterAgainstJsonIdl(
       }
     }
 
+    for (const slot of Object.keys(mapping.account_entries ?? {})) {
+      const account = idlIx.accounts.find((candidate) => candidate.name === slot);
+      const derived = resolveDerived.get(ixName);
+      if (account && account.signer !== true && !derived?.has(slot)) continue;
+      const [code, message] = !account
+        ? ["instruction-account-not-in-idl", `adapter fills account \`${slot}\` but instruction \`${ixName}\` declares no account with that name.`]
+        : account.signer === true
+          ? ["instruction-account-is-signer", `\`${slot}\` is a signer seat of \`${ixName}\`, and an [accounts] entry has no key to sign with.`]
+          : ["instruction-account-is-derived", `the IDL derives the address of \`${slot}\`, so the sim never reads the entry \`${ixName}\` names for it.`];
+      findings.push({
+        level: "fail",
+        code: code!,
+        subject: `[instructions].${ixName}.account_entries.${slot}`,
+        message: message!,
+        hint: `Entries can fill: ${formatList(idlIx.accounts.filter((entry) => entry.signer !== true && !derived?.has(entry.name)).map((entry) => entry.name))}.`,
+      });
+    }
+
     // The same coverage rule `riptide init` maps by (account-coverage.ts).
     const derived = resolveDerived.get(idlIx.name) ?? new Set<string>();
     const missingAccounts = uniqueSorted(
       idlIx.accounts
-        .filter((account) => !(account.name in adapter.accounts) && !accountCoveredWithoutBinding(account, derived))
+        .filter((account) => !(accountEntryFor(mapping, account.name) in adapter.accounts) && !accountCoveredWithoutBinding(account, derived))
         .map((account) => account.name)
     );
     if (missingAccounts.length > 0) {
@@ -388,6 +409,16 @@ export function lintAdapterAgainstJsonIdl(
   const siblingOwnedAccounts = new Set<string>();
   const decodedAccounts = new Set<string>();
   for (const [accountName, def] of Object.entries(adapter.accounts)) {
+    if (def.idl_type !== undefined && findIdlAccount(idlAccountsByName, def.idl_type) === undefined) {
+      findings.push({
+        level: "fail",
+        code: "account-idl-type-not-in-idl",
+        subject: `[accounts].${accountName}.idl_type`,
+        message: `account \`${accountName}\` declares \`idl_type = "${def.idl_type}"\` but the JSON IDL has no account type with that name.`,
+        hint: `Available accounts in the IDL: ${formatList(idl.accounts.map((a) => a.name))}.`,
+      });
+      continue;
+    }
     if (def.decoder !== undefined) {
       decodedAccounts.add(accountName);
       continue;
@@ -402,7 +433,7 @@ export function lintAdapterAgainstJsonIdl(
       siblingOwnedAccounts.add(accountName);
       continue;
     }
-    if (findIdlAccount(idlAccountsByName, accountName) !== undefined) {
+    if (idlAccountOf(accountName) !== undefined) {
       mappedAccounts.push(accountName);
     }
   }
@@ -432,7 +463,7 @@ export function lintAdapterAgainstJsonIdl(
       recordField(account, field);
       continue;
     }
-    const idlAccount = findIdlAccount(idlAccountsByName, account);
+    const idlAccount = idlAccountOf(account);
     if (!idlAccount) {
       findings.push({
         level: "fail",
@@ -474,7 +505,7 @@ export function lintAdapterAgainstJsonIdl(
       recordField(account, field);
       continue;
     }
-    const idlAccount = findIdlAccount(idlAccountsByName, account);
+    const idlAccount = idlAccountOf(account);
     if (!idlAccount) {
       findings.push({
         level: "fail",
@@ -519,7 +550,7 @@ export function lintAdapterAgainstJsonIdl(
       recordField(account, field);
       continue;
     }
-    const idlAccount = findIdlAccount(idlAccountsByName, account);
+    const idlAccount = idlAccountOf(account);
     const subject = inv.name
       ? `[[invariants]][${idx}] (${inv.name})`
       : `[[invariants]][${idx}]`;
@@ -585,7 +616,7 @@ export function lintAdapterAgainstJsonIdl(
   ]);
   const uncoveredFields: Array<{ account: string; field: string }> = [];
   for (const account of accountsOfInterest) {
-    const idlAccount = findIdlAccount(idlAccountsByName, account);
+    const idlAccount = idlAccountOf(account);
     if (!idlAccount) continue;
     for (const field of idlAccount.fields) {
       const isMapped = mappedFields.some(
@@ -852,6 +883,7 @@ function parseJsonIdl(raw: string): JsonIdl {
     throw new Error("JSON IDL root is not an object");
   }
   const instructions: IdlInstruction[] = [];
+  const leaves = argLeavesFromRawIdl(parsed);
   const instructionsRaw = (parsed as { instructions?: unknown }).instructions;
   if (Array.isArray(instructionsRaw)) {
     for (const entry of instructionsRaw) {
@@ -870,7 +902,9 @@ function parseJsonIdl(raw: string): JsonIdl {
       if (Array.isArray(e.accounts)) {
         accounts.push(...parseIdlInstructionAccounts(e.accounts));
       }
-      instructions.push({ name: e.name, args, accounts });
+      // An args struct is bound by its fields' paths.
+      const bound = leaves.get(e.name)?.map((leaf): IdlArg => ({ name: leaf.path, type: leaf.type }));
+      instructions.push({ name: e.name, args: bound ?? args, accounts });
     }
   }
 
@@ -922,42 +956,16 @@ function parseIdlFields(fieldsRaw: unknown[]): IdlAccountField[] {
 }
 
 function parseIdlInstructionAccounts(accountsRaw: unknown[]): IdlAccountSlot[] {
-  const accounts: IdlAccountSlot[] = [];
-
-  const visit = (entries: unknown[]) => {
-    for (const entry of entries) {
-      if (!entry || typeof entry !== "object") continue;
-      const record = entry as {
-        name?: unknown;
-        accounts?: unknown;
-        signer?: unknown;
-        isSigner?: unknown;
-        writable?: unknown;
-        isMut?: unknown;
-        optional?: unknown;
-        address?: unknown;
-        relations?: unknown;
-      };
-      if (Array.isArray(record.accounts)) {
-        visit(record.accounts);
-        continue;
-      }
-      if (typeof record.name !== "string") continue;
-      accounts.push({
-        name: record.name,
-        signer: boolValue(record.signer) ?? boolValue(record.isSigner),
-        writable: boolValue(record.writable) ?? boolValue(record.isMut),
-        optional: boolValue(record.optional),
-        address: typeof record.address === "string" ? record.address : undefined,
-        relations: Array.isArray(record.relations)
-          ? record.relations.filter((value): value is string => typeof value === "string")
-          : undefined,
-      });
-    }
-  };
-
-  visit(accountsRaw);
-  return accounts;
+  return flattenIdlAccounts(accountsRaw).map((account) => ({
+    name: account.name,
+    signer: boolValue(account.signer) ?? boolValue(account.isSigner),
+    writable: boolValue(account.writable) ?? boolValue(account.isMut),
+    optional: boolValue(account.optional) ?? boolValue(account.isOptional),
+    address: typeof account.address === "string" ? account.address : undefined,
+    relations: Array.isArray(account.relations)
+      ? account.relations.filter((value): value is string => typeof value === "string")
+      : undefined,
+  }));
 }
 
 function boolValue(value: unknown): boolean | undefined {

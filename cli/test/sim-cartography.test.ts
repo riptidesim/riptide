@@ -350,6 +350,141 @@ test("sim cartography: a 2-D sweep maps both axes into a full 2-D surface + rows
   assert.match(narrative, /\| 300 \| █ 100\.0% \| █ 100\.0% \| ▓ 50\.0% \|/);
 });
 
+test("sim cartography: the summary names which invariant broke at which tested value", () => {
+  const run = (value: number, seed: string, extra: object = {}) => ({
+    iteration: 0,
+    seed,
+    status: "passed",
+    parameters: { rate_shock_bps: value },
+    ...extra
+  });
+  const { campaignSummary } = buildCartographyArtifacts({
+    runDoc: {
+      status: "passed",
+      base_seed: "52".repeat(32),
+      retained_failing_seed: null,
+      iterations: [
+        run(0, "a"),
+        run(0, "b", { status: "failed", error: "boom" }),
+        run(300, "c", { invariant_fires: ["solvency", "floor"] }),
+        run(300, "d", {
+          invariant_fires: ["solvency"],
+          step_checked_invariants: ["price"],
+          invariant_steps: [{ invariant: "price", step: 0, outcome: "unavailable" }]
+        })
+      ]
+    },
+    sweep: { name: "rate_shock_bps", values: [300, 0], seedsPerValue: 2 },
+    cartography: CARTO
+  });
+  const none = { broke: 0, seed: null };
+  assert.deepEqual(campaignSummary.guided_sim_value_outcomes, {
+    schema_version: "value-outcomes.v1",
+    axes: ["rate_shock_bps"],
+    planned_runs: 4,
+    missing_runs: 0,
+    invariants: ["floor", "price", "solvency"],
+    invariants_complete: false,
+    values: [
+      {
+        coordinate: { rate_shock_bps: 300 },
+        runs: 2,
+        checked_runs: 2,
+        check_error_runs: 0,
+        unfinished_runs: 0,
+        broken_runs: 2,
+        unnamed_break_runs: 0,
+        results: [
+          { invariant: "floor", broke: 1, held: 1, not_judged: 0, seed: "c" },
+          { invariant: "price", ...none, held: 1, not_judged: 1 },
+          { invariant: "solvency", broke: 2, held: 0, not_judged: 0, seed: "c" }
+        ]
+      },
+      {
+        coordinate: { rate_shock_bps: 0 },
+        runs: 2,
+        checked_runs: 1,
+        check_error_runs: 0,
+        unfinished_runs: 1,
+        broken_runs: 0,
+        unnamed_break_runs: 0,
+        results: ["floor", "price", "solvency"].map((invariant) => ({ invariant, ...none, held: 1, not_judged: 1 }))
+      }
+    ]
+  });
+});
+
+test("sim cartography: a run its end-of-run check stopped still judged what that check lists as judged", () => {
+  const checked = ["floor", "price", "solvency"];
+  const recorded = (error: string, extra: object = {}, checkedInvariants: string[] | null = checked) => {
+    const { campaignSummary } = buildCartographyArtifacts({
+      runDoc: {
+        status: "passed",
+        base_seed: "52".repeat(32),
+        retained_failing_seed: null,
+        iterations: [
+          { iteration: 0, seed: "a", status: "passed", parameters: { rate_shock_bps: 0 } },
+          {
+            iteration: 1,
+            seed: "b",
+            status: "failed",
+            error,
+            first_failure: { stage: "end" },
+            parameters: { rate_shock_bps: 300 },
+            invariant_fires: ["solvency"],
+            ...extra
+          }
+        ]
+      },
+      sweep: { name: "rate_shock_bps", values: [0, 300], seedsPerValue: 1 },
+      cartography: CARTO,
+      checkedInvariants
+    });
+    const value = campaignSummary.guided_sim_value_outcomes!.values[1]!;
+    return {
+      ends: [value.checked_runs, value.check_error_runs, value.unfinished_runs],
+      held: value.results.filter((result) => result.held > 0).map((result) => result.invariant),
+      open: value.results.filter((result) => result.not_judged > 0).map((result) => result.invariant)
+    };
+  };
+  const violated = "invariant `solvency` violated at tick 0";
+  const unread = "invariant `price` could not be judged at tick 0: derived `p` = `a / b` failed; division by zero";
+  assert.deepEqual(recorded(violated), { ends: [0, 1, 0], held: ["floor", "price"], open: [] });
+  assert.deepEqual(recorded(`${violated}; ${unread}`), { ends: [0, 1, 0], held: ["floor"], open: ["price"] });
+  assert.deepEqual(recorded(unread, { invariant_fires: [] }).open, ["price"]);
+
+  // Anything else may have stopped before the others were judged.
+  const nothing = { ends: [0, 1, 0], held: [], open: ["floor", "price"] };
+  assert.deepEqual(recorded("the vault holds 3, not 5"), nothing);
+  assert.deepEqual(recorded(`my check: ${violated}`), nothing);
+  assert.deepEqual(recorded("invariant `my_own` violated at tick 0"), nothing);
+  assert.deepEqual(recorded(`${violated}; the vault holds 3, not 5`), nothing);
+  assert.deepEqual(recorded(violated, { first_failure: { stage: "flow" } }), { ...nothing, ends: [0, 0, 1] });
+  assert.deepEqual(recorded(violated, { status: "panic", panic: true }), { ...nothing, ends: [0, 0, 1] });
+  assert.deepEqual(recorded(violated, {}, null).held, [], "without the adapter, which others it judges is not known");
+});
+
+test("sim cartography: a declared value with no run, and a run with no value, are both counted", () => {
+  const { campaignSummary } = buildCartographyArtifacts({
+    runDoc: {
+      status: "passed",
+      base_seed: "52".repeat(32),
+      retained_failing_seed: null,
+      iterations_requested: 6,
+      iterations: [
+        { iteration: 0, seed: "a", status: "passed", parameters: { rate_shock_bps: 0 } },
+        // It panicked before it read the value it ran at.
+        { iteration: 1, seed: "b", status: "panic", panic: true, parameters: {} }
+      ]
+    },
+    sweep: { name: "rate_shock_bps", values: [0, 300], seedsPerValue: 3 },
+    cartography: CARTO
+  });
+  const outcomes = campaignSummary.guided_sim_value_outcomes!;
+  assert.equal(outcomes.missing_runs, 5);
+  assert.deepEqual(outcomes.values.map(({ coordinate, runs }) => [coordinate.rate_shock_bps, runs]), [[0, 1], [300, 0]]);
+});
+
 test("sim cartography: a sweep axis declares who controls it, in both manifest forms", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "carto-control-"));
   try {

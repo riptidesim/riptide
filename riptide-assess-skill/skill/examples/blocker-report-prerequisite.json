@@ -1,7 +1,7 @@
 {
   "schema_version": "blocker-report.v1",
-  "skill_version": "0.13.0",
-  "engine_version": "0.13.0",
+  "skill_version": "0.13.1",
+  "engine_version": "0.13.1",
   "depth": "default",
   "scope_declaration": [
     {

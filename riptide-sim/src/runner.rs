@@ -1,7 +1,13 @@
 // Adapted from Trident (MIT) — https://github.com/Ackee-Blockchain/trident
 
 use std::{
-    any::Any, cell::Cell, collections::BTreeMap, fs, path::PathBuf, process::ExitCode, str::FromStr,
+    any::Any,
+    cell::Cell,
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    str::FromStr,
 };
 
 use anyhow::{anyhow, Result};
@@ -10,6 +16,7 @@ use serde::Serialize;
 use solana_sdk::pubkey::Pubkey;
 
 use crate::{
+    files::write_whole,
     firing::{FiringCheck, FiringCheckOutcome, FiringCheckReport, FiringResult},
     rng::{seed_from_hex, seed_to_hex},
     world::{LoadedProgram, LoadedSnapshot},
@@ -1206,9 +1213,9 @@ fn write_run_artifact(out_dir: &PathBuf, artifact: &GuidedSimRunArtifact) -> Res
         )
     })?;
     let artifact_path = out_dir.join("guided-sim-run.json");
-    fs::write(
+    write_whole(
         &artifact_path,
-        serde_json::to_vec_pretty(artifact).expect("guided sim artifact serializes"),
+        &serde_json::to_vec_pretty(artifact).expect("guided sim artifact serializes"),
     )
     .map_err(|error| {
         anyhow!(
@@ -1227,7 +1234,7 @@ fn write_run_artifact(out_dir: &PathBuf, artifact: &GuidedSimRunArtifact) -> Res
     Ok(())
 }
 
-fn write_run_artifact_file(path: &PathBuf, artifact: &GuidedSimRunArtifact) -> Result<()> {
+fn write_run_artifact_file(path: &Path, artifact: &GuidedSimRunArtifact) -> Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1239,9 +1246,9 @@ fn write_run_artifact_file(path: &PathBuf, artifact: &GuidedSimRunArtifact) -> R
             )
         })?;
     }
-    fs::write(
+    write_whole(
         path,
-        serde_json::to_vec_pretty(artifact).expect("guided sim artifact serializes"),
+        &serde_json::to_vec_pretty(artifact).expect("guided sim artifact serializes"),
     )
     .map_err(|error| anyhow!("write guided sim artifact {}: {error}", path.display()))
 }

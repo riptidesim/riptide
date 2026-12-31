@@ -60,7 +60,7 @@ The **Engine** is the deterministic simulation machinery: the `riptide` CLI and
 the sim runtime. The Skill is its only driver. Users never run it, and the
 Assessment never directs them to.
 
-**Version Pin:** `0.13.0`, the one Engine version this Skill release names.
+**Version Pin:** `0.13.1`, the one Engine version this Skill release names.
 The Skill and the Engine are released together, so this is also the Skill's
 own version.
 
@@ -68,7 +68,7 @@ The Skill resolves the Engine only through npm at the Version Pin. Every
 Engine command runs as:
 
 ```bash
-npx --yes @riptidesim/cli@0.13.0 <command>
+npx --yes @riptidesim/cli@0.13.1 <command>
 ```
 
 This bundle writes that invocation as `riptide <command>` for short. Never run
@@ -103,7 +103,7 @@ and install nothing but the pinned Engine.
 | `node >= 20` | `node --version` | it prints `v20` or later |
 | `cargo` | `cargo --version` | it exits 0 |
 | `cargo-build-sbf` | `cargo-build-sbf --version` | it exits 0 |
-| the Engine | `npx --yes @riptidesim/cli@0.13.0 --version` | it prints `0.13.0` |
+| the Engine | `npx --yes @riptidesim/cli@0.13.1 --version` | it prints `0.13.1` |
 | `anchor`, only when an Anchor program has no `target/deploy/*.so` yet | `anchor --version` | it prints the `anchor_version` that `Anchor.toml` `[toolchain]` pins, or any version when none is pinned |
 
 If any check fails, stop and deliver a **Blocker Report** that names the
@@ -145,6 +145,8 @@ every one of them: each writes one envelope to stdout, and on failure its
   expect) is `sim_setup_failed`: fix the setup it names; it is never a finding.
   A crate whose adapter or IDL changed since it was generated is
   `sim_generated_stale`: run the `sim refresh` its `next` gives, then rerun.
+  A run you stop leaves no result and is not resumed: rerun it, or delete its
+  folder, since `assess` refuses a run that did not finish.
 - `riptide sim debug <sim-dir> --seed <hex> [--at <axis>=<value> ...] [--flows N] --json`
   — replay one iteration with verbose labelled transaction logging, returned
   as `data.log`, plus the `data.parameters`, `data.metrics` and
@@ -162,13 +164,17 @@ every one of them: each writes one envelope to stdout, and on failure its
 - `riptide validate <assessment-dir> --json` — the gate on whatever the run
   delivers. It recognises an Assessment (intact Engine Output, a schema-valid
   Assessment Context reporting every Floor Invariant, no unfired invariant
-  as held and every Breach with its pinned replay command and Causal Trace,
+  as held, no invariant as held that broke in the run, and every Breach with its pinned replay command and Causal Trace,
   the required `assessment.md` sections), an Out-of-Scope
   Note or a Blocker Report, and names it as `data.kind`. Failures list every
   problem under `data.problems`. On a rerun it also requires the Delta.
+  `--html` also writes the page to deliver, named in `data.html`.
 - `riptide delta <previous-assessment-dir> <assessment-dir> --json` — the
   deterministic Delta between two Assessments of the same region, as
-  `data.delta`.
+  `data.delta`, and the Breaches added, fixed and unchanged at each tested
+  value, with every result not judged, as `data.breaches`. `--html <file>` writes the comparison as a page;
+  `--fail-on-added-breach` gives an exit status to CI that reruns an existing
+  Assessment.
 
 ## The flow
 

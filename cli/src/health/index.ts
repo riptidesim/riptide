@@ -321,7 +321,8 @@ export async function buildHealthReport(input: BuildReportInput): Promise<Health
 
 // ---------- adapter health ----------
 
-async function checkAdapter(d: DiscoveredAdapter): Promise<HealthAdapter> {
+/** One adapter's load and lint, as `riptide readiness` judges it. */
+export async function checkAdapter(d: DiscoveredAdapter): Promise<HealthAdapter> {
   const loaded = await loadAdapter(d.path);
   if (!loaded.ok) {
     const message = loaded.error.kind === "validation-failed"

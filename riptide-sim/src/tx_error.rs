@@ -97,12 +97,15 @@ fn failing_program(logs: &[String]) -> Option<(Pubkey, u32)> {
 /// What kind of refusal a failed transaction was, from its logs:
 /// - `account`: an Anchor account or constraint check of the program under
 ///   test (error 2000–3999), raised before its own logic ran;
-/// - `program`: the program's own error (6000 and up), its logic refusing;
+/// - `program`: the program's own error, its logic refusing;
 /// - `framework`: another Anchor error of the program (instruction data,
 ///   program id and the like);
 /// - `token`: a token program refusing through a CPI;
 /// - `runtime`: no program raised a custom error (missing lamports, an account
 ///   the runtime could not find, a failed CPI to another program).
+///
+/// Anchor's codes mean what they do only when Anchor raised them, which it
+/// always logs: a native program numbers its own errors from 0.
 ///
 /// With the account Anchor names as the cause, when its log names one.
 pub fn classify_refusal(logs: &[String], program_id: &Pubkey) -> Refusal {
@@ -113,6 +116,7 @@ pub fn classify_refusal(logs: &[String], program_id: &Pubkey) -> Refusal {
     });
     let kind = match failing_program(logs) {
         Some((program, code)) if program == *program_id => match code {
+            _ if !raised_by_anchor(logs, code) => "program",
             2000..=3999 => "account",
             6000.. => "program",
             _ => "framework",
@@ -128,6 +132,12 @@ pub fn classify_refusal(logs: &[String], program_id: &Pubkey) -> Refusal {
         kind: kind.to_owned(),
         account,
     }
+}
+
+fn raised_by_anchor(logs: &[String], code: u32) -> bool {
+    let number = format!("Error Number: {code}.");
+    logs.iter()
+        .any(|line| line.contains("AnchorError ") && line.contains(&number))
 }
 
 /// See [`classify_refusal`].
@@ -212,14 +222,50 @@ mod tests {
             token_program_id()
         )]);
         assert_eq!(classify_refusal(&token, &program).kind, "token");
-        let framework = logs(&[&format!(
-            "Program {program} failed: custom program error: 0x66"
-        )]);
+        let framework = logs(&[
+            "Program log: AnchorError occurred. Error Code: InstructionDidNotDeserialize. Error Number: 102. Error Message: The program could not deserialize the given instruction.",
+            &format!("Program {program} failed: custom program error: 0x66"),
+        ]);
         assert_eq!(classify_refusal(&framework, &program).kind, "framework");
         assert_eq!(
             classify_refusal(&logs(&["Transfer: insufficient lamports"]), &program).kind,
             "runtime"
         );
+    }
+
+    #[test]
+    fn a_native_programs_own_error_is_its_logic_refusing_whatever_its_code() {
+        let program = Pubkey::new_unique();
+        // Native programs number their errors from 0; any code may be theirs.
+        for code in [0, 6, 102, 2001, 3012, 6000] {
+            let failed = logs(&[
+                "Program log: Error: position is liquidated",
+                &format!("Program {program} failed: custom program error: {code:#x}"),
+            ]);
+            assert_eq!(
+                classify_refusal(&failed, &program),
+                Refusal {
+                    kind: "program".into(),
+                    account: None
+                },
+                "code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_anchor_programs_own_error_and_anchors_checks_are_told_apart() {
+        let program = Pubkey::new_unique();
+        let refused = |code: u32, name: &str| {
+            let failed = logs(&[
+                &format!("Program log: AnchorError thrown in programs/bank/src/lib.rs:9. Error Code: {name}. Error Number: {code}. Error Message: refused."),
+                &format!("Program {program} failed: custom program error: {code:#x}"),
+            ]);
+            classify_refusal(&failed, &program).kind
+        };
+        assert_eq!(refused(6002, "DepositTooSmall"), "program");
+        assert_eq!(refused(2003, "ConstraintRaw"), "account");
+        assert_eq!(refused(101, "InstructionFallbackNotFound"), "framework");
     }
 
     #[test]

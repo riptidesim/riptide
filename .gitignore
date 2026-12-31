@@ -1,6 +1,7 @@
 /target/
 /dist/
 /programs/*/target/
+/fixtures/recipes/**/*.so
 /cli/node_modules/
 /cli/studio-app/node_modules/
 /demo/node_modules/

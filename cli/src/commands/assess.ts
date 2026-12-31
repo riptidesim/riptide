@@ -5,8 +5,8 @@
 
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { existsSync, rmSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -56,6 +56,8 @@ import {
   type CommandIO
 } from "../contract/index.js";
 import { renderCliError } from "../errors/render.js";
+import { onInterrupt, type Interrupt } from "../interrupt.js";
+import { makeFolder, temporaryFolder, WriteFailure, writeAllWhole, writeWhole } from "../whole-files.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -131,7 +133,7 @@ export function createAssessCommand(deps: AssessCommandDeps = {}): Command {
       `--verdict <verdict>`,
       `Declared send/readiness verdict (one of: ${ASSESSMENT_VERDICTS.join(", ")}); derived from the campaign when omitted`
     )
-    .option("--html", "Also write a design-system-styled assessment.html presentation export (out of the byte-hash gate)", false)
+    .option("--html", "Also write assessment.html from the Engine Output (out of the byte-hash gate); `riptide validate --html` rewrites it with the Assessment Context", false)
     .option("--pdf", "Also write assessment.pdf rendered from the HTML via a local headless browser (implies --html)", false)
     .option(
       "--brief",
@@ -198,9 +200,11 @@ export async function runAssess(
     // assessment.json is the canonical, self-digested model; assessment.md is the
     // byte-deterministic render the digest transitively covers. The markdown
     // already ends in a single trailing newline; the JSON is written verbatim.
-    await mkdir(outDir, { recursive: true });
-    await writeFile(jsonPath, json, "utf8");
-    await writeFile(mdPath, markdown, "utf8");
+    makeFolder(outDir);
+    writeAllWhole([
+      [jsonPath, json],
+      [mdPath, markdown]
+    ]);
 
     // Presentation exports: a styled HTML rendering of the hashed markdown
     // (optionally bound to PDF), plus the one-page executive brief. Explicitly
@@ -360,12 +364,31 @@ async function assertAssessmentArtifactsStableAtEmit(input: {
   ).filter((detail): detail is string => detail !== null);
 
   if (drifts.length === 0) return;
+  const cut = await cutShort(input.jsonPath);
+  if (cut) {
+    throw new AssessmentIngestError(
+      `${input.jsonPath} is not a whole file: an earlier render was stopped while it wrote it.`,
+      `delete ${input.jsonPath} and the ${ASSESSMENT_MD_FILE} beside it, then rerun \`riptide assess --json\``,
+      "assess_artifacts_drifted"
+    );
+  }
   throw new AssessmentIngestError(
     "execution-honesty gates blocked this guided-sim assessment:\n" +
       drifts.map((detail) => `    ✗ determinism: ${detail}`).join("\n"),
     "The existing assessment artifact(s) do not match the freshly rendered bytes. Re-run `riptide assess` into a clean output directory, or perform a documented additive re-pin.",
     "assess_artifacts_drifted"
   );
+}
+
+async function cutShort(jsonPath: string): Promise<boolean> {
+  const text = await readFile(jsonPath, "utf8").catch(() => null);
+  if (text === null) return false;
+  try {
+    JSON.parse(text);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 async function artifactDrift(
@@ -524,12 +547,13 @@ async function writePresentationExports(
 
   if (wantHtml) {
     const htmlPath = path.join(outDir, ASSESSMENT_HTML_FILE);
-    await writeFile(htmlPath, renderAssessmentHtml(markdown, model), "utf8");
+    writeWhole(htmlPath, renderAssessmentHtml(markdown, model));
     out.htmlPath = htmlPath;
     if (options.pdf) {
       if (browser) {
         const pdfPath = path.join(outDir, ASSESSMENT_PDF_FILE);
-        await htmlToPdf(browser, htmlPath, pdfPath);
+        // The PDF opens with a cover the page does not have, so it prints from its own source.
+        await printPdf(browser, renderAssessmentHtml(markdown, model, { cover: true }), pdfPath);
         out.pdfPath = pdfPath;
       } else {
         out.pdfSkipped = `${noBrowser} assessment.html still rendered.`;
@@ -539,11 +563,12 @@ async function writePresentationExports(
 
   if (wantBrief) {
     const briefHtmlPath = path.join(outDir, BRIEF_HTML_FILE);
-    await writeFile(briefHtmlPath, renderAssessmentBrief(model, narrative), "utf8");
+    const brief = renderAssessmentBrief(model, narrative);
+    writeWhole(briefHtmlPath, brief);
     out.briefHtmlPath = briefHtmlPath;
     if (browser) {
       const briefPdfPath = path.join(outDir, BRIEF_PDF_FILE);
-      await htmlToPdf(browser, briefHtmlPath, briefPdfPath);
+      await printPdf(browser, brief, briefPdfPath);
       out.briefPdfPath = briefPdfPath;
     } else {
       out.briefPdfSkipped = `${noBrowser} brief.html still rendered.`;
@@ -574,24 +599,79 @@ async function findChromium(): Promise<string | null> {
 }
 
 /**
- * Render an HTML file to PDF via a headless browser's `--print-to-pdf`. The PDF
- * is a presentation export of the hashed markdown and is NOT byte-gated (PDF
- * engines embed timestamps/object ids that are not byte-stable).
+ * Print a page to PDF via a headless browser's `--print-to-pdf`. The PDF is a
+ * presentation export of the hashed markdown and is NOT byte-gated (PDF
+ * engines embed timestamps/object ids that are not byte-stable). The browser
+ * works in a folder of its own, so one that is stopped, hangs or crashes
+ * leaves no half PDF, and the folder goes with it.
  */
-async function htmlToPdf(browser: string, htmlPath: string, pdfPath: string): Promise<void> {
-  const url = pathToFileURL(htmlPath).href;
-  await execFileAsync(
-    browser,
-    [
-      "--headless=new",
-      "--disable-gpu",
-      "--no-sandbox",
-      "--no-pdf-header-footer",
-      `--print-to-pdf=${pdfPath}`,
-      url
-    ],
-    { timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }
-  );
+async function printPdf(browser: string, page: string, pdfPath: string): Promise<void> {
+  const name = path.basename(pdfPath);
+  const interrupt: Interrupt = { signal: null, children: new Set() };
+  let work: string | null = null;
+  const removeWork = () => {
+    // The browser's own helper processes may still be closing their files.
+    if (work) rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  };
+  const stopListening = onInterrupt(interrupt, (signal) => {
+    removeWork();
+    process.stderr.write(`riptide assess: stopped by ${signal} while printing ${name}; the Assessment itself is written\n  next: rerun the command for the PDF, or leave out --pdf and --brief\n`);
+  });
+  try {
+    work = pdfFolder(path.dirname(pdfPath));
+    const source = path.join(work, "page.html");
+    const printed = path.join(work, "page.pdf");
+    writeWhole(source, page);
+    const run = execFileAsync(
+      browser,
+      [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--no-pdf-header-footer",
+        `--user-data-dir=${path.join(work, "profile")}`,
+        `--print-to-pdf=${printed}`,
+        pathToFileURL(source).href
+      ],
+      { timeout: PDF_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 }
+    );
+    interrupt.children.add(run.child);
+    let pdf: Buffer;
+    try {
+      await run;
+      pdf = await readFile(printed);
+    } catch (error) {
+      throw new PdfFailure(`the Assessment is written, but ${name} is not: ${whyNoPdf(browser, error)}`);
+    }
+    writeWhole(pdfPath, pdf);
+  } finally {
+    stopListening();
+    removeWork();
+  }
+}
+
+const PDF_TIMEOUT_MS = 60_000;
+
+class PdfFailure extends Error {
+  readonly next = "set RIPTIDE_CHROMIUM to a Chromium or Chrome that starts, or leave out --pdf and --brief";
+}
+
+/** A folder beside the PDF, where every browser may read, named after this process so a later one can remove it if this one is killed. */
+function pdfFolder(outDir: string): string {
+  try {
+    return temporaryFolder(outDir, ".riptide-pdf-");
+  } catch (error) {
+    throw new WriteFailure(path.join(outDir, "assessment.pdf"), error);
+  }
+}
+
+function whyNoPdf(browser: string, error: unknown): string {
+  const { code, killed, signal } = error as { code?: string | number | null; killed?: boolean; signal?: string | null };
+  if (killed) return `the browser ${browser} did not finish in ${PDF_TIMEOUT_MS / 1000} s`;
+  if (signal) return `the browser ${browser} was killed by ${signal}`;
+  if (typeof code === "number") return `the browser ${browser} exited with code ${code}`;
+  if ((error as NodeJS.ErrnoException).syscall?.startsWith("spawn")) return `the browser ${browser} could not be started (${code})`;
+  return `the browser ${browser} exited without printing one`;
 }
 
 // ---------------------------------------------------------------------------
@@ -761,6 +841,13 @@ function assessFailure(error: unknown): CommandError {
       next: error.hint ?? "fix the file named in the message, then rerun `riptide assess --json`"
     };
   }
+  if (error instanceof WriteFailure || error instanceof PdfFailure) {
+    return {
+      code: error instanceof PdfFailure ? "assess_pdf_failed" : "assess_write_failed",
+      message: error.message,
+      next: `${error.next}, then rerun \`riptide assess --json\``
+    };
+  }
   return {
     code: "assess_failed",
     message: oneLineMessage(errMessage(error)),
@@ -775,6 +862,7 @@ function assessFailure(error: unknown): CommandError {
  * embeds its hint at construction, so it passes through untouched.
  */
 function withHint(error: unknown): unknown {
+  if (error instanceof WriteFailure || error instanceof PdfFailure) error.message = `${error.message}\n  next: ${error.next}, then rerun`;
   if (error instanceof AssessmentIngestError && error.hint && !error.message.includes(error.hint)) {
     error.message = `${error.message}\n  next: ${error.hint}`;
   }

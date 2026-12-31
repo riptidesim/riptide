@@ -56,21 +56,25 @@ export async function loadAssessment(
       next: `render ${label} again with the pinned Engine, ${rerun}`
     });
   }
-  const context = await checkContext(at, problems);
+  const context = await checkContext(at, problems, model?.reproduction?.flows_per_iteration);
   if (problems.length > 0 || model === null || context === null) return { ok: false, problems };
   return { ok: true, assessment: { name: path.basename(dir), label, model, context } };
 }
 
 /**
- * The declared region an Assessment ran: its Depth and what the Engine Output
- * says was swept (axes, bins, seed policy and run budget), or, for a
- * correctness Assessment, how many guided-sim iterations ran.
+ * The declared region an Assessment ran: its Depth, the flow calls each run
+ * made when recorded, and what the Engine Output says was swept (axes, bins,
+ * seed policy and run budget), or, for a correctness Assessment, how many
+ * guided-sim iterations ran.
  */
-export function regionOf({ model, context }: LoadedAssessment): JsonValue {
+export function regionOf({ model, context }: LoadedAssessment): Record<string, JsonValue> {
   const probed = model.coverage_statement.probed;
+  const flows = model.reproduction.flows_per_iteration;
+  const perRun: Record<string, JsonValue> = flows === undefined ? {} : { flows_per_iteration: flows };
   if (probed.kind === "swept-gradient") {
     return {
       depth: context.depth,
+      ...perRun,
       shape: "cartography",
       seed_policy: probed.seed_policy,
       run_budget: probed.run_budget,
@@ -81,11 +85,84 @@ export function regionOf({ model, context }: LoadedAssessment): JsonValue {
       }))
     };
   }
-  return { depth: context.depth, shape: "correctness", iterations: probed.guided_sim?.iterations ?? null };
+  return { depth: context.depth, ...perRun, shape: "correctness", iterations: probed.guided_sim?.iterations ?? null };
 }
 
+/** Whether two Assessments ran one region of one program, which is what a Delta compares. */
 export function sameRegion(a: LoadedAssessment, b: LoadedAssessment): boolean {
-  return canonicalJson(regionOf(a)) === canonicalJson(regionOf(b));
+  return canonicalJson(regionOf(a)) === canonicalJson(regionOf(b)) && programDifference(a, b) === null;
+}
+
+/** What differs between two regions, in words: `Depth: default, then deep`. */
+export function regionDifferences(previous: LoadedAssessment, current: LoadedAssessment): string[] {
+  const before = regionOf(previous);
+  const after = regionOf(current);
+  const words: Record<string, string> = {
+    depth: "Depth",
+    shape: "kind of Assessment",
+    seed_policy: "seeds",
+    run_budget: "number of runs",
+    flows_per_iteration: "flows per run",
+    axes: "tested values",
+    iterations: "number of runs"
+  };
+  const show = (region: Record<string, JsonValue>, field: string): string => {
+    const value = region[field] ?? null;
+    if (value === null) return "not recorded";
+    if (field !== "axes") return String(value);
+    return (current.model.surface && previous.model.surface ? [previous, current] : [])
+      .filter((entry) => (region === before ? entry === previous : entry === current))
+      .flatMap((entry) => entry.model.surface!.axes)
+      .map((axis) => `${axis.name} ${axis.bins.map((bin) => bin.label).join(", ")}`)
+      .join("; ");
+  };
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter((field) => canonicalJson(before[field] ?? null) !== canonicalJson(after[field] ?? null))
+    .map((field) => `${words[field] ?? field}: ${show(before, field)}, then ${show(after, field)}`);
+}
+
+/**
+ * Why two Assessments are not of the same program, or null when they are.
+ * Program ids decide it: one run may load a program the other did not, such as
+ * a new dependency, but each must not have its own. An Assessment from before
+ * ids were recorded is told apart by family and protocol name instead.
+ */
+export function programDifference(previous: LoadedAssessment, current: LoadedAssessment): string | null {
+  const before = programIds(previous);
+  const after = programIds(current);
+  if (before.length > 0 && after.length > 0) {
+    const same = before.every((id) => after.includes(id)) || after.every((id) => before.includes(id));
+    return same ? null : `they ran different programs: ${before.join(", ")}, then ${after.join(", ")}`;
+  }
+  if (previous.context.family !== current.context.family) {
+    return `they are of different families: ${previous.context.family}, then ${current.context.family}`;
+  }
+  const [was, now] = [previous.model.protocol.name, current.model.protocol.name];
+  return was === now ? null : `they name different protocols and record no program id to match: ${was}, then ${now}`;
+}
+
+function programIds({ model }: LoadedAssessment): string[] {
+  return (model.tested?.programs ?? []).map((program) => program.program_id);
+}
+
+/** What moved between the two runs besides their results: `null` when an Assessment does not record it. */
+export function testedChanges(
+  previous: LoadedAssessment,
+  current: LoadedAssessment
+): { program_changed: boolean | null; simulation_changed: boolean | null } {
+  const before = previous.model.tested;
+  const after = current.model.tested;
+  if (!before || !after) return { program_changed: null, simulation_changed: null };
+  const binaries = (tested: typeof before) => canonicalJson(tested.programs as unknown as JsonValue);
+  return {
+    program_changed: before.programs.length > 0 && after.programs.length > 0 ? binaries(before) !== binaries(after) : null,
+    simulation_changed: before.sim_inputs_sha256 !== after.sim_inputs_sha256
+  };
+}
+
+/** Whether a sweep of listed values left out which invariant broke at each, as Engines did before they recorded it. */
+export function lacksValueRecord({ model }: LoadedAssessment): boolean {
+  return model.surface !== null && model.value_outcomes === undefined && model.surface.axes.every((axis) => axis.binning.method === "value");
 }
 
 /** Compare two Assessments of the same region. Every list is sorted, so equal inputs give equal bytes. */
@@ -172,7 +249,11 @@ export async function checkRerunDelta(dir: string, label: string, problems: Comm
     if (previous !== null) {
       problems.push({
         code: "validate_delta_missing",
-        message: `${label} reruns the region of Assessment ${previous.name} but its Assessment Context has no Delta`,
+        message:
+          `${label} reruns the region of Assessment ${previous.name} but its Assessment Context has no Delta` +
+          (refusedByEngine013(previous) || refusedByEngine013(current)
+            ? "; `riptide delta` in Engine 0.13.0 refused an Assessment with a Breach replayed with --flows, and this Engine compares it"
+            : ""),
         next:
           `run \`riptide delta ${previous.label} ${label} --json\`, copy data.delta into the Assessment Context ` +
           `as "delta" and add a \`## Delta\` section, ${rerun}`
@@ -182,15 +263,21 @@ export async function checkRerunDelta(dir: string, label: string, problems: Comm
   }
 
   if (previous === null || recorded.previous !== previous.name) {
+    const named = previous === null ? await earlierAssessment(dir, label, recorded.previous) : null;
     problems.push({
       code: "validate_delta_previous_mismatch",
       message:
         previous === null
-          ? `${label} records a Delta against ${recorded.previous}, but no earlier Assessment beside it ran the same region`
+          ? `${label} records a Delta against ${recorded.previous}, but ${
+              named === null
+                ? "no earlier Assessment beside it ran the same region"
+                : `the two are not comparable: ${programDifference(named, current) ?? regionDifferences(named, current).join("; ")}`
+            }`
           : `${label} records a Delta against ${recorded.previous}, but the latest earlier Assessment over the same region is ${previous.name}`,
       next:
         previous === null
-          ? `remove "delta" from the Assessment Context and the \`## Delta\` section, ${rerun}`
+          ? `rerun what ${recorded.previous} ran to compare with it, or deliver ${label} as the first Assessment of its region: ` +
+            `remove "delta" from the Assessment Context and the \`## Delta\` section, ${rerun}`
           : `run \`riptide delta ${previous.label} ${label} --json\` and copy data.delta into the Assessment Context, ${rerun}`
     });
   } else if (canonicalJson(recorded as unknown as JsonValue) !== canonicalJson(computeDelta(previous, current) as unknown as JsonValue)) {
@@ -218,11 +305,24 @@ async function previousOverSameRegion(
     .sort(compareCodePoints)
     .reverse();
   for (const name of earlier) {
-    if ((await readOptional(path.join(parent, name, ASSESSMENT_CONTEXT_FILE))) === null) continue;
-    const loaded = await loadAssessment(path.join(parent, name), path.join(path.dirname(label), name), "");
-    if (loaded.ok && sameRegion(loaded.assessment, current)) return loaded.assessment;
+    const assessment = await earlierAssessment(dir, label, name);
+    if (assessment !== null && sameRegion(assessment, current)) return assessment;
   }
   return null;
+}
+
+/** The Assessment called `name` beside `dir`, or null when there is none that is complete. */
+async function earlierAssessment(dir: string, label: string, name: string): Promise<LoadedAssessment | null> {
+  if (name !== path.basename(name)) return null;
+  const beside = path.join(path.dirname(dir), name);
+  if ((await readOptional(path.join(beside, ASSESSMENT_CONTEXT_FILE))) === null) return null;
+  const loaded = await loadAssessment(beside, path.join(path.dirname(label), name), "");
+  return loaded.ok ? loaded.assessment : null;
+}
+
+/** Engine 0.13.0 could not load an Assessment whose Breach replays with its recorded flows, so it left the Delta out. */
+function refusedByEngine013({ model, context }: LoadedAssessment): boolean {
+  return context.breaches.length > 0 && model.reproduction.flows_per_iteration !== undefined;
 }
 
 /** With a Delta, `## Delta` sits after `## Invariants` (and `## Breaches`), before `## Engine Output`, naming the previous Assessment. */

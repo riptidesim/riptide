@@ -3,7 +3,7 @@
 
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -28,6 +28,7 @@ import {
 } from "../contract/index.js";
 import { canonicalJson, sha256Hex, type JsonValue } from "../state-pack/json.js";
 import { compareCodePoints } from "../compare.js";
+import { writeWhole } from "../whole-files.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -249,7 +250,7 @@ async function runGuidedSimReview(
     );
   } else if (typeof options.out === "string" && options.out.length > 0) {
     const outPath = path.resolve(deps.cwd ?? process.cwd(), options.out);
-    await writeFile(outPath, markdown, "utf8");
+    writeWhole(outPath, markdown);
     stdout(`wrote review markdown: ${outPath}\n`);
   } else {
     stdout(colorizeReviewMarkdown(markdown, deps));
@@ -919,7 +920,7 @@ async function runCampaignReview(
     );
   } else if (typeof options.out === "string" && options.out.length > 0) {
     const outPath = path.resolve(deps.cwd ?? process.cwd(), options.out);
-    await writeFile(outPath, markdown, "utf8");
+    writeWhole(outPath, markdown);
     stdout(`wrote review markdown: ${outPath}\n`);
   } else {
     stdout(colorizeReviewMarkdown(markdown, deps));
@@ -961,7 +962,7 @@ async function runRetainedCaseReview(
     );
   } else if (typeof options.out === "string" && options.out.length > 0) {
     const outPath = path.resolve(deps.cwd ?? process.cwd(), options.out);
-    await writeFile(outPath, markdown, "utf8");
+    writeWhole(outPath, markdown);
     stdout(`wrote review markdown: ${outPath}\n`);
   } else {
     stdout(colorizeReviewMarkdown(markdown, deps));

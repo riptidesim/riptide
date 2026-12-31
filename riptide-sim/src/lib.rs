@@ -5,6 +5,7 @@ extern crate self as riptide_sim;
 pub mod accounts;
 pub mod bootstrap;
 pub mod dispatch;
+mod files;
 pub mod firing;
 pub mod genesis;
 pub mod kernel;

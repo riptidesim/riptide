@@ -6,8 +6,8 @@
 // This checks local freshness and consistency, not authenticity: whoever can
 // rewrite the artifacts can recompute every digest.
 
-import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFile, spawnSync } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { compareCodePoints } from "../compare.js";
@@ -237,7 +237,7 @@ export async function readRunProvenance(runDir: string): Promise<RunProvenance |
  * or `#[path]` from anywhere, and the files under a directory a build script
  * watches. Registry and git dependencies are pinned by Cargo.lock and not
  * listed. Cargo itself names the binary (an already-fresh build reports it),
- * so a configured target triple, target directory or default workspace
+ * so a configured target triple or default workspace
  * member is the one it used. Each file is hashed now, its path relative to
  * the crate's real directory; the reason instead when the list would be
  * incomplete or describe another build.
@@ -285,13 +285,62 @@ export async function compiledSources(crateDir: string): Promise<{ files: RunFil
   return { files: files.filter((file, index) => index === 0 || file.path !== files[index - 1]!.path) };
 }
 
+/** Where cargo, run in `root`, puts what it builds; null when it cannot say. */
+function cargoTargetDir(root: string): string | null {
+  const metadata = spawnSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024
+  });
+  if (metadata.status === 0) {
+    try {
+      const dir = (JSON.parse(metadata.stdout) as { target_directory?: unknown }).target_directory;
+      if (typeof dir === "string") return path.resolve(dir);
+    } catch {
+      return null;
+    }
+  }
+  // No manifest to ask about: the variable is all there is to read.
+  const variable = process.env.CARGO_TARGET_DIR;
+  return variable ? path.resolve(root, variable) : null;
+}
+
+/**
+ * The environment of every cargo command on a sim crate: a target folder no
+ * other crate builds into. Projects give their sim crates the same name, and in
+ * a folder shared through `CARGO_TARGET_DIR` or a cargo config, cargo takes
+ * another project's binary as fresh and runs it. A shared folder stays where
+ * the artifacts go (the crate's own may be read-only), in a subfolder named
+ * after the crate's path. `build-dir` holds what cargo judges freshness by, so
+ * it is set too.
+ */
+export function simCargoEnv(crateDir: string): NodeJS.ProcessEnv {
+  let crate = path.resolve(crateDir);
+  try {
+    crate = realpathSync(crate);
+  } catch {
+    // A crate that is not there: cargo says so.
+  }
+  const own = path.join(crate, "target");
+  const configured = cargoTargetDir(crate) ?? own;
+  // A target/ that links elsewhere can be another crate's too.
+  let linked = false;
+  try {
+    linked = realpathSync(own) !== own;
+  } catch {
+    // Not built yet.
+  }
+  const target = configured === own && !linked ? own : path.join(configured, `riptide-sim-${sha256Hex(Buffer.from(crate)).slice(0, 16)}`);
+  return { ...process.env, CARGO_TARGET_DIR: target, CARGO_BUILD_BUILD_DIR: target };
+}
+
 /** The binaries an already-fresh release build of the crate reports, with each one's entry point. */
 function freshBinaries(crateDir: string): Promise<Array<{ executable: string; srcPath: string }> | null> {
   return new Promise((resolve) => {
     execFile(
       "cargo",
       ["build", "--release", "--quiet", "--message-format=json"],
-      { cwd: crateDir, maxBuffer: 256 * 1024 * 1024 },
+      { cwd: crateDir, env: simCargoEnv(crateDir), maxBuffer: 256 * 1024 * 1024 },
       (error, stdout) => {
         if (error) return resolve(null);
         const binaries: Array<{ executable: string; srcPath: string }> = [];

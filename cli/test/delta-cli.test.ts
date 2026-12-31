@@ -75,8 +75,15 @@ function problemCodes(envelope: Envelope): string[] {
   return (envelope.data?.problems as Array<{ code: string }>).map((problem) => problem.code);
 }
 
-/** One sweep over collateral_price_drop_bps; `fires` names the iterations whose invariant fired. */
-async function runSweep(cwd: string, fires: number[], badDebtShift: number, values = [0, 300]): Promise<void> {
+/** One sweep over collateral_price_drop_bps; `fires` names the iterations in which `invariant` fired. */
+async function runSweep(
+  cwd: string,
+  invariant: string,
+  fires: number[],
+  badDebtShift: number,
+  values = [0, 300],
+  flows?: number
+): Promise<void> {
   const simDir = path.join(cwd, ".riptide", "sim");
   const runDir = path.join(simDir, "artifacts", "sweep");
   await mkdir(runDir, { recursive: true });
@@ -114,7 +121,7 @@ async function runSweep(cwd: string, fires: number[], badDebtShift: number, valu
       { label: "deposit_collateral", ok: true },
       { label: "liquidate", ok: true }
     ],
-    ...(fires.includes(index) ? { invariant_fires: ["solvency"] } : {})
+    ...(fires.includes(index) ? { invariant_fires: [invariant] } : {})
   }));
   await writeFile(
     path.join(runDir, "guided-sim-run.json"),
@@ -123,6 +130,7 @@ async function runSweep(cwd: string, fires: number[], badDebtShift: number, valu
       status: "passed",
       base_seed: "52".repeat(32),
       retained_failing_seed: null,
+      ...(flows !== undefined ? { flows_per_iteration: flows } : {}),
       iterations
     }),
     "utf8"
@@ -159,7 +167,8 @@ function engineRender(cwd: string, dir: string): string {
 /**
  * The rerun after a program change: `withdraw_collateral` is now exercised
  * (its Gap closed), `repay` is a new exercised instruction, `flash_borrow` is
- * a new instruction left as a Gap, and `utilization_bound` now held.
+ * a new instruction left as a Gap, and `utilization_bound` now held while
+ * `debt_below_collateral` broke.
  */
 function currentContext(example: Record<string, any>): Record<string, any> {
   const context = structuredClone(example);
@@ -174,7 +183,12 @@ function currentContext(example: Record<string, any>): Record<string, any> {
     unblock: "a deterministic callback program in the setup seam"
   });
   context.invariants[2].outcome = "held";
-  context.breaches = [];
+  context.invariants[0].outcome = "breached";
+  const [breach] = context.breaches;
+  const seed = "2".padStart(64, "0");
+  context.breaches = [
+    { ...breach, invariant_id: "debt_below_collateral", seed, replay_command: breach.replay_command.replace(breach.seed, seed) }
+  ];
   return context;
 }
 
@@ -222,22 +236,32 @@ async function compose(cwd: string, dir: string, sections?: string[]): Promise<v
 }
 
 /** A Workspace with the first Assessment delivered and the rerun's Engine Output and Assessment Context written. */
-async function rerunWorkspace(options: { values?: number[]; depth?: "default" | "deep" } = {}): Promise<string> {
+async function rerunWorkspace(
+  options: { values?: number[]; depth?: "default" | "deep"; flows?: number; stillBreached?: boolean } = {}
+): Promise<string> {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "riptide-delta-"));
   const example = JSON.parse(await readFile(EXAMPLE_CONTEXT, "utf8")) as Record<string, any>;
+  if (options.flows !== undefined) {
+    for (const breach of example.breaches) breach.replay_command += ` --flows ${options.flows}`;
+  }
 
-  await runSweep(cwd, [3], 0);
+  await runSweep(cwd, "utilization_bound", [3], 0, undefined, options.flows);
   assert.equal((await render(cwd, PREVIOUS)).exitCode, 0);
   // The first Assessment is the example Assessment Context, where `utilization_bound` breached.
   await writeContext(cwd, PREVIOUS, example);
   await compose(cwd, PREVIOUS);
   assert.equal((await validate(cwd, PREVIOUS)).exitCode, 0);
 
-  await runSweep(cwd, [2, 3], 50, options.values);
+  const broken = options.stillBreached ? "utilization_bound" : "debt_below_collateral";
+  await runSweep(cwd, broken, [2, 3], 50, options.values, options.flows);
   const rendered = await render(cwd, CURRENT);
   assert.equal(rendered.exitCode, 0, rendered.stdout);
   const context = currentContext(example);
   if (options.depth) context.depth = options.depth;
+  if (options.stillBreached) {
+    context.invariants = example.invariants;
+    context.breaches = example.breaches;
+  }
   await writeContext(cwd, CURRENT, context);
   return cwd;
 }
@@ -303,7 +327,7 @@ test("delta --json: compares two Assessments of the same region", async () => {
   assert.ok(move(envelope, "cell[collateral_price_drop_bps=300].bad_debt.p50"), "a moved metric percentile is reported");
   assert.equal(move(envelope, "cell[collateral_price_drop_bps=0].invariant_failure_rate"), undefined, "an unmoved metric is not reported");
   assert.equal(move(envelope, "totals.completed_runs"), undefined);
-  assert.equal(move(envelope, "invariant[debt_below_collateral].outcome"), undefined);
+  assert.equal(move(envelope, "invariant[debt_below_max_borrow].outcome"), undefined);
 
   const metrics = (result.metric_moves as Array<{ metric: string }>).map((entry) => entry.metric);
   assert.deepEqual(metrics, [...metrics].sort(), "metric moves are sorted by metric");
@@ -418,6 +442,20 @@ test("validate --json: a rerun over the previous Assessment's region needs a Del
   assert.match(envelope.error!.next, /riptide delta \.riptide\/assessments\/001 \.riptide\/assessments\/002 --json/);
 });
 
+test("validate and delta --json: a rerun with a Breach replayed at its recorded flows is compared, and needs its Delta", async () => {
+  const cwd = await rerunWorkspace({ flows: 20, stillBreached: true });
+  await compose(cwd, CURRENT);
+  const missing = await validate(cwd, CURRENT);
+  assert.equal(missing.exitCode, 1);
+  assert.equal(missing.envelope.error!.code, "validate_delta_missing");
+  assert.match(missing.envelope.error!.message, /Engine 0\.13\.0 refused an Assessment with a Breach/);
+
+  await recordDelta(cwd);
+  const recorded = await validate(cwd, CURRENT);
+  assert.equal(recorded.exitCode, 0, JSON.stringify(recorded.envelope.data?.problems));
+  assert.equal(recorded.envelope.data!.delta_previous, "001");
+});
+
 test("validate --json: a rerun over a new region needs no Delta", async () => {
   const cwd = await rerunWorkspace({ values: [0, 300, 600] });
   await compose(cwd, CURRENT);
@@ -445,12 +483,12 @@ test("validate --json: a Delta the agent edited, or one against the wrong Assess
 test("validate --json: a Delta needs a Delta section before the Engine Output", async () => {
   const cwd = await rerunWorkspace();
   await recordDelta(cwd);
-  await compose(cwd, CURRENT, ["Scope Declaration", "Coverage", "Gaps", "Invariants", "Engine Output"]);
+  await compose(cwd, CURRENT, ["Scope Declaration", "Coverage", "Gaps", "Invariants", "Breaches", "Engine Output"]);
   let { envelope } = await validate(cwd, CURRENT);
   assert.ok(problemCodes(envelope).includes("validate_report_section_missing"), JSON.stringify(envelope.data?.problems));
   assert.match(envelope.error!.message, /## Delta/);
 
-  await compose(cwd, CURRENT, ["Scope Declaration", "Coverage", "Gaps", "Invariants", "Engine Output", "Delta"]);
+  await compose(cwd, CURRENT, ["Scope Declaration", "Coverage", "Gaps", "Invariants", "Breaches", "Engine Output", "Delta"]);
   ({ envelope } = await validate(cwd, CURRENT));
   assert.ok(problemCodes(envelope).includes("validate_report_section_order"), JSON.stringify(envelope.data?.problems));
 });

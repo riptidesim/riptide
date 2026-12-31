@@ -11,6 +11,7 @@ import { z } from "zod";
 import { ArgLiteralSchema } from "./arg-literal.js";
 import { ProgramErrorEntrySchema } from "./errors.js";
 import { GenesisSchema, genesisProblems } from "./genesis.js";
+import { argLeavesFromRawIdl } from "../sim/arg-leaves.js";
 
 export const LENDING_ACTIONS = [
   "deposit",
@@ -208,7 +209,8 @@ export const InstructionMappingSchema = z.object({
   action: z.string().min(1),
   amount: z.string().min(1).optional(),
   // literal constants for non-runtime IDL args of a
-  // multi-arg instruction. Keys are IDL arg names; values are
+  // multi-arg instruction. Keys are IDL arg names, or the path of a field
+  // inside an args struct (`args.min_out`); values are
   // Borsh-encodable literals (u128/i128/u64/i64/u32/u8 encoded as
   // integers; bool as boolean; pubkey as base58 string). Empty by default so
   // every single-arg adapter continues to parse byte-for-byte.
@@ -216,12 +218,21 @@ export const InstructionMappingSchema = z.object({
   bindings: z.record(z.string(), ArgLiteralSchema).optional(),
   // Accounts of this instruction that must exist for the action to be sent:
   // without one it is a skip naming it, not a send the program refuses.
-  requires: z.array(z.string().min(1)).optional()
+  requires: z.array(z.string().min(1)).optional(),
+  // The `[accounts]` entry that fills a slot, by slot name, where it is not the
+  // entry of that name: two instructions may give one name to two accounts.
+  account_entries: z.record(z.string(), z.string().min(1)).optional()
 }).strict();
 type ParsedInstructionMapping = z.infer<typeof InstructionMappingSchema>;
 export type InstructionMapping = Omit<ParsedInstructionMapping, "bindings"> & {
   bindings?: ParsedInstructionMapping["bindings"];
 };
+
+/** The `[accounts]` entry that fills `slot` of a mapped instruction, unless a recipe binds the slot for the actor. */
+export function accountEntryFor(mapping: Pick<InstructionMapping, "account_entries">, slot: string): string {
+  const entries = mapping.account_entries;
+  return entries && Object.prototype.hasOwnProperty.call(entries, slot) ? entries[slot]! : slot;
+}
 
 export const AccountKindSchema = z.enum(["agent", "shared"]);
 
@@ -288,6 +299,9 @@ export const AccountDefinitionSchema = z.object({
   pda: PdaDefinitionSchema.optional(),
   owner: AccountOwnerSchema.optional(),
   decoder: AccountDecoderSchema.optional(),
+  // The IDL account type this account holds, when its name does not say:
+  // `[accounts.vault]` with `idl_type = "VaultState"`.
+  idl_type: z.string().min(1).optional(),
 }).strict();
 
 export const ActionDefinitionSchema = z.object({
@@ -530,7 +544,7 @@ const ADAPTER_LABEL_MAX_LEN = 256;
 // engine reject/accept the same strings. 1024 bytes lets an author
 // name a concrete IDL field AND explain why it is unsupported in one
 // entry.
-const ADAPTER_LINEAGE_TEXT_MAX_LEN = 1024;
+export const ADAPTER_LINEAGE_TEXT_MAX_LEN = 1024;
 
 function isSafeAdapterIdentifier(value: string): boolean {
   return (
@@ -634,6 +648,14 @@ function validateAdapterIdentifiers(adapter: Adapter, path: string): void {
     // identifier allow-list as every other adapter-supplied name.
     for (const argName of Object.keys(mapping.args)) {
       checkIdentifier(path, `[instructions].${ixName}.args`, argName);
+    }
+    for (const [slot, entry] of Object.entries(mapping.account_entries ?? {})) {
+      checkIdentifier(path, `[instructions].${ixName}.account_entries`, slot);
+      if (!Object.prototype.hasOwnProperty.call(adapter.accounts, entry)) {
+        throw new Error(
+          `${path}: \`[instructions].${ixName}.account_entries.${slot}\`: \`${entry}\` is not declared under \`[accounts]\`; expected one of ${JSON.stringify(Object.keys(adapter.accounts))}`
+        );
+      }
     }
   }
   for (const [key, logical] of Object.entries(adapter.state_mapping)) {
@@ -1007,16 +1029,18 @@ function collectIdlFacts(idl: unknown): IdlFacts {
       fields: inline.length > 0 ? inline : (typeFields.get(normalizeIdlName(name)) ?? [])
     });
   }
+  // An args struct is bound field by field, so its fields' paths are the args.
+  const leaves = argLeavesFromRawIdl(idl);
   const rawInstructions = Array.isArray(root?.instructions) ? root.instructions : [];
   for (const entry of rawInstructions) {
     const instruction = asRecord(entry);
     const name = stringValue(instruction?.name);
     if (!name) continue;
-    const args = Array.isArray(instruction?.args)
+    const args = leaves.get(name)?.map((leaf) => leaf.path) ?? (Array.isArray(instruction?.args)
       ? instruction.args
           .map((arg) => stringValue(asRecord(arg)?.name))
           .filter((arg): arg is string => Boolean(arg))
-      : [];
+      : []);
     instructions.set(normalizeIdlName(name), { args });
   }
   return { accounts, instructions };
@@ -1025,7 +1049,7 @@ function collectIdlFacts(idl: unknown): IdlFacts {
 function normalizeAccountSpaces(adapter: RawAdapter, adapterPath: string, idlFacts: IdlFacts): void {
   for (const [name, account] of Object.entries(adapter.accounts)) {
     if (account.space !== undefined && account.space !== "auto") continue;
-    const fact = idlFacts.accounts.get(normalizeIdlName(name));
+    const fact = idlFacts.accounts.get(normalizeIdlName(account.idl_type ?? name));
     if (fact?.size === undefined) {
       throw new Error(
         `${adapterPath}: \`[accounts].${name}.space\`: could not infer account space from \`idl_path\`; set \`space = <bytes>\` explicitly for dynamic or non-Anchor accounts`
@@ -1142,7 +1166,7 @@ function normalizeAutoObservations(adapter: RawAdapter, adapterPath: string, idl
   if (!isAutoObservationDefinition(auto)) return;
   delete adapter.observations.auto;
   for (const accountName of auto.accounts) {
-    const fact = idlFacts.accounts.get(normalizeIdlName(accountName));
+    const fact = idlFacts.accounts.get(normalizeIdlName(adapter.accounts[accountName]?.idl_type ?? accountName));
     if (!fact) {
       throw new Error(
         `${adapterPath}: \`[observations.auto].accounts\`: unknown IDL account \`${accountName}\``
@@ -1157,8 +1181,9 @@ function normalizeAutoObservations(adapter: RawAdapter, adapterPath: string, idl
   }
 }
 
+/** `vault_state`, `vault-state` and `VaultState` name the same IDL item. */
 function normalizeIdlName(value: string): string {
-  return value.replace(/-/g, "_").toLowerCase();
+  return value.replace(/[_-]/g, "").toLowerCase();
 }
 
 function idlFieldFacts(owner: Record<string, unknown>): IdlFieldFact[] {
